@@ -6,6 +6,7 @@ original path. Runs older than the retention window are purged.
 import json
 import os
 import shutil
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -24,14 +25,20 @@ class Quarantine:
         self.manifest = self.run_dir / "manifest.jsonl"
         self.files_dir.mkdir(parents=True, exist_ok=True)
         self._n = 0
+        self._lock = threading.Lock()
 
     def stash(self, target: str, path: str, size: int) -> None:
-        self._n += 1
-        stored = self.files_dir / str(self._n)
-        shutil.move(path, stored)
+        """Thread-safe. Manifest line goes first: a crash mid-move can never lose the way back
+        (restore skips entries whose stored file is missing)."""
+        with self._lock:
+            self._n += 1
+            n = self._n
+        stored = self.files_dir / str(n)
         entry = {"target": target, "path": path, "stored": str(stored), "size": size}
-        with open(self.manifest, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        with self._lock:
+            with open(self.manifest, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        shutil.move(path, stored)
 
 
 def list_runs(base: Path | None = None) -> list[Path]:

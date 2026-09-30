@@ -50,6 +50,27 @@ EXCLUDE_OPT = typer.Option(
 )
 
 
+def _run_target(target, label: str, **kwargs):
+    """clean_target under a spinner showing live file count."""
+    with console.status(f"{label} {target.name}...") as status:
+        def progress(r):
+            status.update(f"{label} {target.name}: {r.scanned:,} files seen, {r.deleted:,} handled")
+        return clean_target(target, progress=progress, **kwargs)
+
+
+def _print_locked(result, limit: int = 10) -> None:
+    if not result.locked_top:
+        return
+    lt = Table(title=f"{result.target}: {result.skipped_locked:,} locked files not removed "
+                     f"({_human_size(result.locked_bytes)}), biggest {min(limit, len(result.locked_top))}")
+    lt.add_column("File", overflow="fold")
+    lt.add_column("Size", justify="right")
+    lt.add_column("Why")
+    for item in result.locked_top[:limit]:
+        lt.add_row(item["path"], _human_size(item["size"]), item["reason"])
+    console.print(lt)
+
+
 def _filter_admin(targets, allow_admin: bool):
     usable, blocked = [], []
     for t in targets:
@@ -88,7 +109,7 @@ def scan(
     total_bytes = 0
     results = []
     for t in usable:
-        result = clean_target(t, min_age_days, dry_run=True, excludes=excludes)
+        result = _run_target(t, "Scanning", min_age_days=min_age_days, dry_run=True, excludes=excludes)
         results.append(result)
         total_bytes += result.bytes_freed
         table.add_row(t.name, str(result.deleted), _human_size(result.bytes_freed), str(len(result.errors)))
@@ -127,6 +148,8 @@ def clean(
         help="Move files to a holding folder instead of deleting (undo with 'yuma restore')",
     ),
     keep_days: int = typer.Option(14, "--keep-days", help="With --quarantine: purge older quarantine runs"),
+    prune: bool = typer.Option(True, "--prune/--no-prune", help="Remove folders left empty after cleaning"),
+    workers: int = typer.Option(8, "--workers", min=1, help="Parallel delete threads"),
 ):
     """Clean target(s). Dry-run unless --execute is passed."""
     excludes = _load_excludes(exclude)
@@ -142,9 +165,22 @@ def clean(
 
     dry_run = not execute
     if execute and not yes:
-        names = ", ".join(t.name for t in usable)
         verb = "Move to quarantine" if quarantine else "Permanently delete"
-        confirmed = typer.confirm(f"{verb} files older than {min_age_days} days in: {names}?")
+        total_files = total_size = 0
+        for t in usable:
+            pre = _run_target(t, "Previewing", min_age_days=min_age_days, dry_run=True, excludes=excludes)
+            total_files += pre.deleted
+            total_size += pre.bytes_freed
+            console.print(
+                f"  {t.name}: {pre.deleted:,} files, {_human_size(pre.bytes_freed)} "
+                f"in {', '.join(pre.roots) or '(nothing found)'}"
+            )
+        if total_files == 0:
+            console.print("Nothing to clean.")
+            raise typer.Exit(0)
+        confirmed = typer.confirm(
+            f"{verb} {total_files:,} files ({_human_size(total_size)}) older than {min_age_days} days?"
+        )
         if not confirmed:
             console.print("Aborted.")
             raise typer.Exit(0)
@@ -162,13 +198,18 @@ def clean(
     table.add_column("Deleted", justify="right")
     table.add_column("Freed", justify="right")
     table.add_column("Locked", justify="right")
+    table.add_column("Vanished", justify="right")
     table.add_column("Errors", justify="right")
+    table.add_column("Empty dirs", justify="right")
 
     total_bytes = 0
+    results = []
     for t in usable:
-        result = clean_target(
-            t, min_age_days, dry_run=dry_run, audit_logger=audit_logger, excludes=excludes, quarantine=q,
+        result = _run_target(
+            t, "Cleaning", min_age_days=min_age_days, dry_run=dry_run, audit_logger=audit_logger,
+            excludes=excludes, quarantine=q, prune_empty=prune, workers=workers,
         )
+        results.append(result)
         if result.skipped_links or result.skipped_excluded:
             console.print(
                 f"[dim]{t.name}: skipped {result.skipped_links} junction/symlink, "
@@ -177,10 +218,21 @@ def clean(
         total_bytes += result.bytes_freed
         table.add_row(
             t.name, str(result.deleted), _human_size(result.bytes_freed),
-            str(result.skipped_locked), str(len(result.errors)),
+            f"{result.skipped_locked:,}", f"{result.vanished:,}", str(len(result.errors)),
+            f"{result.pruned_dirs:,}",
         )
 
     console.print(table)
+    for r in results:
+        if not dry_run and r.gap_bytes:
+            console.print(
+                f"[dim]{r.target}: {_human_size(r.bytes_expected)} was eligible, {_human_size(r.bytes_freed)} freed. "
+                f"Not freed: {_human_size(r.locked_bytes)} locked, {_human_size(r.vanished_bytes)} vanished "
+                f"(deleted by someone else meanwhile), {_human_size(r.error_bytes)} errors.[/dim]"
+            )
+        _print_locked(r)
+        for err in r.errors[:5]:
+            console.print(f"[red]{err}[/red]")
     label = "Total quarantined" if q else "Total freed"
     console.print(f"[bold]{label}:[/bold] {_human_size(total_bytes)}")
     if q:

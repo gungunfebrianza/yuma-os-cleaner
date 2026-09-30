@@ -9,6 +9,7 @@ from rich.console import Console
 from rich.table import Table
 
 from yuma.admin import is_admin
+from yuma import autocli
 from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
 from yuma.quarantine import Quarantine, list_runs, purge, restore, run_summary
@@ -17,6 +18,7 @@ from yuma.targets import TARGET_REGISTRY, resolve_targets
 
 app = typer.Typer(help="yuma - safe Windows temp cleaner and performance optimizer")
 console = Console()
+autocli.register(app, console)
 
 
 def _human_size(n: int) -> str:

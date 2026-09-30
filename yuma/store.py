@@ -1,0 +1,97 @@
+"""SQLite history: snapshots per family, plus an event log of alerts and automatic actions."""
+import json
+import sqlite3
+import time
+from pathlib import Path
+
+from yuma.paths import state_dir
+from yuma.snapshot import FamilyStat, Snapshot
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS snapshots(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, full INTEGER NOT NULL, free_bytes INTEGER, disk_bytes INTEGER);
+CREATE TABLE IF NOT EXISTS family_stats(
+  snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+  family TEXT NOT NULL, entries INTEGER, files INTEGER, bytes INTEGER, oldest REAL, newest REAL, sample TEXT);
+CREATE INDEX IF NOT EXISTS ix_fs_snap ON family_stats(snapshot_id);
+CREATE INDEX IF NOT EXISTS ix_snap_ts ON snapshots(ts);
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT NOT NULL, key TEXT, family TEXT,
+  message TEXT, data TEXT, dry_run INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ix_ev ON events(kind, key, ts);
+"""
+
+
+class Store:
+    def __init__(self, path: Path | str | None = None):
+        self.path = Path(path) if path else state_dir() / "yuma.db"
+        self.db = sqlite3.connect(self.path, check_same_thread=False)
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript(_SCHEMA)
+
+    def close(self) -> None:
+        self.db.close()
+
+    def add_snapshot(self, snap: Snapshot) -> int:
+        cur = self.db.execute(
+            "INSERT INTO snapshots(ts, full, free_bytes, disk_bytes) VALUES (?,?,?,?)",
+            (snap.ts, int(snap.full), snap.free_bytes, snap.disk_bytes))
+        sid = cur.lastrowid
+        self.db.executemany(
+            "INSERT INTO family_stats VALUES (?,?,?,?,?,?,?,?)",
+            [(sid, f.family, f.entries, f.files, f.bytes, f.oldest, f.newest, f.sample)
+             for f in snap.families.values()])
+        self.db.commit()
+        return sid
+
+    def snapshots(self, since: float | None = None, full_only: bool = False) -> list[Snapshot]:
+        q = "SELECT id, ts, full, free_bytes, disk_bytes FROM snapshots WHERE ts >= ?"
+        if full_only:
+            q += " AND full = 1"
+        out = []
+        for sid, ts, full, free, disk in self.db.execute(q + " ORDER BY ts", (since or 0,)).fetchall():
+            snap = Snapshot(ts=ts, full=bool(full), free_bytes=free or 0, disk_bytes=disk or 0)
+            for row in self.db.execute(
+                    "SELECT family, entries, files, bytes, oldest, newest, sample FROM family_stats "
+                    "WHERE snapshot_id=?", (sid,)):
+                snap.families[row[0]] = FamilyStat(*row)
+            out.append(snap)
+        return out
+
+    def last_snapshot(self, full_only: bool = False) -> Snapshot | None:
+        snaps = self.snapshots(since=time.time() - 30 * 86400, full_only=full_only)
+        return snaps[-1] if snaps else None
+
+    def prune(self, keep_days: int = 90) -> None:
+        cutoff = time.time() - keep_days * 86400
+        self.db.execute("DELETE FROM snapshots WHERE ts < ?", (cutoff,))
+        self.db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+        self.db.commit()
+
+    def add_event(self, kind: str, message: str, *, key: str | None = None, family: str | None = None,
+                  data: dict | None = None, dry_run: bool = False, ts: float | None = None) -> None:
+        self.db.execute(
+            "INSERT INTO events(ts, kind, key, family, message, data, dry_run) VALUES (?,?,?,?,?,?,?)",
+            (ts if ts is not None else time.time(), kind, key, family, message,
+             json.dumps(data) if data is not None else None, int(dry_run)))
+        self.db.commit()
+
+    def events(self, since: float | None = None, kind: str | None = None, limit: int = 500) -> list[dict]:
+        q, args = "SELECT ts, kind, key, family, message, data, dry_run FROM events WHERE ts >= ?", [since or 0]
+        if kind:
+            q += " AND kind = ?"
+            args.append(kind)
+        q += " ORDER BY ts DESC LIMIT ?"
+        args.append(limit)
+        return [
+            {"ts": r[0], "kind": r[1], "key": r[2], "family": r[3], "message": r[4],
+             "data": json.loads(r[5]) if r[5] else None, "dry_run": bool(r[6])}
+            for r in self.db.execute(q, args)
+        ]
+
+    def recently(self, kind: str, key: str, within_s: float, now: float | None = None) -> bool:
+        """Was an event of this kind and key logged inside the window? (alert cooldown)"""
+        t = (now if now is not None else time.time()) - within_s
+        row = self.db.execute(
+            "SELECT 1 FROM events WHERE kind=? AND key=? AND ts>=? AND dry_run=0 LIMIT 1", (kind, key, t)).fetchone()
+        return row is not None

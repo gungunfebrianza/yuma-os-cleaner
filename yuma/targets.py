@@ -9,6 +9,7 @@ class Target:
     description: str
     default_enabled: bool = True
     requires_admin: bool = False
+    literal: bool = False  # paths are exact filesystem paths: no %VAR% expansion, no globbing
 
 
 TARGET_REGISTRY: dict[str, Target] = {

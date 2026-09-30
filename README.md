@@ -59,6 +59,46 @@ yuma optimize                   read-only startup items and services
 Persistent excludes: one glob per line in `%LOCALAPPDATA%\yuma\exclude.txt` (`#` comments ok).
 `claude` (Claude Code session scratch in `%TEMP%`) is always excluded.
 
+## Proactive mode
+
+yuma can watch temp on its own, find who is leaking, and act only where you allow it.
+State lives in `%LOCALAPPDATA%\yuma\` (`yuma.db` history, `policy.toml`, `PAUSE` kill switch).
+
+```
+yuma policy --init              write a starter policy.toml (edit it, nothing acts without a rule)
+yuma snapshot [--quick]         temp grouped by family: webscout-crv-tab-profile-#, wl-browser-<rnd>, <guid>.tmp
+yuma watch --once --dry-run     one tick, log decisions, change nothing
+yuma watch --install            Task Scheduler: every N minutes + at logon (--uninstall removes)
+yuma watch --now                manual trigger: act regardless of idle / min-gain
+yuma why <family> [--prompt]    when it started, per-day rate, holding processes; --prompt prints a fix prompt for the owning repo
+yuma reap [--execute]           processes still holding temp dirs after their parent died
+yuma run --app X --quota-gb 2 -- cmd   run a command with a private, size-capped TEMP, deleted on exit
+yuma forecast                   days until the disk is full, from history
+yuma digest [--days 7] [--html f]      freed, leaked, top offenders, fixed vs regressed
+yuma events                     alerts and every automatic decision, dry-run ones marked
+yuma pause / yuma resume        kill switch for all automatic actions
+```
+
+What a tick does: snapshot (quick each tick, full hourly), alerts (temp size, low disk, growth rate,
+new family, spike against baseline, 6h cooldown per alert), orphan processes, then policy actions.
+
+Policy levels per rule, lowest first: `observe`, `suggest` (toast only), `quarantine`, `delete`.
+Unmatched names are observe. Guards on every automatic action:
+
+- PAUSE file stops all kills, quarantines and deletes; observation and alerts continue.
+- quarantine/delete run only when the user is idle, disk is low (emergency: age cutoff drops),
+  at logon, or forced with `--now`; otherwise they degrade to suggestions.
+- a clean is skipped when it would free less than `min_gain_mb`.
+- entries held by a live process are never touched.
+- only files older than the rule's `age_days` move; hard cap `max_gb_per_run` per run.
+- orphan reaper: parent must be dead (PID reuse checked), group older than the grace period,
+  CPU idle, and the family must have a rule with `reap = "auto"`; `suggest` only alerts.
+- every automatic decision goes to the event log; quarantine keeps the way back.
+
+Full reference: [docs/proactive.md](docs/proactive.md).
+
+Not included: hooks for "before build/backup". Call `yuma watch --once --now` from those scripts.
+
 ## What the clean report tells you
 
 - **Confirm prompt** runs a dry-run first and asks with real numbers:
@@ -83,4 +123,4 @@ Persistent excludes: one glob per line in `%LOCALAPPDATA%\yuma\exclude.txt` (`#`
 .venv\Scripts\python.exe -m pytest tests -q
 ```
 
-Tests only use temporary folders.
+Tests only use temporary folders (state dir is redirected per test).

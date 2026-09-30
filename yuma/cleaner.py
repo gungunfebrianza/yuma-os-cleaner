@@ -224,9 +224,12 @@ def _walk_threaded(root: str, matcher: Matcher, ws: _WalkStats, dirs_out: list, 
 
 
 def _iter_files(pattern: str, matcher: Matcher, ws: _WalkStats, roots_out: list[str], dirs_out: list,
-                threads: int = 1):
-    expanded = os.path.expandvars(pattern)
-    for matched in glob.glob(expanded):
+                threads: int = 1, literal: bool = False):
+    if literal:
+        matches = [pattern] if os.path.lexists(pattern) else []
+    else:
+        matches = glob.glob(os.path.expandvars(pattern))
+    for matched in matches:
         try:
             st = os.lstat(matched)
         except OSError:
@@ -358,7 +361,7 @@ def clean_target(
 
     try:
         for pattern in target.paths:
-            for fpath, rel, st in _iter_files(pattern, matcher, ws, result.roots, dirs, walk_threads):
+            for fpath, rel, st in _iter_files(pattern, matcher, ws, result.roots, dirs, walk_threads, target.literal):
                 result.scanned += 1
                 if progress and result.scanned % PROGRESS_EVERY == 0:
                     progress(result)

@@ -1,0 +1,114 @@
+"""Point-in-time picture of the temp roots, grouped by family.
+
+quick: top-level entries only (one listing per root, seconds even on 100k files). Gives entry
+       counts and newest mtime, enough to see a leak by new-dir rate.
+full:  also walks every entry for file counts and bytes (junction-safe, reuses the cleaner walk).
+"""
+import os
+import shutil
+import stat as statmod
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+from yuma.cleaner import DEFAULT_EXCLUDES, Matcher, _walk, _WalkStats, is_reparse_point
+from yuma.families import family_of
+from yuma.paths import temp_roots
+
+
+@dataclass
+class FamilyStat:
+    family: str
+    entries: int = 0
+    files: int = 0
+    bytes: int = 0
+    oldest: float = 0.0
+    newest: float = 0.0
+    sample: str = ""  # one real entry name, for humans
+
+
+@dataclass
+class Snapshot:
+    ts: float
+    full: bool
+    free_bytes: int = 0
+    disk_bytes: int = 0
+    families: dict[str, FamilyStat] = field(default_factory=dict)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(f.bytes for f in self.families.values())
+
+    @property
+    def total_files(self) -> int:
+        return sum(f.files for f in self.families.values())
+
+    @property
+    def total_entries(self) -> int:
+        return sum(f.entries for f in self.families.values())
+
+
+def list_entries(roots: list[str], excludes: list[str] | None = None):
+    """Top-level (path, name, lstat) in each root. Reparse points and excluded names dropped."""
+    matcher = Matcher(DEFAULT_EXCLUDES + list(excludes or []))
+    for root in roots:
+        try:
+            it = os.scandir(root)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                if matcher.match(e.name, e.name):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_reparse_point(st):
+                    continue
+                yield e.path, e.name, st
+
+
+def _measure_dir(path: str) -> tuple[int, int, float, float]:
+    """(files, bytes, oldest_mtime, newest_mtime) under path."""
+    files = size = 0
+    oldest, newest = float("inf"), 0.0
+    for _p, _rel, st in _walk(path, Matcher([]), _WalkStats(), [], 1):
+        files += 1
+        size += st.st_size
+        oldest = min(oldest, st.st_mtime)
+        newest = max(newest, st.st_mtime)
+    return files, size, (0.0 if files == 0 else oldest), newest
+
+
+def take_snapshot(roots: list[str] | None = None, full: bool = True, excludes: list[str] | None = None,
+                  workers: int = 8, now: float | None = None) -> Snapshot:
+    roots = roots if roots is not None else temp_roots()
+    snap = Snapshot(ts=now if now is not None else time.time(), full=full)
+    try:
+        du = shutil.disk_usage(roots[0] if roots else ".")
+        snap.free_bytes, snap.disk_bytes = du.free, du.total
+    except OSError:
+        pass
+
+    entries = list(list_entries(roots, excludes))
+    measured: dict[str, tuple[int, int, float, float]] = {}
+    if full:
+        dirs = [p for p, _n, st in entries if statmod.S_ISDIR(st.st_mode)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for path, res in zip(dirs, pool.map(_measure_dir, dirs)):
+                measured[path] = res
+
+    for path, name, st in entries:
+        fam = snap.families.setdefault(family_of(name), FamilyStat(family=family_of(name), sample=name))
+        fam.entries += 1
+        if statmod.S_ISDIR(st.st_mode):
+            files, size, old, new = measured.get(path, (0, 0, 0.0, 0.0))
+            old, new = (old or st.st_mtime), max(new, st.st_mtime)
+        else:
+            files, size, old, new = 1, st.st_size, st.st_mtime, st.st_mtime
+        fam.files += files
+        fam.bytes += size
+        fam.oldest = old if fam.oldest == 0 else min(fam.oldest, old)
+        fam.newest = max(fam.newest, new)
+    return snap

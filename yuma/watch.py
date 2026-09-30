@@ -15,6 +15,7 @@ from yuma.actions import ActionReport, apply_policy
 from yuma.audit import AuditLogger
 from yuma.detect import Alert, detect
 from yuma.forecast import clean_worth_it
+from yuma.health import Health, compute_health
 from yuma.paths import temp_roots
 from yuma.policy import Policy, is_paused
 from yuma.procs import Orphan, describe, find_orphans, group_cpu, held_entries, kill_group, list_procs
@@ -46,6 +47,7 @@ class TickReport:
     actions: ActionReport | None = None
     trigger: str = "none"
     skipped: list[str] = field(default_factory=list)  # why an action did not run
+    health: Health | None = None
 
 
 def _reclaimable(policy: Policy, snap: Snapshot) -> int:
@@ -111,6 +113,17 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
         store.add_event("reap", desc, key=o.entry_path, family=o.name, ts=now,
                         data={"pids": [p.pid for p in o.procs]})
 
+    # health score: one number, alert when it drops under the policy floor
+    rep.health = compute_health(policy, prev + [snap], len(rep.orphans), store.runs(since=now - 14 * 86400), now)
+    if rep.health.score < policy.health_min_score and \
+            not store.recently("alert", "health", policy.alert_cooldown_hours * 3600, now):
+        worst = max(rep.health.parts, key=lambda p: p.penalty)
+        msg = f"health {rep.health.score}/100 ({rep.health.grade}): worst is {worst.name}, {worst.detail}"
+        rep.alerts.append(Alert("health", "health", msg, severity="warn"))
+        store.add_event("alert", msg, key="health", dry_run=dry_run, ts=now,
+                        data={"kind": "health", "severity": "warn", "score": rep.health.score})
+        say("yuma: health", msg)
+
     # 4. policy clean, gated by kill switch, idle/emergency trigger, and minimum gain
     emergency = snap.disk_bytes > 0 and snap.free_bytes < policy.low_disk_gb * 1024**3
     idle = idle_fn() >= policy.idle_minutes * 60
@@ -126,11 +139,19 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
         act_ok = False
 
     held = held_entries(procs, roots)
+    t_clean = time.monotonic()
     rep.actions = apply_policy(
         policy, roots, store, dry_run=dry_run or not act_ok, held=held,
         audit=audit if audit is not None else (AuditLogger() if act_ok and not dry_run else None),
         quarantine_base=quarantine_base, age_override_days=policy.emergency_age_days if emergency else None,
         only_suggest=not act_ok, record=dry_run or act_ok, now=now)
+    if act_ok and not dry_run and rep.actions.acted:
+        a = rep.actions
+        store.add_run(ts=now, source="watch", target="policy", dry_run=False,
+                      duration_s=time.monotonic() - t_clean, workers=4, scanned=a.scanned, files=a.files,
+                      bytes_freed=a.bytes_freed, bytes_expected=a.bytes_expected, locked=a.locked,
+                      locked_bytes=a.locked_bytes, errors=0, quarantine_run=a.quarantine_run,
+                      locked_top=a.locked_top)
     for p in rep.actions.proposals:  # suggest-level rules: tell the user once per cooldown
         rule = policy.rule_for(p.name)
         if rule and rule.mode == "suggest" and p.status == "proposed" and not dry_run and                 not store.recently("suggest", p.name, policy.alert_cooldown_hours * 3600, now):

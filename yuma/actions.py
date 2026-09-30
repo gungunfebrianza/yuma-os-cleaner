@@ -38,6 +38,11 @@ class ActionReport:
     files: int = 0
     quarantine_run: str | None = None
     dry_run: bool = True
+    scanned: int = 0
+    locked: int = 0
+    locked_bytes: int = 0
+    bytes_expected: int = 0
+    locked_top: list[dict] = field(default_factory=list)
 
     @property
     def acted(self) -> list[Proposal]:
@@ -106,6 +111,11 @@ def apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_r
             res = clean_target(Target("policy", [path], "", literal=True), min_age_days=age, dry_run=False,
                                audit_logger=audit, quarantine=q if mode == "quarantine" else None, walk_threads=4)
             freed, n = res.bytes_freed, res.deleted
+            report.scanned += res.scanned
+            report.locked += res.skipped_locked
+            report.locked_bytes += res.locked_bytes
+            report.bytes_expected += res.bytes_expected
+            report.locked_top = sorted(report.locked_top + res.locked_top, key=lambda x: -x["size"])[:20]
             try:
                 os.rmdir(path)  # only succeeds if now empty
             except OSError:

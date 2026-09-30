@@ -45,6 +45,7 @@ class CleanResult:
     vanished_bytes: int = 0
     error_bytes: int = 0
     quarantined: bool = False
+    duration_s: float = 0.0
     roots: list[str] = field(default_factory=list)
     # biggest files that could not be removed: {"path", "size", "reason"}
     locked_top: list[dict] = field(default_factory=list)
@@ -239,6 +240,8 @@ def _iter_files(pattern: str, matcher: Matcher, ws: _WalkStats, roots_out: list[
             root = os.path.realpath(matched)
             if not os.path.isdir(root):
                 continue
+            if os.path.normcase(root) in {os.path.normcase(r) for r in roots_out}:
+                continue  # %TEMP% and %TMP% usually point at the same folder: walk it once
             roots_out.append(root)
             yield from _walk(root, matcher, ws, dirs_out, threads)
         elif statmod.S_ISREG(st.st_mode):
@@ -327,6 +330,7 @@ def clean_target(
     progress: Callable[[CleanResult], None] | None = None,
 ) -> CleanResult:
     result = CleanResult(target=target.name, quarantined=quarantine is not None)
+    started = time.monotonic()
     cutoff = time.time() - min_age_days * 86400
     matcher = Matcher(DEFAULT_EXCLUDES + list(excludes or []))
     ws = _WalkStats()
@@ -395,4 +399,5 @@ def clean_target(
     result.skipped_links = ws.skipped_links
     result.skipped_excluded = ws.skipped_excluded
     result.roots = sorted(set(result.roots))
+    result.duration_s = time.monotonic() - started
     return result

@@ -59,6 +59,31 @@ def _schtasks(args: list[str]) -> tuple[bool, str]:
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
+def _quarantine_entry(path: str, roots: list[str], store: Store) -> str:
+    """Move the contents of one top-level temp entry to quarantine, then drop it if now empty.
+    Refuses anything that is not a direct child of a temp root."""
+    from yuma.cleaner import clean_target
+    from yuma.quarantine import Quarantine
+    from yuma.targets import Target
+
+    parent = os.path.normcase(os.path.dirname(os.path.normpath(path)))
+    if parent not in {os.path.normcase(os.path.normpath(r)) for r in roots}:
+        return f"[yellow]not cleaned, outside temp roots: {path}[/yellow]"
+    q = Quarantine()
+    res = clean_target(Target("reap", [path], "", literal=True), min_age_days=0, dry_run=False, quarantine=q,
+                       walk_threads=4)
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+    store.add_event("action", f"quarantine {os.path.basename(path)} after reap: {res.deleted} files, "
+                              f"{res.bytes_freed} bytes", family=os.path.basename(path),
+                    data={"mode": "quarantine", "files": res.deleted, "bytes": res.bytes_freed,
+                          "status": "done", "quarantine_run": q.run_id})
+    return (f"  quarantined {res.deleted} file(s), {_hb(res.bytes_freed)}; "
+            f"{res.skipped_locked} locked. Undo: yuma restore {q.run_id}")
+
+
 def register(app: typer.Typer, console: Console) -> None:
     @app.command()
     def snapshot(
@@ -195,6 +220,8 @@ def register(app: typer.Typer, console: Console) -> None:
         yes: bool = typer.Option(False, "--yes", "-y"),
         everything: bool = typer.Option(False, "--all", help="Include families without a policy rule"),
         grace: float = typer.Option(-1, "--grace-minutes", help="Only groups older than this (default: policy)"),
+        clean: bool = typer.Option(False, "--clean", help="After killing, quarantine the temp entry they held "
+                                                          "(undo with `yuma restore`)"),
     ):
         """Find processes that hold temp dirs after their parent died. Kills only with --execute."""
         pol = _policy(console)
@@ -226,6 +253,8 @@ def register(app: typer.Typer, console: Console) -> None:
             n = kill_group(o.procs)
             store.add_event("reap", f"{o.name}: killed {n} process(es) (manual)", key=o.entry_path, family=o.name)
             console.print(f"[green]{o.name}: killed {n}[/green]")
+            if clean and n:
+                console.print(_quarantine_entry(o.entry_path, roots, store))
 
     @app.command("run")
     def run_cmd(
@@ -284,6 +313,122 @@ def register(app: typer.Typer, console: Console) -> None:
         for e in rows:
             tag = " [dry-run]" if e["dry_run"] else ""
             console.print(f"{_ts(e['ts'])}  {e['kind']:<12}{tag} {e['message']}", markup=False, highlight=False)
+
+    @app.command()
+    def report(
+        out: Path = typer.Option(Path("yuma-report.html"), "--out", help="HTML file to write"),
+        days: int = typer.Option(30, "--days"),
+        min_age_days: float = typer.Option(7.0, "--min-age-days", help="Cutoff used for the age insight"),
+        analyze_temp: bool = typer.Option(True, "--analyze/--no-analyze",
+                                          help="Walk temp now for treemap, age histogram, excluded audit"),
+        show: bool = typer.Option(False, "--open", help="Open the report in the browser"),
+    ):
+        """One self-contained HTML report: families, trends, leak vs freed, treemap, ages, locks, health."""
+        from yuma.analyze import analyze
+        from yuma.cli import _load_excludes
+        from yuma.report import collect_report, render_report
+
+        pol = _policy(console)
+        roots = temp_roots()
+        analysis = None
+        if analyze_temp:
+            with console.status("Walking temp for treemap and age histogram..."):
+                analysis = analyze(roots, _load_excludes(None))
+        orphans = find_orphans(list_procs(), roots, time.time(), pol.reap_grace_minutes * 60)
+        store = Store()
+        with console.status("Building report..."):
+            data = collect_report(store, pol, days=days, analysis=analysis, orphans=orphans,
+                                  min_age_days=min_age_days)
+        out.write_text(render_report(data), encoding="utf-8")
+        console.print(f"Wrote {out.resolve()}  (health {data.health.score}/100, {data.health.grade})")
+        if show:
+            os.startfile(out.resolve())  # noqa: S606 - user asked for it
+
+    @app.command()
+    def health():
+        """Health score 0-100 from temp size, leak rate, orphans, locked ratio and free disk."""
+        from yuma.health import compute_health
+
+        pol = _policy(console)
+        now = time.time()
+        store = Store()
+        orphans = find_orphans(list_procs(), temp_roots(), now, pol.reap_grace_minutes * 60)
+        h = compute_health(pol, store.snapshots(since=now - 14 * 86400), len(orphans),
+                           store.runs(since=now - 14 * 86400), now)
+        colour = {"good": "green", "fair": "yellow", "poor": "red"}[h.grade]
+        console.print(f"Health [{colour}]{h.score}/100 ({h.grade})[/{colour}]  alert below {pol.health_min_score}")
+        for p in h.parts:
+            console.print(f"  {p.name:<13} -{p.penalty:>4.0f} / {p.max_penalty:<3} {p.detail}")
+
+    @app.command()
+    def locked(
+        limit: int = typer.Option(15, "--limit"),
+        days: int = typer.Option(14, "--days"),
+    ):
+        """Files the last cleans could not remove, with the process holding each, plus orphan groups."""
+        from yuma.owners import owners_of
+
+        store = Store()
+        seen, rows = set(), []
+        for r in reversed(store.runs(since=time.time() - days * 86400)):
+            for item in r["locked_top"]:
+                if item["path"] not in seen and len(rows) < limit:
+                    seen.add(item["path"])
+                    rows.append(item)
+        if rows:
+            table = Table(title="locked files from recent cleans")
+            table.add_column("File", overflow="fold")
+            table.add_column("Size", justify="right")
+            table.add_column("Held by")
+            for item in rows:
+                who = ", ".join(f"{n} ({p})" for p, n in owners_of(item["path"])) or item["reason"]
+                table.add_row(item["path"], _hb(item["size"]), who)
+            console.print(table)
+        else:
+            console.print("No locked files recorded in recent cleans.")
+        orphans = find_orphans(list_procs(), temp_roots(), time.time(), 0)
+        for o in orphans:
+            console.print(f"[red]orphan[/red] {o.name}: {len(o.procs)} process(es), {o.age_s / 3600:.1f}h old. "
+                          f"Fix: yuma reap --execute --clean --all")
+
+    @app.command()
+    def serve(
+        port: int = typer.Option(6666, "--port"),
+        host: str = typer.Option("127.0.0.1", "--host", help="Bind address. Loopback by default: there is no login"),
+        interval: float = typer.Option(10.0, "--interval", min=1, help="Seconds between live samples"),
+        allow_host: list[str] = typer.Option(None, "--allow-host", help="Extra Host header name to accept (repeatable)"),
+        show: bool = typer.Option(False, "--open", help="Open the page in the browser"),
+    ):
+        """Live, read-only monitor over HTTP: health, temp growth per family, orphans, events."""
+        import threading
+
+        from yuma.serve import LiveState, make_server
+
+        pol = _policy(console)
+        state = LiveState(pol, interval=interval)
+        try:
+            srv = make_server(state, host, port, allow_host)
+        except OSError as e:
+            console.print(f"[red]Cannot listen on {host}:{port}: {e}[/red]")
+            raise typer.Exit(1)
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            console.print(f"[yellow]Bound to {host}: anyone who can reach this port sees your temp file names "
+                          f"and process list. There is no login.[/yellow]")
+        if 6665 <= port <= 6669:
+            console.print(f"[yellow]Port {port} is on the browser block list (IRC ports): Chrome, Edge and Firefox "
+                          f"refuse to open it. Use curl, or `--port` with another number.[/yellow]")
+        threading.Thread(target=state.run, daemon=True).start()
+        url = f"http://{'localhost' if host in ('127.0.0.1', '0.0.0.0') else host}:{port}/"
+        console.print(f"yuma live at {url}  (read-only, Ctrl+C to stop)")
+        if show:
+            os.startfile(url)  # noqa: S606 - user asked for it
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            console.print("Stopped.")
+        finally:
+            state.stop.set()
+            srv.server_close()
 
     @app.command("pause")
     def pause_cmd(reason: str = typer.Argument("", help="Why (shown in `yuma policy`)")):

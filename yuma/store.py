@@ -19,7 +19,17 @@ CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT NOT NULL, key TEXT, family TEXT,
   message TEXT, data TEXT, dry_run INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_ev ON events(kind, key, ts);
+CREATE TABLE IF NOT EXISTS runs(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, source TEXT NOT NULL, target TEXT, dry_run INTEGER DEFAULT 0,
+  duration_s REAL, workers INTEGER, scanned INTEGER, files INTEGER, bytes_freed INTEGER, bytes_expected INTEGER,
+  locked INTEGER, locked_bytes INTEGER, errors INTEGER, skipped_age INTEGER, skipped_links INTEGER,
+  skipped_excluded INTEGER, quarantine_run TEXT, locked_top TEXT);
+CREATE INDEX IF NOT EXISTS ix_runs_ts ON runs(ts);
 """
+
+RUN_FIELDS = ("ts", "source", "target", "dry_run", "duration_s", "workers", "scanned", "files", "bytes_freed",
+              "bytes_expected", "locked", "locked_bytes", "errors", "skipped_age", "skipped_links",
+              "skipped_excluded", "quarantine_run", "locked_top")
 
 
 class Store:
@@ -62,10 +72,37 @@ class Store:
         snaps = self.snapshots(since=time.time() - 30 * 86400, full_only=full_only)
         return snaps[-1] if snaps else None
 
+    def add_run(self, **run) -> None:
+        """One clean/scan pass over one target. Unknown keys are an error, missing ones are NULL."""
+        bad = set(run) - set(RUN_FIELDS)
+        if bad:
+            raise ValueError(f"unknown run field(s): {', '.join(sorted(bad))}")
+        run.setdefault("ts", time.time())
+        if isinstance(run.get("locked_top"), list):
+            run["locked_top"] = json.dumps(run["locked_top"])
+        run["dry_run"] = int(bool(run.get("dry_run")))
+        cols = list(run)
+        self.db.execute(f"INSERT INTO runs({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                        [run[c] for c in cols])
+        self.db.commit()
+
+    def runs(self, since: float | None = None, include_dry: bool = False) -> list[dict]:
+        q = f"SELECT {','.join(RUN_FIELDS)} FROM runs WHERE ts >= ?"
+        if not include_dry:
+            q += " AND dry_run = 0"
+        out = []
+        for row in self.db.execute(q + " ORDER BY ts", (since or 0,)):
+            r = dict(zip(RUN_FIELDS, row))
+            r["dry_run"] = bool(r["dry_run"])
+            r["locked_top"] = json.loads(r["locked_top"]) if r["locked_top"] else []
+            out.append(r)
+        return out
+
     def prune(self, keep_days: int = 90) -> None:
         cutoff = time.time() - keep_days * 86400
         self.db.execute("DELETE FROM snapshots WHERE ts < ?", (cutoff,))
         self.db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+        self.db.execute("DELETE FROM runs WHERE ts < ?", (cutoff,))
         self.db.commit()
 
     def add_event(self, kind: str, message: str, *, key: str | None = None, family: str | None = None,

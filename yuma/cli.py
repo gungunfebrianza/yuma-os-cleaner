@@ -1,4 +1,5 @@
 """yuma CLI - safe Windows temp cleaner and performance optimizer."""
+import json
 import os
 import sys
 from datetime import datetime
@@ -14,6 +15,8 @@ from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
 from yuma.quarantine import Quarantine, list_runs, purge, restore, run_summary
 from yuma.optimizer import disable_startup_item, list_services, list_startup_items
+from yuma.runlog import record_clean
+from yuma.store import Store
 from yuma.targets import TARGET_REGISTRY, resolve_targets
 
 app = typer.Typer(help="yuma - safe Windows temp cleaner and performance optimizer")
@@ -73,6 +76,17 @@ def _print_locked(result, limit: int = 10) -> None:
     console.print(lt)
 
 
+def _record(result, *, workers: int, dry_run: bool, quarantine_run: str | None = None) -> None:
+    """Store the run for `yuma report`. History is a convenience: a DB problem never breaks a clean."""
+    try:
+        store = Store()
+        record_clean(store, result, workers=workers, source="clean", dry_run=dry_run,
+                     quarantine_run=quarantine_run)
+        store.close()
+    except Exception as e:  # noqa: BLE001
+        console.print(f"[dim]run history not saved: {e}[/dim]")
+
+
 def _filter_admin(targets, allow_admin: bool):
     usable, blocked = [], []
     for t in targets:
@@ -89,6 +103,8 @@ def scan(
     min_age_days: int = typer.Option(7, "--min-age-days", help="Only count files older than this"),
     exclude: list[str] = EXCLUDE_OPT,
     top: int = typer.Option(10, "--top", help="Show the N biggest subfolders per target (0 = off)"),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON only (for scheduled tasks)"),
+    record: bool = typer.Option(True, "--record/--no-record", help="Save the scan in the history DB"),
 ):
     """Dry-run report: what would be deleted, without deleting anything."""
     excludes = _load_excludes(exclude)
@@ -99,6 +115,20 @@ def scan(
         raise typer.Exit(1)
 
     usable, blocked = _filter_admin(targets, is_admin())
+    if as_json:
+        out = []
+        for t in usable:
+            r = clean_target(t, min_age_days=min_age_days, dry_run=True, excludes=excludes)
+            if record:
+                _record(r, workers=1, dry_run=True)
+            out.append({"target": r.target, "files": r.deleted, "bytes": r.bytes_freed, "scanned": r.scanned,
+                        "skipped_age": r.skipped_age, "skipped_excluded": r.skipped_excluded,
+                        "skipped_links": r.skipped_links, "errors": len(r.errors), "roots": r.roots,
+                        "duration_s": round(r.duration_s, 2)})
+        print(json.dumps({"ts": datetime.now().isoformat(timespec="seconds"), "min_age_days": min_age_days,
+                          "skipped_admin": [t.name for t in blocked], "targets": out,
+                          "total_bytes": sum(o["bytes"] for o in out)}, indent=2))
+        return
     if blocked:
         console.print(f"[yellow]Skipping (needs admin):[/yellow] {', '.join(t.name for t in blocked)}")
 
@@ -113,6 +143,8 @@ def scan(
     for t in usable:
         result = _run_target(t, "Scanning", min_age_days=min_age_days, dry_run=True, excludes=excludes)
         results.append(result)
+        if record:
+            _record(result, workers=1, dry_run=True)
         total_bytes += result.bytes_freed
         table.add_row(t.name, str(result.deleted), _human_size(result.bytes_freed), str(len(result.errors)))
 
@@ -212,6 +244,7 @@ def clean(
             excludes=excludes, quarantine=q, prune_empty=prune, workers=workers,
         )
         results.append(result)
+        _record(result, workers=workers, dry_run=dry_run, quarantine_run=q.run_id if q else None)
         if result.skipped_links or result.skipped_excluded:
             console.print(
                 f"[dim]{t.name}: skipped {result.skipped_links} junction/symlink, "
@@ -313,6 +346,13 @@ def restore_cmd(
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(1)
     console.print(f"[green]Restored {restored} file(s).[/green]")
+    try:
+        store = Store()
+        store.add_event("restore", f"restored {restored} file(s) from {run}", key=run,
+                        data={"files": restored, "problems": len(problems)})
+        store.close()
+    except Exception:  # noqa: BLE001  history only
+        pass
     for p in problems[:20]:
         console.print(f"[yellow]{p}[/yellow]")
     if len(problems) > 20:

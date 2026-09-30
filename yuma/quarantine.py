@@ -100,3 +100,46 @@ def restore(run_id: str, base: Path | None = None) -> tuple[int, list[str]]:
             except OSError as e:
                 problems.append(f"{dest}: {e}")
     return restored, problems
+
+
+def _run_created(run_dir: Path) -> float:
+    try:
+        return datetime.strptime(run_dir.name, "%Y%m%d-%H%M%S").timestamp()
+    except ValueError:
+        return run_dir.stat().st_mtime
+
+
+def quarantine_health(keep_days: int, base: Path | None = None, now: float | None = None) -> dict:
+    """Size held, oldest run, days until auto-purge, and how often quarantine was used to undo.
+
+    A file counts as restored when its manifest line exists but the stored copy is gone while the
+    run folder is still there (purge removes whole runs, so it never looks like a restore)."""
+    now = now if now is not None else time.time()
+    runs = []
+    for run_dir in list_runs(base):
+        total = restored = 0
+        manifest = run_dir / "manifest.jsonl"
+        if manifest.exists():
+            with open(manifest, "r", encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    total += 1
+                    if not Path(entry["stored"]).exists():
+                        restored += 1
+        runs.append({"run": run_dir.name, "created": _run_created(run_dir), "files": total,
+                     "restored": restored, "bytes": _dir_size(run_dir),
+                     "days_left": keep_days - (now - run_dir.stat().st_mtime) / 86400})
+    used = sum(1 for r in runs if r["restored"])
+    return {
+        "runs": runs,
+        "bytes": sum(r["bytes"] for r in runs),
+        "oldest": min((r["created"] for r in runs), default=None),
+        "next_purge_days": min((r["days_left"] for r in runs), default=None),
+        "runs_with_restore": used,
+        "restore_rate": (used / len(runs)) if runs else None,
+    }

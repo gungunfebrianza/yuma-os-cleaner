@@ -150,6 +150,64 @@ This only covers tools you launch through `yuma run`.
   `fixed` (inflow dropped below 10% of the first half), `regressed` (started or restarted),
   `ongoing`.
 
+## Report and health
+
+```powershell
+yuma report --open             # one self-contained HTML file, no server
+yuma health                    # score 0-100 with the reason for every lost point
+yuma locked                    # locked files with the holding process, plus orphan groups
+yuma scan --json               # machine-readable, for a daily scheduled task
+```
+
+`yuma report` sections: health and disk forecast, temp by family, growth per family (fixed or
+regressed), leaked versus freed per day, treemap (click to drill), file age histogram, locked files
+and orphans, cleanup effectiveness (freed, time, files per second), quarantine health, and an audit
+of excluded folders. Treemap, age histogram and excluded audit come from one fresh walk of temp
+(about 30 s for 20 GB); `--no-analyze` skips it. The history sections fill as `watch` and `clean`
+run: every clean and scan is stored in the `runs` table, every restore as an event.
+
+- **Health score**: 100 minus penalties for temp size (35), leak rate (25), orphans (20), locked
+  ratio of the last clean (10) and free disk (10). `watch` alerts when it drops below
+  `health_min_score` (default 60).
+- **Age histogram**: buckets at 1, 7, 30 and 365 days. The "safe to clean" figure rounds down to a
+  bucket edge, so it never overstates.
+- **Lock owners**: Windows Restart Manager, best effort. Empty when the lock is gone or unreadable.
+- **Quarantine health**: a file counts as restored when its stored copy left a run that still exists.
+  If nothing was restored across 3+ runs the report suggests deleting directly.
+- **Excluded audit**: size of top-level entries hidden by excludes (`claude` is always excluded).
+- `yuma reap --execute --clean` kills an orphan group, then quarantines the temp entry it held.
+
+## Live monitor (HTTP)
+
+```powershell
+yuma serve                     # http://localhost:6666/
+yuma serve --port 8765 --interval 5 --open
+```
+
+A sampler takes a quick snapshot every `--interval` seconds (default 10, about 2 s of work on 27k
+entries) and the page updates over Server-Sent Events: health score, temp entry count, free disk,
+orphan groups, fastest changing families over the last 10 minutes (change and per hour), health
+parts, orphan processes and recent events. `/report` serves the HTML report (`/report?analyze=1` adds
+the treemap and age histogram, about 30 s, cached for 60 s).
+
+| Path | Content |
+|---|---|
+| `/` | live page |
+| `/api/status` | the same data as JSON |
+| `/stream` | SSE, one JSON status per new sample |
+| `/report`, `/report?analyze=1` | HTML report |
+| `/healthz` | `ok` |
+
+Safety: read-only (only GET and HEAD, everything else is 405). Binds to `127.0.0.1` and rejects any
+`Host` header that is not loopback, which stops DNS-rebinding reads from other web pages. There is
+no login, so binding to another address (`--host 0.0.0.0`) exposes your temp file names and process
+list to that network; you also need `--allow-host <name>` for the name clients use. The server
+does not save snapshots or act on policy: run `yuma watch` for history and cleaning.
+
+**Port 6666 is on the browser block list** (IRC ports 6665-6669). Chrome, Edge and Firefox refuse to
+open it (`ERR_UNSAFE_PORT`), so `http://localhost:6666/` works with `curl` but not in a browser. Pick
+another port for browser use.
+
 ## Command reference
 
 | Command | Purpose |
@@ -166,6 +224,12 @@ This only covers tools you launch through `yuma run`.
 | `digest [--days N] [--html path]` | Summary |
 | `events [--days N] [--kind K] [--limit N]` | Alert and action log |
 | `pause [reason]` / `resume` | Kill switch |
+| `report [--out f] [--days N] [--min-age-days N] [--no-analyze] [--open]` | HTML report |
+| `serve [--port N] [--host H] [--interval S] [--allow-host X] [--open]` | Live HTTP monitor, default port 6666 |
+| `health` | Health score |
+| `locked [--limit N]` | Locked files and their owners |
+| `reap --execute --clean` | Kill orphans, quarantine what they held |
+| `scan --json [--no-record]` | JSON scan, saved to history |
 
 ## Limits
 

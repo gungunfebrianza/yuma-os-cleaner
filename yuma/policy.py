@@ -54,6 +54,7 @@ class Policy:
     new_family_min_entries: int = 5
     new_family_min_mb: float = 100.0
     alert_cooldown_hours: float = 6.0
+    health_min_score: int = 60  # alert when the health score drops below this
     # orphan reaper
     reap_grace_minutes: float = 30.0
     reap_max_cpu_percent: float = 10.0

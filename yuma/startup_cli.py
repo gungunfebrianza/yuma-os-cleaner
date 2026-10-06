@@ -6,6 +6,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from yuma import bootperf
 from yuma.startup import WinBackend, boot_cost
 from yuma.startup_ops import (BUILTIN_PROFILES, apply_profile, delete_profile, load_profiles, plan_profile,
                               profile_names, save_profile, scan_with_history, suggestions, toggle, undo)
@@ -247,3 +248,95 @@ def profile_cmd(action: str = typer.Argument(..., help="list | save | apply | de
             raise typer.Exit(1)
     finally:
         store.close()
+
+
+def _secs(v) -> str:
+    return "-" if v is None else f"{v:g}s"
+
+
+@app.command("boots")
+def boots_cmd(limit: int = typer.Option(15, "--limit"),
+              as_json: bool = typer.Option(False, "--json", help="Machine-readable output")):
+    """Recorded boot times, newest first, and how many startup apps were on for each."""
+    store = Store()
+    try:
+        bootperf.ingest_windows(store, WinBackend(), force=True)
+        data = bootperf.summary(store, limit=limit)
+    finally:
+        store.close()
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    if not data["boots"]:
+        console.print("No boot timings yet. Windows did not log any here. Run `yuma startup probe install` so yuma "
+                      "times every sign-in, or `yuma startup probe` right after signing in.")
+        return
+    t = Table(title=f"Boots (settle time after sign-in, source: {data['metric'] or 'none'})")
+    for col in ("Booted", "Settle", "Total boot", "Desktop at", "Apps on", "Source"):
+        t.add_column(col)
+    for r in data["boots"]:
+        t.add_row(datetime.fromtimestamp(r["boot_start"]).strftime("%m-%d %H:%M"), _secs(r["value_s"]),
+                  _secs(r["total_s"]), _secs(r["desktop_s"]), str(r["enabled"] if r["enabled"] is not None else "-"),
+                  (r["source"] or "-") + ("" if r["settled"] in (None, 1) else " (timed out)"))
+    console.print(t)
+    rec, old = data["recent"], data["older"]
+    if rec["n"] and old["n"]:
+        console.print(f"Median of last {rec['n']}: {rec['median']:g}s; the {old['n']} before that: {old['median']:g}s.")
+
+
+@app.command("effect")
+def effect_cmd(as_json: bool = typer.Option(False, "--json", help="Machine-readable output")):
+    """Did turning things off make boots faster? Compares boots before and after each change."""
+    store = Store()
+    try:
+        _, items = _load(store, fast=True)
+        effs = bootperf.effects(store, items=items)
+    finally:
+        store.close()
+    if as_json:
+        print(json.dumps(effs, indent=2))
+        return
+    if not effs:
+        console.print("No startup changes logged yet.")
+        return
+    colors = {"faster": "green", "slower": "red", "unclear": "yellow"}
+    for e in effs:
+        when = datetime.fromtimestamp(e["ts"]).strftime("%m-%d %H:%M")
+        c = colors.get(e["verdict"], "dim")
+        est = f" (estimated {e['estimated_s']:+g}s saved)" if e["estimated_s"] else ""
+        console.print(f"[dim]{when}[/dim] [{c}]{bootperf.describe(e)}[/{c}]{est}")
+    console.print("[dim]Boot times vary run to run; a verdict needs a few boots on each side.[/dim]")
+
+
+@app.command("probe")
+def probe_cmd(action: str = typer.Argument("run", help="run | install | remove | status"),
+              quiet: bool = typer.Option(False, "--quiet", help="No output (for the logon task)")):
+    """Time how long this PC takes to settle after sign-in. `install` makes that happen at every sign-in."""
+    b = WinBackend()
+    if action in ("install", "remove", "status"):
+        try:
+            console.print(bootperf.probe_task(b, action))
+        except Exception as e:  # noqa: BLE001
+            console.print(f"[red]{action} failed: {e}[/red]")
+            raise typer.Exit(1)
+        return
+    if action != "run":
+        console.print("[red]action must be run, install, remove or status[/red]")
+        raise typer.Exit(1)
+    store = Store()
+    try:
+        if quiet:
+            res = bootperf.probe(store, b)
+        else:
+            with console.status("Waiting for the machine to settle (up to 5 minutes)..."):
+                res = bootperf.probe(store, b)
+    finally:
+        store.close()
+    if quiet:
+        return
+    msg = {"settled": "Settled {settle_s:g}s after the desktop appeared; {observed} startup programs measured.",
+           "timeout": "Still busy after {settle_s:g}s; recorded as a timeout.",
+           "late": "Started {late_s}s after the desktop appeared, too late to time this boot. Use `probe install`.",
+           "already": "This boot was already timed ({settle_s:g}s).",
+           "no-desktop": "No desktop session found, nothing to time."}[res["status"]]
+    console.print(msg.format(**res))

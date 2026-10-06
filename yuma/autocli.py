@@ -163,6 +163,9 @@ def register(app: typer.Typer, console: Console) -> None:
         if once:
             run_tick()
             return
+        if not dry_run:
+            from yuma.bootperf import probe_in_background
+            probe_in_background()
         wait = (interval or pol.interval_minutes) * 60
         console.print(f"Watching every {wait // 60} min. Ctrl+C to stop. "
                       f"{'PAUSED: observe only. ' if is_paused() else ''}")
@@ -417,6 +420,8 @@ def register(app: typer.Typer, console: Console) -> None:
         from yuma.startup_ops import scan_with_history
         state = LiveState(pol, interval=interval, allow_changes=allow_changes,
                           startup_fn=lambda st: scan_with_history(st, unused_days=pol.startup_unused_days))
+        from yuma.bootperf import probe_in_background
+        probe_in_background()
         try:
             srv = make_server(state, host, port, allow_host)
         except OSError as e:

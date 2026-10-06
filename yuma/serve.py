@@ -21,6 +21,7 @@ from yuma.paths import temp_roots
 from yuma.policy import Policy, is_paused
 from yuma.procs import find_orphans, list_procs
 from yuma.snapshot import Snapshot, take_snapshot
+from yuma import bootperf
 from yuma.startup import WinBackend, boot_cost
 from yuma.startup_page import STARTUP_PAGE
 from yuma.startup_ops import (BUILTIN_PROFILES, apply_profile, delete_profile, load_profiles, profile_names,
@@ -194,6 +195,7 @@ def startup_view(state: LiveState, refresh: bool = False) -> dict:
     try:
         log = [{k: e[k] for k in ("ts", "name", "action", "ok", "dry_run", "undone", "via", "detail")}
                for e in store.startup_log(15)]
+        boot = bootperf.summary(store, items=items)
     finally:
         store.close()
     custom = load_profiles()
@@ -202,7 +204,7 @@ def startup_view(state: LiveState, refresh: bool = False) -> dict:
                 for n in profile_names()]
     return {"allow_changes": state.allow_changes, "admin": state.backend.is_admin(), "ts": time.time(),
             "cost": boot_cost(items), "items": [i.to_dict() for i in items], "suggestions": suggestions(items),
-            "profiles": profiles, "log": log}
+            "profiles": profiles, "log": log, "boot": boot}
 
 
 def _changes(body: dict) -> list[tuple[str, bool]]:

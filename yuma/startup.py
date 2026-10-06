@@ -32,6 +32,7 @@ IFEO = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Optio
 APPINIT = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows"
 ACTIVE_SETUP = r"SOFTWARE\Microsoft\Active Setup\Installed Components"
 UWP_BASE = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData"
+DISK_MBPS = 100.0  # assumed disk speed that turns a program's boot-time I/O into seconds
 IMPACT_MS = {"high": 1500, "medium": 500, "low": 100, "none": 0, "unknown": 0}
 USER_WRITABLE = ("\\temp\\", "\\appdata\\local\\temp\\", "\\downloads\\", "\\users\\public\\", "\\$recycle.bin\\")
 LOLBIN = re.compile(r"-enc\b|-encodedcommand|frombase64string|\bmshta\b|\bwscript\b|\bcscript\b|"
@@ -55,6 +56,7 @@ class StartupItem:
     signed: bool | None = None
     impact: str = "unknown"  # high | medium | low | unknown
     impact_ms: int = 0
+    impact_source: str = ""  # boot log | measured | estimate
     dead: bool = False
     suspicious: list[str] = field(default_factory=list)
     verdict: str = "unknown"  # keep | optional | unknown
@@ -497,11 +499,15 @@ def running_stats() -> dict[str, dict]:
     return out
 
 
-def estimate_impact(degr_ms: int | None, proc: dict | None) -> tuple[str, int]:
-    """(level, estimated ms). Boot diagnostics win; otherwise judge by what the running process costs."""
+def estimate_impact(degr_ms: int | None, proc: dict | None, measured: dict | None = None) -> tuple[str, int]:
+    """(level, ms). Windows' boot diagnostics win, then what yuma measured during real boots (CPU seconds plus
+    disk time the program used before the machine settled), otherwise a guess from the running process."""
     if degr_ms:
         lvl = "high" if degr_ms >= 1000 else "medium" if degr_ms >= 300 else "low"
         return lvl, degr_ms
+    if measured:
+        ms = int(measured["cpu_s"] * 1000 + measured["io_mb"] / DISK_MBPS * 1000)
+        return ("high" if ms >= 2500 else "medium" if ms >= 800 else "low"), ms
     if proc:
         mb, cpu = proc["rss"] / 1048576, proc["cpu_s"]
         lvl = "high" if cpu >= 30 or mb >= 400 else "medium" if cpu >= 5 or mb >= 150 else "low"
@@ -525,7 +531,7 @@ def _flags(it: StartupItem, sig: dict | None) -> list[str]:
 
 
 def enrich(items: list[StartupItem], b, *, sigs: dict | None = None, degr: dict | None = None,
-           procs: dict | None = None) -> None:
+           procs: dict | None = None, measured: dict | None = None) -> None:
     for it in items:
         it.target = "" if it.source == "uwp" else parse_target(it.command, b.env)
         if re.match(r"^[a-zA-Z]:\\", it.target) and not b.exists(it.target):
@@ -534,6 +540,7 @@ def enrich(items: list[StartupItem], b, *, sigs: dict | None = None, degr: dict 
     sigs = sigs if sigs is not None else signatures(b, targets)
     degr = degr if degr is not None else {}
     procs = procs if procs is not None else {}
+    measured = measured or {}
     by_target: dict[str, list[StartupItem]] = {}
     for it in items:
         sig = sigs.get(it.target.lower())
@@ -548,7 +555,9 @@ def enrich(items: list[StartupItem], b, *, sigs: dict | None = None, degr: dict 
             it.note = (it.note + " " if it.note else "") + "Target file is missing; this entry does nothing."
         if it.source not in ("runonce",) and it.can_toggle or it.source == "service":
             d = degr.get(os.path.basename(it.target).lower()) or degr.get(stem.lower()) or degr.get(it.name.lower())
-            it.impact, it.impact_ms = estimate_impact(d, procs.get(it.target.lower()))
+            m, proc = measured.get(it.target.lower()), procs.get(it.target.lower())
+            it.impact, it.impact_ms = estimate_impact(d, proc, None if d else m)
+            it.impact_source = "boot log" if d else "measured" if m else "estimate" if proc else ""
         if it.target:
             by_target.setdefault(it.target.lower(), []).append(it)
     for group in by_target.values():
@@ -558,8 +567,10 @@ def enrich(items: list[StartupItem], b, *, sigs: dict | None = None, degr: dict 
                 it.note = (it.note + " " if it.note else "") + f"Same program also starts from {len(group) - 1} other place(s)."
 
 
-def scan(b=None, *, include_system: bool = False, yuma_touched: set[str] | None = None, deep: bool = True) -> list[StartupItem]:
-    """Every startup item, enriched. deep=False skips the slow lookups (signatures, boot log)."""
+def scan(b=None, *, include_system: bool = False, yuma_touched: set[str] | None = None, deep: bool = True,
+         measured: dict | None = None) -> list[StartupItem]:
+    """Every startup item, enriched. deep=False skips the slow lookups (signatures, boot log).
+    `measured` is {lowercase exe path: {cpu_s, io_mb}} from yuma's own boot probe."""
     b = b or WinBackend()
     items = [*collect_run(b), *collect_folder(b)]
     for fn in (lambda: collect_tasks(b, include_system), lambda: collect_services(b, yuma_touched),
@@ -573,7 +584,7 @@ def scan(b=None, *, include_system: bool = False, yuma_touched: set[str] | None 
             procs = running_stats()
         except Exception:  # noqa: BLE001
             procs = {}
-        enrich(items, b, degr=boot_degradation(b), procs=procs)
+        enrich(items, b, degr=boot_degradation(b), procs=procs, measured=measured)
     else:
         enrich(items, b, sigs={}, degr={}, procs={})
     items.sort(key=lambda i: (i.source in ("winlogon", "ifeo", "appinit", "activesetup", "runonce"),

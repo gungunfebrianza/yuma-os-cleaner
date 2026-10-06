@@ -17,6 +17,8 @@ table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--li
 th{cursor:pointer;user-select:none;white-space:nowrap}.tag{display:inline-block;border:1px solid var(--line);border-radius:10px;padding:0 .45rem;font-size:12px;margin:0 .2rem .1rem 0}
 .high{color:var(--bad)}.medium{color:var(--warn)}.low{color:var(--ok)}.keep{color:var(--ok)}.optional{color:var(--acc)}.flag{color:var(--bad);border-color:var(--bad)}
 .sw{min-width:3.2rem;font-weight:600}.sw.on{color:var(--ok);border-color:var(--ok)}.off-row td{opacity:.6}.note{font-size:12px;color:var(--mut)}
+.bars{display:flex;align-items:flex-end;gap:4px;height:70px;margin:.4rem 0}.bars div{flex:1;min-width:6px;background:var(--acc);border-radius:2px 2px 0 0;opacity:.8}
+.faster{color:var(--ok)}.slower{color:var(--bad)}.unclear{color:var(--warn)}
 .toast{position:fixed;right:16px;bottom:16px;max-width:420px;background:var(--card);border:1px solid var(--acc);border-radius:8px;padding:.6rem .9rem;white-space:pre-wrap}
 </style></head><body><main>
 <div class="top"><h1>Startup apps</h1><div class="muted"><a href="/">live</a> &middot; <a href="/report">report</a> &middot; <a href="/api/startup">json</a></div></div>
@@ -44,6 +46,7 @@ th{cursor:pointer;user-select:none;white-space:nowrap}.tag{display:inline-block;
  <button id="prof-save" class="chg">Save current as...</button><button id="prof-del" class="chg">Delete</button><span class="muted" id="prof-about"></span></div>
 <table><thead><tr><th><input type="checkbox" id="all"></th><th data-s="state">State</th><th data-s="name">Name</th><th data-s="source">Source</th>
 <th data-s="publisher">Publisher</th><th data-s="impact">Impact</th><th data-s="verdict">Verdict</th></tr></thead><tbody id="rows"></tbody></table></section>
+<section><h2>Boot time <span class="muted" id="boot-sub"></span></h2><div id="boot-bars" class="bars"></div><div id="boot-eff" class="note"></div></section>
 <section><h2>Change log</h2><div id="log" class="note">none</div></section>
 </main><div id="toast" class="toast" hidden></div><script>
 const TOKEN="__TOKEN__",CHANGES="__CHANGES__"==="1";
@@ -66,6 +69,14 @@ function visible(){
  const q=$('q').value.toLowerCase(),src=$('f-src').value,st=$('f-state').value;
  return V.items.filter(i=>(!src||i.source===src)&&(!q||(i.name+' '+i.publisher+' '+i.command+' '+i.category).toLowerCase().includes(q))
   &&(!st||(st==='on'?i.enabled:st==='off'?!i.enabled:st==='flag'?i.suspicious.length:st==='dead'?i.dead:i.verdict==='optional')))}
+function renderBoot(){
+ const B=V.boot,bars=$('boot-bars'),ef=$('boot-eff');bars.replaceChildren();ef.replaceChildren();
+ if(!B||!B.count){$('boot-sub').textContent='';ef.appendChild(el('div','No boot timings yet. Run `yuma startup probe install` once and yuma times every sign-in; verdicts appear after a few boots.'));return}
+ const rows=B.boots.filter(b=>b.value_s!=null).reverse(),mx=Math.max(...rows.map(b=>b.value_s),1);
+ rows.forEach(b=>{const d=document.createElement('div');d.style.height=Math.max(4,b.value_s/mx*100)+'%';d.title=new Date(b.boot_start*1000).toLocaleString()+': '+b.value_s+' s, '+(b.enabled==null?'?':b.enabled)+' apps on';bars.appendChild(d)});
+ const r=B.recent,o=B.older;$('boot-sub').textContent='settle time after sign-in ('+B.metric+'), last '+r.n+': median '+r.median+' s'+(o.n?' (before: '+o.median+' s)':'');
+ if(!B.effects.length)ef.appendChild(el('div','Change something above and boot a few times: yuma will tell you what it saved.'));
+ B.effects.forEach(e=>ef.appendChild(el('div',new Date(e.ts*1000).toLocaleDateString()+'  '+e.text+(e.estimated_s?'  (estimated '+(e.estimated_s>0?'-':'+')+Math.abs(e.estimated_s)+' s)':''),e.verdict)))}
 const val=(i,k)=>k==='state'?(i.enabled?0:1):k==='impact'?RANK[i.impact]:(i[k]||'').toString().toLowerCase();
 function render(){
  const c=V.cost;$('c-en').textContent=c.enabled;$('c-sec').textContent='~'+c.est_seconds+' s';$('c-hi').textContent=c.high;$('c-fl').textContent=c.suspicious;$('c-dead').textContent=c.dead;
@@ -93,13 +104,13 @@ function render(){
   if(i.unused_days)c2.appendChild(el('span','unused '+i.unused_days+' d','tag'));if(i.duplicates)c2.appendChild(el('span','duplicate','tag'));tr.appendChild(c2);
   tr.appendChild(el('td',i.source+' / '+i.scope));
   tr.appendChild(el('td',i.publisher||(i.signed===false?'unsigned':'-'),i.signed===false?'high':''));
-  tr.appendChild(el('td',i.impact+(i.impact_ms?' (~'+(i.impact_ms/1000).toFixed(1)+' s)':''),i.impact));
+  tr.appendChild(el('td',i.impact+(i.impact_ms?' ('+(i.impact_source==='estimate'||!i.impact_source?'~':'')+(i.impact_ms/1000).toFixed(1)+' s'+(i.impact_source&&i.impact_source!=='estimate'?', '+i.impact_source:'')+')':''),i.impact));
   tr.appendChild(el('td',i.verdict+(i.category!=='other'?' / '+i.category:''),i.verdict));tb.appendChild(tr)});
  const sb=$('sugg-box'),sg=$('sugg');sg.replaceChildren();sb.hidden=!V.suggestions.length||!V.allow_changes;
  V.suggestions.slice(0,12).forEach(s=>sg.appendChild(el('div',s.name+': '+s.why,'note')));
  if(V.suggestions.length>12)sg.appendChild(el('div','...and '+(V.suggestions.length-12)+' more','note'));
  const ps=$('prof'),cur=ps.value;ps.replaceChildren();V.profiles.forEach(p=>{const o=el('option',p.name+(p.builtin?'':' (saved)'));o.value=p.name;ps.appendChild(o)});if(cur)ps.value=cur;profAbout();
- const lg=$('log');lg.replaceChildren();if(!V.log.length)lg.textContent='none';
+ renderBoot();const lg=$('log');lg.replaceChildren();if(!V.log.length)lg.textContent='none';
  V.log.forEach(e=>lg.appendChild(el('div',ago(e.ts)+'  '+e.action+(e.dry_run?' [preview]':'')+'  '+e.name+'  '+(e.dry_run?'':e.undone?'undone':e.ok?'ok':'FAILED '+(e.detail||'')),'note')))}
 function profAbout(){const p=V&&V.profiles.find(x=>x.name===$('prof').value);$('prof-about').textContent=p?p.about:''}
 function chosen(){return V.items.filter(i=>picked.has(i.key)&&i.can_toggle)}

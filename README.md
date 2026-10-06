@@ -101,6 +101,23 @@ baseline. The startup cost (apps, estimated delay, flagged entries) is one part 
 The dashboard is read-only unless started with `--allow-changes`. Writes need a per-run token, a JSON content
 type and a matching Origin, and the web page can never override a protected entry.
 
+### Boot timing: did turning things off help?
+
+```
+yuma startup probe install     # once: a per-user logon task times every sign-in (no admin needed)
+yuma startup boots             # recorded boots: settle time, apps on
+yuma startup effect            # before/after verdict for each batch of changes
+yuma startup probe remove
+```
+
+The probe starts 20 seconds after sign-in, waits until CPU and disk go quiet and stay quiet for 15 seconds, and
+records that settle time plus the CPU seconds and disk traffic of every startup program in the meantime. Where
+Windows logged its own boot diagnostics (event 100) those figures are used instead. `effect` compares the median
+of up to 5 boots before a batch of changes with up to 5 after it, and says "no clear change" when the difference is
+inside the normal run-to-run spread, so one lucky boot is never called a win. Impact values labelled `measured` or
+`boot log` in the dashboard come from these numbers; `~` marks a guess. `yuma watch` and `yuma serve` also time the
+current boot if they were started within two minutes of sign-in.
+
 ## Proactive mode
 
 yuma can watch temp on its own, find who is leaking, and act only where you allow it.

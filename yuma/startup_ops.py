@@ -13,6 +13,7 @@ import sys
 import time
 from dataclasses import dataclass
 
+from yuma import bootperf
 from yuma.paths import state_dir
 from yuma.startup import StartupItem, WinBackend, boot_cost, running_stats, scan, set_state
 from yuma.startup_kb import PROFILE_DISABLES
@@ -235,8 +236,14 @@ def scan_with_history(store: Store, b=None, *, now: float | None = None, track: 
     """Full scan plus usage tracking. `track=False` leaves the usage table alone (read-only callers)."""
     b = b or WinBackend()
     now = now if now is not None else time.time()
-    items = scan(b, include_system=include_system, yuma_touched=store.startup_touched_services())
+    items = scan(b, include_system=include_system, yuma_touched=store.startup_touched_services(),
+                 measured=bootperf.measured_by_target(store))
     if track:
+        try:
+            bootperf.record_boot(store, items)
+            bootperf.ingest_windows(store, b)
+        except Exception:  # noqa: BLE001 - boot history is a bonus signal
+            pass
         try:
             update_usage(store, items, now, running_stats(), visible_window_pids())
         except Exception:  # noqa: BLE001 - usage is a bonus signal

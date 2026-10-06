@@ -34,6 +34,14 @@ CREATE TABLE IF NOT EXISTS startup_seen(
 CREATE TABLE IF NOT EXISTS startup_usage(
   key TEXT PRIMARY KEY, first_seen REAL, last_running REAL, last_window REAL,
   samples INTEGER DEFAULT 0, running_samples INTEGER DEFAULT 0, window_samples INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS boots(
+  boot_start INTEGER PRIMARY KEY, recorded REAL, desktop_s REAL, settle_s REAL, settled INTEGER,
+  boot_ms INTEGER, main_ms INTEGER, post_ms INTEGER, win_apps INTEGER,
+  enabled INTEGER, est_ms INTEGER, enabled_keys TEXT);
+CREATE TABLE IF NOT EXISTS startup_obs(
+  boot_start INTEGER NOT NULL, label TEXT NOT NULL, source TEXT NOT NULL,
+  cpu_s REAL, io_mb REAL, rss_mb REAL, offset_s REAL, degr_ms INTEGER,
+  PRIMARY KEY(boot_start, label, source));
 """
 
 RUN_FIELDS = ("ts", "source", "target", "dry_run", "duration_s", "workers", "scanned", "files", "bytes_freed",
@@ -206,3 +214,62 @@ class Store:
             (key, now, now if running else None, now if window else None, int(running), int(window),
              int(running), int(window), int(running), now, int(window), now))
         self.db.commit()
+
+    # ---- boot timing ----
+    BOOT_MATCH_S = 300  # two sources describing the same boot differ by less than this
+
+    def boot_upsert(self, boot_start: float, *, keep_first: tuple = ("enabled", "est_ms", "enabled_keys"),
+                    **fields) -> int:
+        """Create or update the row for one boot. Fields left as None never erase data; fields named in
+        `keep_first` are written only when the row has none yet (the config as first seen)."""
+        row = self.db.execute("SELECT boot_start FROM boots WHERE boot_start BETWEEN ? AND ? "
+                              "ORDER BY ABS(boot_start - ?) LIMIT 1",
+                              (boot_start - self.BOOT_MATCH_S, boot_start + self.BOOT_MATCH_S, boot_start)).fetchone()
+        key = row[0] if row else int(boot_start)
+        if not row:
+            self.db.execute("INSERT INTO boots(boot_start, recorded) VALUES (?,?)", (key, time.time()))
+        for col, val in fields.items():
+            if val is None:
+                continue
+            if isinstance(val, (list, dict)):
+                val = json.dumps(val)
+            if col in keep_first:
+                self.db.execute(f"UPDATE boots SET {col}=? WHERE boot_start=? AND {col} IS NULL", (val, key))
+            else:
+                self.db.execute(f"UPDATE boots SET {col}=? WHERE boot_start=?", (val, key))
+        self.db.commit()
+        return key
+
+    def boots(self, limit: int = 60) -> list[dict]:
+        cols = ("boot_start", "recorded", "desktop_s", "settle_s", "settled", "boot_ms", "main_ms", "post_ms",
+                "win_apps", "enabled", "est_ms", "enabled_keys")
+        rows = self.db.execute(f"SELECT {','.join(cols)} FROM boots ORDER BY boot_start DESC LIMIT ?",
+                               (limit,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(zip(cols, r))
+            d["enabled_keys"] = json.loads(d["enabled_keys"]) if d["enabled_keys"] else None
+            out.append(d)
+        return out
+
+    def obs_add(self, boot_start: int, rows: list[dict]) -> None:
+        self.db.executemany(
+            "INSERT OR REPLACE INTO startup_obs(boot_start,label,source,cpu_s,io_mb,rss_mb,offset_s,degr_ms) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            [(boot_start, r["label"], r["source"], r.get("cpu_s"), r.get("io_mb"), r.get("rss_mb"),
+              r.get("offset_s"), r.get("degr_ms")) for r in rows])
+        self.db.commit()
+
+    def obs_recent(self, last_boots: int = 5) -> dict[tuple[str, str], list[dict]]:
+        """{(source, label): [observation, ...]} from the newest `last_boots` boots that have any."""
+        starts = [r[0] for r in self.db.execute(
+            "SELECT DISTINCT boot_start FROM startup_obs ORDER BY boot_start DESC LIMIT ?", (last_boots,)).fetchall()]
+        if not starts:
+            return {}
+        q = ",".join("?" * len(starts))
+        cols = ("label", "source", "cpu_s", "io_mb", "rss_mb", "offset_s", "degr_ms", "boot_start")
+        out: dict[tuple[str, str], list[dict]] = {}
+        for r in self.db.execute(f"SELECT {','.join(cols)} FROM startup_obs WHERE boot_start IN ({q})", starts):
+            d = dict(zip(cols, r))
+            out.setdefault((d["source"], d["label"]), []).append(d)
+        return out

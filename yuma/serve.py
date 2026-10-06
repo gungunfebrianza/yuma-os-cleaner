@@ -1,11 +1,14 @@
-"""`yuma serve`: read-only live monitor over HTTP (stdlib only).
+"""`yuma serve`: live monitor over HTTP (stdlib only).
 
 A sampler thread takes a quick snapshot every few seconds; the server shows the latest state and
-streams it to browsers over Server-Sent Events. Nothing here can change the machine: no endpoint
-accepts a write, and only GET/HEAD are served. The default bind is loopback and the Host header is
-checked, so a web page on another origin cannot read the data through DNS rebinding.
+streams it to browsers over Server-Sent Events. By default nothing here can change the machine: only
+GET/HEAD are served. With `allow_changes` the /startup page can turn startup apps on and off; those POSTs
+need a per-run token, a JSON content type and a matching Origin. The default bind is loopback and the Host
+header is checked, so a web page on another origin cannot read the data through DNS rebinding.
 """
+import hmac
 import json
+import secrets
 import sys
 import threading
 import time
@@ -18,6 +21,10 @@ from yuma.paths import temp_roots
 from yuma.policy import Policy, is_paused
 from yuma.procs import find_orphans, list_procs
 from yuma.snapshot import Snapshot, take_snapshot
+from yuma.startup import WinBackend, boot_cost
+from yuma.startup_page import STARTUP_PAGE
+from yuma.startup_ops import (BUILTIN_PROFILES, apply_profile, delete_profile, load_profiles, profile_names,
+                              save_profile, suggestions, toggle, undo)
 from yuma.store import Store
 
 SAMPLES_KEPT = 360  # 1 hour at the default 10 s
@@ -27,14 +34,25 @@ ORPHANS_EVERY_S = 30
 RATE_WINDOW_S = 600
 TOP_FAMILIES = 40
 REPORT_TTL_S = 60
+STARTUP_TTL_S = 60
+STARTUP_EVERY_S = 600
+MAX_BODY = 65536
 
 
 class LiveState:
     """Everything the page shows. One writer (the sampler), many readers, guarded by a lock."""
 
     def __init__(self, policy: Policy, roots: list[str] | None = None, interval: float = 10.0,
-                 snapshot_fn=take_snapshot, procs_fn=list_procs, store_factory=Store):
+                 snapshot_fn=take_snapshot, procs_fn=list_procs, store_factory=Store, startup_fn=None,
+                 backend=None, allow_changes: bool = False):
+        """startup_fn(store) -> list of startup items; None turns the startup page off."""
         self.policy, self.interval = policy, interval
+        self.startup_fn, self.backend, self.allow_changes = startup_fn, backend or WinBackend(), allow_changes
+        self.startup_cost: dict | None = None
+        self._startup: list | None = None
+        self._startup_at = 0.0
+        self._startup_lock = threading.Lock()
+        self._change_lock = threading.Lock()
         self.roots = roots if roots is not None else temp_roots()
         self._snapshot_fn, self._procs_fn, self._store_factory = snapshot_fn, procs_fn, store_factory
         self.started = time.time()
@@ -85,7 +103,8 @@ class LiveState:
                 runs = store.runs(since=snap.ts - 14 * 86400)
             finally:
                 store.close()
-            h = compute_health(self.policy, hist + [snap], len(self._orphans), runs, snap.ts)
+            h = compute_health(self.policy, hist + [snap], len(self._orphans), runs, snap.ts,
+                               startup=self.startup_cost)
             value = {"score": h.score, "grade": h.grade,
                      "parts": [{"name": p.name, "penalty": round(p.penalty, 1), "max": p.max_penalty,
                                 "detail": p.detail} for p in h.parts]}
@@ -95,7 +114,34 @@ class LiveState:
         with self._lock:
             self._health, self._health_at = value, snap.ts
 
+    def get_startup(self, refresh: bool = False) -> list | None:
+        """Cached startup scan (slow: signatures, boot log). None when startup support is off."""
+        if self.startup_fn is None:
+            return None
+        with self._startup_lock:
+            if refresh or self._startup is None or time.time() - self._startup_at > STARTUP_TTL_S:
+                store = self._store_factory()
+                try:
+                    self._startup = self.startup_fn(store)
+                finally:
+                    store.close()
+                self._startup_at = time.time()
+                self.startup_cost = boot_cost(self._startup)
+            return self._startup
+
+    def _startup_loop(self) -> None:
+        """Keeps the cached scan and the health score's startup part fresh, off the sampler thread."""
+        while not self.stop.is_set():
+            try:
+                self.get_startup(refresh=True)
+            except Exception as e:  # noqa: BLE001
+                with self._lock:
+                    self._error = f"startup scan failed: {e}"
+            self.stop.wait(STARTUP_EVERY_S)
+
     def run(self) -> None:
+        if self.startup_fn is not None:
+            threading.Thread(target=self._startup_loop, daemon=True).start()
         while not self.stop.is_set():
             try:
                 self.sample_once()
@@ -112,7 +158,7 @@ class LiveState:
             orphans, health, err, ms = list(self._orphans), self._health, self._error, self._sample_ms
         out = {"ts": now, "uptime_s": int(now - self.started), "interval": self.interval, "paused": is_paused(),
                "roots": self.roots, "sample_ms": ms, "error": err, "health": health, "orphans": orphans,
-               "temp": None, "families": [], "samples": [{"ts": t, "entries": e, "free": f} for t, e, f in samples]}
+               "startup": self.startup_cost, "temp": None, "families": [], "samples": [{"ts": t, "entries": e, "free": f} for t, e, f in samples]}
         if snap is not None:
             out["temp"] = {"ts": snap.ts, "entries": snap.total_entries, "free_bytes": snap.free_bytes,
                            "disk_bytes": snap.disk_bytes}
@@ -139,6 +185,95 @@ class LiveState:
             out["last_full"], out["events"] = None, []
             out["error"] = out["error"] or f"history unavailable: {e}"
         return out
+
+
+# ---- startup API (pure functions over LiveState, so they are testable without HTTP) ----
+def startup_view(state: LiveState, refresh: bool = False) -> dict:
+    items = state.get_startup(refresh) or []
+    store = state._store_factory()
+    try:
+        log = [{k: e[k] for k in ("ts", "name", "action", "ok", "dry_run", "undone", "via", "detail")}
+               for e in store.startup_log(15)]
+    finally:
+        store.close()
+    custom = load_profiles()
+    profiles = [{"name": n, "builtin": n in BUILTIN_PROFILES,
+                 "about": BUILTIN_PROFILES.get(n) or f"saved: {len(custom[n]['enabled'])} on, {len(custom[n]['disabled'])} off"}
+                for n in profile_names()]
+    return {"allow_changes": state.allow_changes, "admin": state.backend.is_admin(), "ts": time.time(),
+            "cost": boot_cost(items), "items": [i.to_dict() for i in items], "suggestions": suggestions(items),
+            "profiles": profiles, "log": log}
+
+
+def _changes(body: dict) -> list[tuple[str, bool]]:
+    raw = body.get("changes")
+    if not isinstance(raw, list) or not raw or len(raw) > 200:
+        raise ValueError("changes must be a list of 1-200 {key, enabled}")
+    out = []
+    for c in raw:
+        if not isinstance(c, dict) or not isinstance(c.get("key"), str) or not isinstance(c.get("enabled"), bool):
+            raise ValueError("each change needs a string key and a boolean enabled")
+        out.append((c["key"], c["enabled"]))
+    return out
+
+
+def startup_action(state: LiveState, route: str, body: dict) -> tuple[int, dict]:
+    """Apply one POST. Returns (http status, json body). Protected entries are never forced from here."""
+    if state.startup_fn is None:
+        return 404, {"error": "startup support is off"}
+    dry = bool(body.get("dry_run"))
+    with state._change_lock:
+        items = state.get_startup(refresh=True) or []
+        by_key = {i.key: i for i in items}
+        store = state._store_factory()
+        try:
+            admin = state.backend.is_admin()
+            if route in ("toggle", "bulk"):
+                if route == "toggle":
+                    if not isinstance(body.get("key"), str) or not isinstance(body.get("enabled"), bool):
+                        return 400, {"error": "toggle needs a string key and a boolean enabled"}
+                    changes = [(body["key"], body["enabled"])]
+                else:
+                    changes = _changes(body)
+                results = []
+                for key, want in changes:
+                    it = by_key.get(key)
+                    if it is None:
+                        results.append({"key": key, "name": key, "ok": False, "status": "missing",
+                                        "message": "no such startup entry (list is stale, refresh)"})
+                        continue
+                    results.append(toggle(store, state.backend, it, want, dry_run=dry, via="dashboard",
+                                          is_admin=admin).to_dict())
+            elif route == "undo":
+                n = body.get("count", 1)
+                if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 20:
+                    return 400, {"error": "count must be 1-20"}
+                results = [r.to_dict() for r in undo(store, state.backend, items, n, dry_run=dry, via="dashboard",
+                                                     is_admin=admin)]
+            elif route == "profile/apply":
+                name = body.get("name")
+                if name not in profile_names():
+                    return 400, {"error": "unknown profile"}
+                results = [r.to_dict() for r in apply_profile(store, state.backend, items, name, dry_run=dry,
+                                                              via="dashboard", is_admin=admin)]
+            elif route in ("profile/save", "profile/delete"):
+                name = body.get("name")
+                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40 or name in BUILTIN_PROFILES:
+                    return 400, {"error": "profile name must be 1-40 characters and not a built-in name"}
+                if route == "profile/save":
+                    save_profile(name.strip(), items)
+                elif not delete_profile(name):
+                    return 400, {"error": "no such saved profile"}
+                results = []
+            else:
+                return 404, {"error": "unknown action"}
+        except ValueError as e:
+            return 400, {"error": str(e)}
+        finally:
+            store.close()
+        if not dry:
+            state.get_startup(refresh=True)
+    return 200, {"results": results, "view": startup_view(state)}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -173,6 +308,17 @@ class _Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == "/":
             self._send(200, LIVE_PAGE.encode(), "text/html; charset=utf-8")
+        elif url.path == "/startup" and self.state.startup_fn is not None:
+            page = STARTUP_PAGE.replace("__TOKEN__", self.server.token).replace(  # type: ignore[attr-defined]
+                "__CHANGES__", "1" if self.state.allow_changes else "0")
+            self._send(200, page.encode(), "text/html; charset=utf-8")
+        elif url.path == "/api/startup" and self.state.startup_fn is not None:
+            try:
+                view = startup_view(self.state, parse_qs(url.query).get("refresh", ["0"])[0] == "1")
+            except Exception as e:  # noqa: BLE001
+                self._send(500, json.dumps({"error": f"startup scan failed: {e}"}).encode(), "application/json")
+                return
+            self._send(200, json.dumps(view).encode(), "application/json")
         elif url.path == "/api/status":
             self._send(200, json.dumps(self.state.status()).encode(), "application/json")
         elif url.path == "/healthz":
@@ -192,7 +338,43 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = _method_not_allowed  # noqa: N815
+    do_PUT = do_DELETE = do_PATCH = _method_not_allowed  # noqa: N815
+
+    def do_POST(self) -> None:  # noqa: N802
+        url = urlsplit(self.path)
+        if not self._host_ok():
+            self._send(403, b"forbidden host", "text/plain")
+        elif not self.server.allow_changes or not url.path.startswith("/api/startup/"):  # type: ignore[attr-defined]
+            self._method_not_allowed()
+        else:
+            self._post_startup(url.path[len("/api/startup/"):])
+
+    def _json(self, code: int, data: dict) -> None:
+        self._send(code, json.dumps(data).encode(), "application/json")
+
+    def _post_startup(self, route: str) -> None:
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
+            return self._json(403, {"error": "cross-origin request refused"})
+        if "application/json" not in (self.headers.get("Content-Type") or ""):
+            return self._json(415, {"error": "send application/json"})
+        sent = self.headers.get("X-Yuma-Token") or ""
+        if not hmac.compare_digest(sent.encode(), self.server.token.encode()):  # type: ignore[attr-defined]
+            return self._json(403, {"error": "bad or missing token (reload the page)"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 < length <= MAX_BODY:
+                return self._json(400, {"error": "body missing or too large"})
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            return self._json(400, {"error": "body must be a JSON object"})
+        try:
+            code, data = startup_action(self.state, route, body)
+        except Exception as e:  # noqa: BLE001 - never leak a traceback to the browser
+            code, data = 500, {"error": f"{type(e).__name__}: {e}"}
+        self._json(code, data)
 
     def _stream(self) -> None:
         self.send_response(200)
@@ -249,11 +431,13 @@ class _Server(ThreadingHTTPServer):
 
 def make_server(state: LiveState, host: str = "127.0.0.1", port: int = 6666,
                 extra_hosts: list[str] | None = None) -> ThreadingHTTPServer:
+    """Writes are allowed only when state.allow_changes is set."""
     """extra_hosts: Host header names accepted besides loopback (needed when bound beyond loopback)."""
     allowed = {"localhost", "127.0.0.1", "::1", host.lower(), *(h.lower() for h in extra_hosts or [])}
     handler = type("YumaHandler", (_Handler,), {"state": state, "allowed_hosts": allowed})
     srv = _Server((host, port), handler)
     srv.report_cache, srv.report_lock = {}, threading.Lock()  # type: ignore[attr-defined]
+    srv.token, srv.allow_changes = secrets.token_urlsafe(24), state.allow_changes  # type: ignore[attr-defined]
     return srv
 
 
@@ -274,7 +458,7 @@ polyline{fill:none;stroke:var(--acc);stroke-width:2}.banner{border-color:var(--w
 .ev{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-word}
 </style></head><body><main>
 <div class="top"><h1>yuma live</h1><div class="muted"><span id="dot" class="dot"></span><span id="conn">connecting</span>
- &middot; <a href="/report">report</a> &middot; <a href="/report?analyze=1">report + treemap</a> &middot; <a href="/api/status">json</a></div></div>
+ &middot; <a href="/startup">startup apps</a> &middot; <a href="/report">report</a> &middot; <a href="/report?analyze=1">report + treemap</a> &middot; <a href="/api/status">json</a></div></div>
 <div id="banner" class="card banner" hidden></div>
 <div class="grid">
  <div class="card"><div class="muted">Health</div><div id="score" class="big">-</div><div id="grade" class="muted"></div></div>

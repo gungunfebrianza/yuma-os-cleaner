@@ -130,7 +130,7 @@ def test_health_score_parts():
     bad = compute_health(pol, bad_snaps, 3, runs, now)
     assert bad.score < 40 and bad.grade == "poor"
     names = {p.name: p for p in bad.parts}
-    assert names["orphans"].penalty == 20 and names["temp size"].penalty == 35
+    assert names["orphans"].penalty == 20 and names["temp size"].penalty == 30
     assert sum(p.max_penalty for p in bad.parts) == 100
 
 

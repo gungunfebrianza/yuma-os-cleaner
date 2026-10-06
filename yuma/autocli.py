@@ -10,6 +10,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from yuma.admin import is_admin
 from yuma.attribute import attribute, make_fix_prompt
 from yuma.digest import build_digest, render_html, render_text
 from yuma.families import family_of
@@ -140,14 +141,19 @@ def register(app: typer.Typer, console: Console) -> None:
         store = Store()
 
         def run_tick():
+            from yuma.startup_ops import scan_with_history
             rep = tick(pol, store, dry_run=dry_run, force=now, logon=logon,
-                       notify=toast if notify else None)
+                       notify=toast if notify else None,
+                       startup_fn=lambda st: scan_with_history(st, track=not dry_run,
+                                                               unused_days=pol.startup_unused_days))
             console.print(f"[dim]{datetime.now():%H:%M:%S}[/dim] {rep.snapshot.total_entries:,} entries, "
                           f"{'full' if rep.snapshot.full else 'quick'}, trigger={rep.trigger}, "
                           f"{len(rep.alerts)} alert(s), {len(rep.orphans)} orphan group(s), "
                           f"{_hb(rep.actions.bytes_freed) if rep.actions else '0 B'} freed")
             for a in rep.alerts:
                 console.print(f"  [yellow]{a.message}[/yellow]")
+            for m in rep.new_startup:
+                console.print(f"  [yellow]{m}[/yellow]")
             for s in rep.skipped:
                 console.print(f"  [dim]{s}[/dim]")
             if rep.actions:
@@ -398,14 +404,19 @@ def register(app: typer.Typer, console: Console) -> None:
         interval: float = typer.Option(10.0, "--interval", min=1, help="Seconds between live samples"),
         allow_host: list[str] = typer.Option(None, "--allow-host", help="Extra Host header name to accept (repeatable)"),
         show: bool = typer.Option(False, "--open", help="Open the page in the browser"),
+        allow_changes: bool = typer.Option(False, "--allow-changes",
+                                           help="Let the /startup page turn startup apps on and off (default: read-only)"),
     ):
-        """Live, read-only monitor over HTTP: health, temp growth per family, orphans, events."""
+        """Live monitor over HTTP: health, temp growth per family, orphans, events, startup apps.
+        Read-only unless --allow-changes is given."""
         import threading
 
         from yuma.serve import LiveState, make_server
 
         pol = _policy(console)
-        state = LiveState(pol, interval=interval)
+        from yuma.startup_ops import scan_with_history
+        state = LiveState(pol, interval=interval, allow_changes=allow_changes,
+                          startup_fn=lambda st: scan_with_history(st, unused_days=pol.startup_unused_days))
         try:
             srv = make_server(state, host, port, allow_host)
         except OSError as e:
@@ -419,7 +430,11 @@ def register(app: typer.Typer, console: Console) -> None:
                           f"refuse to open it. Use curl, or `--port` with another number.[/yellow]")
         threading.Thread(target=state.run, daemon=True).start()
         url = f"http://{'localhost' if host in ('127.0.0.1', '0.0.0.0') else host}:{port}/"
-        console.print(f"yuma live at {url}  (read-only, Ctrl+C to stop)")
+        console.print(f"yuma live at {url}  ({'startup changes allowed' if allow_changes else 'read-only'}, "
+                      f"startup apps at {url}startup, Ctrl+C to stop)")
+        if allow_changes and not is_admin():
+            console.print("[yellow]Not elevated: machine-wide startup entries, services and system tasks "
+                          "will be shown but locked.[/yellow]")
         if show:
             os.startfile(url)  # noqa: S606 - user asked for it
         try:

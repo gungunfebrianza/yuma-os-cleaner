@@ -10,11 +10,11 @@ from rich.console import Console
 from rich.table import Table
 
 from yuma.admin import is_admin
-from yuma import autocli
+from yuma import autocli, startup_cli
 from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
 from yuma.quarantine import Quarantine, list_runs, purge, restore, run_summary
-from yuma.optimizer import disable_startup_item, list_services, list_startup_items
+from yuma.optimizer import list_services, list_startup_items
 from yuma.runlog import record_clean
 from yuma.store import Store
 from yuma.targets import TARGET_REGISTRY, resolve_targets
@@ -22,6 +22,7 @@ from yuma.targets import TARGET_REGISTRY, resolve_targets
 app = typer.Typer(help="yuma - safe Windows temp cleaner and performance optimizer")
 console = Console()
 autocli.register(app, console)
+app.add_typer(startup_cli.app, name="startup")
 
 
 def _human_size(n: int) -> str:
@@ -281,7 +282,7 @@ def clean(
 
 @app.command()
 def optimize(
-    startup: bool = typer.Option(False, "--startup", help="List startup (Run key) entries"),
+    startup: bool = typer.Option(False, "--startup", help="List startup (Run key) entries; `yuma startup` has the full view"),
     services: bool = typer.Option(False, "--services", help="List Windows services"),
     disable: str = typer.Option(None, "--disable", help="Startup item name to disable (needs --hive)"),
     hive: str = typer.Option("HKCU", "--hive", help="HKCU or HKLM, used with --disable"),
@@ -291,13 +292,25 @@ def optimize(
         if hive == "HKLM" and not is_admin():
             console.print("[red]Disabling an HKLM entry needs admin. Re-run elevated.[/red]")
             raise typer.Exit(1)
-        confirmed = typer.confirm(f"Disable startup item '{disable}' ({hive})?")
+        confirmed = typer.confirm(f"Disable startup item '{disable}' ({hive})? (reversible: yuma startup undo)")
         if not confirmed:
             console.print("Aborted.")
             raise typer.Exit(0)
-        disable_startup_item(disable, hive)
-        console.print(f"[green]Disabled:[/green] {disable}")
-        return
+        from yuma.startup import WinBackend, scan
+        from yuma.startup_ops import toggle
+        store, b = Store(), WinBackend()
+        try:
+            scope = "user" if hive == "HKCU" else "machine"
+            hits = [i for i in scan(b, deep=False) if i.source == "run" and i.scope == scope
+                    and i.name.lower() == disable.lower()]
+            if not hits:
+                console.print(f"[red]No {hive} Run entry named '{disable}'. See `yuma startup list`.[/red]")
+                raise typer.Exit(1)
+            res = toggle(store, b, hits[0], False, via="optimize")
+        finally:
+            store.close()
+        console.print(f"[{'green' if res.ok else 'red'}]{res.message}[/]")
+        raise typer.Exit(0 if res.ok else 1)
 
     if not startup and not services:
         startup = services = True

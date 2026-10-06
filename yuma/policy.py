@@ -55,6 +55,8 @@ class Policy:
     new_family_min_mb: float = 100.0
     alert_cooldown_hours: float = 6.0
     health_min_score: int = 60  # alert when the health score drops below this
+    startup_alerts: bool = True  # alert when a new startup entry appears
+    startup_unused_days: float = 7.0  # flag a running startup app with no window for this long
     # orphan reaper
     reap_grace_minutes: float = 30.0
     reap_max_cpu_percent: float = 10.0
@@ -123,6 +125,8 @@ min_gain_mb = 200           # skip a clean worth less than this
 temp_gb = 5                 # alert when temp grows past this
 rate_mb_per_hour = 500      # alert when a family grows faster than this
 rate_entries_per_hour = 30  # ...or creates this many new entries per hour
+startup_alerts = true       # alert when a new app registers itself to start automatically
+startup_unused_days = 7     # flag startup apps that run but never show a window for this long
 
 [[rule]]
 match = "webscout-*"

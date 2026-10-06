@@ -48,6 +48,7 @@ class TickReport:
     trigger: str = "none"
     skipped: list[str] = field(default_factory=list)  # why an action did not run
     health: Health | None = None
+    new_startup: list[str] = field(default_factory=list)  # messages for startup entries that just appeared
 
 
 def _reclaimable(policy: Policy, snap: Snapshot) -> int:
@@ -63,7 +64,9 @@ def _reclaimable(policy: Policy, snap: Snapshot) -> int:
 def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: float | None = None,
          dry_run: bool = False, force: bool = False, logon: bool = False,
          notify: Callable[[str, str], object] | None = None, idle_fn: Callable[[], float] = idle_seconds,
-         procs_fn=list_procs, audit: AuditLogger | None = None, quarantine_base=None) -> TickReport:
+         procs_fn=list_procs, audit: AuditLogger | None = None, quarantine_base=None,
+         startup_fn: Callable[[Store], list] | None = None) -> TickReport:
+    """startup_fn(store) returns the current startup items; None skips startup checks (the default)."""
     now = now if now is not None else time.time()
     roots = roots if roots is not None else temp_roots()
     paused = is_paused()
@@ -113,8 +116,25 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
         store.add_event("reap", desc, key=o.entry_path, family=o.name, ts=now,
                         data={"pids": [p.pid for p in o.procs]})
 
+    # 3b. startup entries: alert on new ones, feed the boot cost into the health score
+    cost = None
+    if startup_fn is not None:
+        try:
+            from yuma.startup import boot_cost
+            from yuma.startup_ops import detect_new, startup_alerts
+            items = startup_fn(store)
+            cost = boot_cost(items)
+            if policy.startup_alerts:
+                rep.new_startup = startup_alerts(store, detect_new(store, items, now, record=not dry_run), now,
+                                                 notify=notify, dry_run=dry_run)
+            elif not dry_run:
+                detect_new(store, items, now)
+        except Exception as e:  # noqa: BLE001 - a broken startup scan must not stop the cleaner
+            rep.skipped.append(f"startup scan failed: {e}")
+
     # health score: one number, alert when it drops under the policy floor
-    rep.health = compute_health(policy, prev + [snap], len(rep.orphans), store.runs(since=now - 14 * 86400), now)
+    rep.health = compute_health(policy, prev + [snap], len(rep.orphans), store.runs(since=now - 14 * 86400), now,
+                                startup=cost)
     if rep.health.score < policy.health_min_score and \
             not store.recently("alert", "health", policy.alert_cooldown_hours * 3600, now):
         worst = max(rep.health.parts, key=lambda p: p.penalty)

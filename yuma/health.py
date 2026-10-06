@@ -9,7 +9,7 @@ from yuma.policy import Policy
 from yuma.snapshot import Snapshot
 
 GB = 1024**3
-WEIGHTS = {"temp size": 35, "leak rate": 25, "orphans": 20, "locked files": 10, "free disk": 10}
+WEIGHTS = {"temp size": 30, "leak rate": 20, "orphans": 20, "locked files": 10, "free disk": 10, "startup": 10}
 
 
 @dataclass
@@ -42,7 +42,8 @@ def leak_bytes_per_day(snaps: list[Snapshot], now: float, days: float = 3.0) -> 
 
 
 def compute_health(policy: Policy, snaps: list[Snapshot], orphan_groups: int, runs: list[dict],
-                   now: float) -> Health:
+                   now: float, startup: dict | None = None) -> Health:
+    """`startup` is startup.boot_cost(): enabled apps, high-impact ones and estimated boot delay."""
     parts: list[Part] = []
     last = snaps[-1] if snaps else None
     last_full = next((s for s in reversed(snaps) if s.full), None)
@@ -75,6 +76,16 @@ def compute_health(policy: Policy, snaps: list[Snapshot], orphan_groups: int, ru
         parts.append(Part("free disk", pen, WEIGHTS["free disk"], f"{last.free_bytes / GB:.1f} GB free"))
     else:
         parts.append(Part("free disk", 0.0, WEIGHTS["free disk"], "unknown"))
+
+    if startup:
+        # 12+ apps or ~20 s of estimated boot delay is the worst case; unsigned/suspicious entries count extra
+        load = max(_clamp((startup["enabled"] - 4) / 10), _clamp(startup["est_seconds"] / 20))
+        pen = WEIGHTS["startup"] * _clamp(load + 0.3 * min(startup.get("suspicious", 0), 2))
+        parts.append(Part("startup", pen, WEIGHTS["startup"],
+                          f"{startup['enabled']} startup apps, ~{startup['est_seconds']:g}s boot delay"
+                          + (f", {startup['suspicious']} suspicious" if startup.get("suspicious") else "")))
+    else:
+        parts.append(Part("startup", 0.0, WEIGHTS["startup"], "not scanned"))
 
     score = max(0, round(100 - sum(p.penalty for p in parts)))
     return Health(score, "good" if score >= 80 else "fair" if score >= 60 else "poor", parts)

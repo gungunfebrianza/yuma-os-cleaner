@@ -42,7 +42,7 @@ yuma restore                    list quarantine runs
 yuma restore <run-id>           put a run back (never overwrites existing files)
 yuma purge                      permanently delete quarantined files (frees the space)
 yuma stats                      space freed, from the audit log
-yuma optimize                   read-only startup items and services
+yuma optimize                   read-only startup items and services (see `yuma startup` below)
 ```
 
 ### Useful options
@@ -58,6 +58,48 @@ yuma optimize                   read-only startup items and services
 
 Persistent excludes: one glob per line in `%LOCALAPPDATA%\yuma\exclude.txt` (`#` comments ok).
 `claude` (Claude Code session scratch in `%TEMP%`) is always excluded.
+
+## Startup apps
+
+Finds everything that starts by itself and lets you turn it off or on. Nothing is deleted:
+turning an entry off is undo-able, and `yuma startup undo` puts it back.
+
+```
+yuma startup list [--only suspicious|dead|optional|disabled] [--source run|task|service|folder|uwp] [--json] [--fast]
+yuma startup disable <name|key>... [--dry-run] [--force]     protected entries need --force
+yuma startup enable  <name|key>...
+yuma startup undo [N]           revert the last N changes (services get their original start type back)
+yuma startup log                every change, with before/after
+yuma startup suggest [--apply]  broken, suspicious, never-used, heavy or optional entries
+yuma startup profile list|save|apply|delete <name>    built in: minimal, gaming, work
+yuma serve --allow-changes      dashboard at /startup with toggles, bulk actions, profiles, undo
+```
+
+Scanned: Run and RunOnce (user, machine, 32-bit), Startup folders (shortcut targets resolved), scheduled
+tasks with logon or boot triggers, auto-start third-party services, packaged-app startup tasks, and
+persistence spots that are only shown and flagged: Winlogon Shell/Userinit, IFEO debuggers, AppInit_DLLs,
+Active Setup.
+
+How a toggle works: Run entries and Startup-folder items use the same `StartupApproved` flag as Task
+Manager's Startup tab, so both agree. Tasks use Enable/Disable-ScheduledTask. Services are set to disabled
+and their original start type is kept in the change log. Machine-wide entries need an elevated shell; without
+it they are listed but locked, never half changed.
+
+What each row tells you: publisher and signature (Authenticode), a keep/optional verdict from a built-in
+knowledge base (extend it in `%LOCALAPPDATA%\yuma\startup_kb.json`), estimated boot impact, broken targets,
+duplicates, and "runs but never showed a window for N days" once yuma has watched long enough. Impact comes
+from the Windows boot diagnostics log when it is readable (often needs admin), otherwise from what the running
+process costs. Treat it as a guide, not a measurement.
+
+Suspicious flags: unsigned program in a user-writable folder, invalid signature, script or download-and-run
+command lines, modified Winlogon values, IFEO debuggers.
+
+`yuma watch` alerts (toast and `yuma events`) when a new startup entry appears; the first scan only records a
+baseline. The startup cost (apps, estimated delay, flagged entries) is one part of the health score. Policy keys:
+`startup_alerts`, `startup_unused_days`.
+
+The dashboard is read-only unless started with `--allow-changes`. Writes need a per-run token, a JSON content
+type and a matching Origin, and the web page can never override a protected entry.
 
 ## Proactive mode
 

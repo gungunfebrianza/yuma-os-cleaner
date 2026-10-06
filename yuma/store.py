@@ -25,6 +25,15 @@ CREATE TABLE IF NOT EXISTS runs(
   locked INTEGER, locked_bytes INTEGER, errors INTEGER, skipped_age INTEGER, skipped_links INTEGER,
   skipped_excluded INTEGER, quarantine_run TEXT, locked_top TEXT);
 CREATE INDEX IF NOT EXISTS ix_runs_ts ON runs(ts);
+CREATE TABLE IF NOT EXISTS startup_log(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, key TEXT NOT NULL, name TEXT, source TEXT, action TEXT,
+  before TEXT, after TEXT, ok INTEGER, dry_run INTEGER DEFAULT 0, undone INTEGER DEFAULT 0, via TEXT, detail TEXT);
+CREATE INDEX IF NOT EXISTS ix_slog_key ON startup_log(key, ts);
+CREATE TABLE IF NOT EXISTS startup_seen(
+  key TEXT PRIMARY KEY, name TEXT, source TEXT, command TEXT, first_seen REAL, last_seen REAL);
+CREATE TABLE IF NOT EXISTS startup_usage(
+  key TEXT PRIMARY KEY, first_seen REAL, last_running REAL, last_window REAL,
+  samples INTEGER DEFAULT 0, running_samples INTEGER DEFAULT 0, window_samples INTEGER DEFAULT 0);
 """
 
 RUN_FIELDS = ("ts", "source", "target", "dry_run", "duration_s", "workers", "scanned", "files", "bytes_freed",
@@ -132,3 +141,68 @@ class Store:
         row = self.db.execute(
             "SELECT 1 FROM events WHERE kind=? AND key=? AND ts>=? AND dry_run=0 LIMIT 1", (kind, key, t)).fetchone()
         return row is not None
+
+    # ---- startup apps ----
+    def startup_log_add(self, *, key: str, name: str, source: str, action: str, before: dict | None,
+                        after: dict | None, ok: bool, dry_run: bool = False, via: str = "", detail: str = "",
+                        ts: float | None = None) -> int:
+        cur = self.db.execute(
+            "INSERT INTO startup_log(ts,key,name,source,action,before,after,ok,dry_run,via,detail) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (ts if ts is not None else time.time(), key, name, source, action, json.dumps(before),
+             json.dumps(after), int(ok), int(dry_run), via, detail))
+        self.db.commit()
+        return cur.lastrowid
+
+    def startup_log(self, limit: int = 50, undoable_only: bool = False) -> list[dict]:
+        q = ("SELECT id,ts,key,name,source,action,before,after,ok,dry_run,undone,via,detail FROM startup_log")
+        if undoable_only:
+            q += " WHERE ok=1 AND dry_run=0 AND undone=0 AND action IN ('enable','disable')"
+        rows = self.db.execute(q + " ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        cols = ("id", "ts", "key", "name", "source", "action", "before", "after", "ok", "dry_run", "undone",
+                "via", "detail")
+        out = []
+        for r in rows:
+            d = dict(zip(cols, r))
+            d["before"] = json.loads(d["before"]) if d["before"] else None
+            d["after"] = json.loads(d["after"]) if d["after"] else None
+            out.append(d)
+        return out
+
+    def startup_log_mark_undone(self, log_id: int) -> None:
+        self.db.execute("UPDATE startup_log SET undone=1 WHERE id=?", (log_id,))
+        self.db.commit()
+
+    def startup_touched_services(self) -> set[str]:
+        """Keys of services yuma ever disabled, so they stay listed (and can be re-enabled) while stopped."""
+        rows = self.db.execute("SELECT DISTINCT key FROM startup_log WHERE source='service' AND ok=1 "
+                               "AND dry_run=0").fetchall()
+        return {r[0] for r in rows}
+
+    def startup_seen_all(self) -> dict[str, dict]:
+        rows = self.db.execute("SELECT key,name,source,command,first_seen,last_seen FROM startup_seen").fetchall()
+        return {r[0]: {"name": r[1], "source": r[2], "command": r[3], "first_seen": r[4], "last_seen": r[5]}
+                for r in rows}
+
+    def startup_seen_upsert(self, rows: list[tuple[str, str, str, str]], now: float) -> None:
+        self.db.executemany(
+            "INSERT INTO startup_seen(key,name,source,command,first_seen,last_seen) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET last_seen=excluded.last_seen, command=excluded.command",
+            [(k, n, s, c, now, now) for k, n, s, c in rows])
+        self.db.commit()
+
+    def startup_usage_all(self) -> dict[str, dict]:
+        cols = ("key", "first_seen", "last_running", "last_window", "samples", "running_samples", "window_samples")
+        return {r[0]: dict(zip(cols, r))
+                for r in self.db.execute(f"SELECT {','.join(cols)} FROM startup_usage").fetchall()}
+
+    def startup_usage_bump(self, key: str, now: float, running: bool, window: bool) -> None:
+        self.db.execute(
+            "INSERT INTO startup_usage(key,first_seen,last_running,last_window,samples,running_samples,window_samples)"
+            " VALUES (?,?,?,?,1,?,?) ON CONFLICT(key) DO UPDATE SET samples=samples+1,"
+            " running_samples=running_samples+?, window_samples=window_samples+?,"
+            " last_running=CASE WHEN ? THEN ? ELSE last_running END,"
+            " last_window=CASE WHEN ? THEN ? ELSE last_window END",
+            (key, now, now if running else None, now if window else None, int(running), int(window),
+             int(running), int(window), int(running), now, int(window), now))
+        self.db.commit()

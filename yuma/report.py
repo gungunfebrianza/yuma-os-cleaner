@@ -53,6 +53,43 @@ class ReportData:
     analysis: Analysis | None = None
     min_age_days: float = 7.0
     keep_days: int = 14
+    memory: dict = field(default_factory=dict)  # memory_summary()
+
+
+def memory_summary(store: Store, since: float, top: int = 6) -> dict:
+    """RAM by hour of day (local time) and the apps behind it, from the hourly sums `yuma serve` keeps."""
+    sysrows, apps = store.mem_hourly(since)
+    if not sysrows:
+        return {}
+    by_hod: list[list[float]] = [[] for _ in range(24)]
+    for r in sysrows:
+        by_hod[time.localtime(r["hour"]).tm_hour].append(r["avg"])
+    hod = [sum(v) / len(v) if v else None for v in by_hod]
+    hours = len(sysrows)
+    per: dict[str, dict] = {}
+    for a in apps:
+        d = per.setdefault(a["name"], {"sum": 0.0, "peak": 0, "hod": [[] for _ in range(24)]})
+        d["sum"] += a["avg"]
+        d["peak"] = max(d["peak"], a["peak"])
+        d["hod"][time.localtime(a["hour"]).tm_hour].append(a["avg"])
+    rows = []
+    for name, d in per.items():
+        avg = d["sum"] / hours  # hours where the app was not among the biggest count as zero
+        h24 = [sum(v) / len(v) if v else None for v in d["hod"]]
+        seen = [(x, h) for h, x in enumerate(h24) if x is not None]
+        peak_avg, busiest = max(seen) if seen else (0.0, 0)
+        rows.append({"name": name, "avg": avg, "peak": d["peak"], "busiest": busiest, "busiest_avg": peak_avg})
+    rows.sort(key=lambda r: -r["avg"])
+    rows = rows[:top]
+    insights = [f"{r['name']} averages {hb(r['avg'])} and peaks around {r['busiest']:02d}:00 ({hb(r['busiest_avg'])})"
+                for r in rows[:4]]
+    known = [(x, h) for h, x in enumerate(hod) if x is not None]
+    if len(known) >= 6:
+        worst, best = max(known), min(known)
+        insights.insert(0, f"RAM is fullest around {worst[1]:02d}:00 ({worst[0]:.0f}% on average) and emptiest around "
+                           f"{best[1]:02d}:00 ({best[0]:.0f}%)")
+    return {"hod": hod, "hours": hours, "peak_pct": max(r["peak"] for r in sysrows), "apps": rows,
+            "insights": insights}
 
 
 def _day(ts: float) -> str:
@@ -120,7 +157,7 @@ def collect_report(store: Store, policy: Policy, *, days: int = 30, analysis: An
         new_per_day=new_entries_per_day(snaps), runs=real_runs, analysis=analysis,
         min_age_days=min_age_days, keep_days=policy.keep_days,
         quarantine=quarantine_health(policy.keep_days, quarantine_base, now),
-        restore_events=len(store.events(since=since, kind="restore")))
+        restore_events=len(store.events(since=since, kind="restore")), memory=memory_summary(store, since))
     data.orphans = [{"name": o.name, "procs": [f"{p.name} ({p.pid})" for p in o.procs[:6]],
                      "count": len(o.procs), "age_h": o.age_s / 3600, "entry": o.entry_path} for o in orphans]
 
@@ -252,6 +289,21 @@ def _health_section(d: ReportData) -> str:
             f'<table><tr><th>Part</th><th>Now</th><th class="num">Penalty</th></tr>{rows}</table>'
             + (f'<p class="muted">Disk forecast: {_e(eta)}</p>' if eta else
                '<p class="muted">Disk forecast needs 3+ snapshots over an hour.</p>'))
+
+
+def _memory_section(d: ReportData) -> str:
+    m = d.memory
+    if not m:
+        return '<p class="muted">No RAM history yet. Run <code>yuma serve</code> for a few hours and it fills in.</p>'
+    rows = [(f"{h:02d}:00", v, f"{v:.0f}%") for h, v in enumerate(m["hod"]) if v is not None]
+    apps = "".join(f'<tr><td>{_e(r["name"])}</td><td class="num">{_e(hb(r["avg"]))}</td>'
+                   f'<td class="num">{_e(hb(r["peak"]))}</td><td class="num">{r["busiest"]:02d}:00</td></tr>'
+                   for r in m["apps"])
+    notes = "".join(f"<li>{_e(t)}</li>" for t in m["insights"])
+    return (f'<p class="muted">Average RAM used per hour of day, from {m["hours"]} hours of samples '
+            f'(highest sample {m["peak_pct"]:.0f}%).</p>{_bars(rows)}'
+            f'<ul>{notes}</ul><table><tr><th>App</th><th class="num">Average</th><th class="num">Peak</th>'
+            f'<th class="num">Busiest hour</th></tr>{apps}</table>')
 
 
 def _family_section(d: ReportData) -> str:
@@ -467,6 +519,7 @@ rect.tm.s4{fill:var(--s4)}rect.tm.s5{fill:var(--s5)}rect.tm.s6{fill:var(--s6)}re
 def render_report(d: ReportData) -> str:
     secs = [
         ("Health", _health_section(d)),
+        ("RAM by hour of day", _memory_section(d)),
         ("Who bloats me: temp by family", _family_section(d)),
         ("Growth per family", _growth_section(d)),
         ("Leaked versus freed per day", _flow_section(d)),

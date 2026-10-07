@@ -69,7 +69,7 @@ def test_status_reports_live_rate_and_health(live):
     top = next(f for f in d["families"] if f["family"] == "webscout-#")
     assert top["delta"] == 30 and top["per_hour"] == pytest.approx(30 / 60 * 3600, rel=0.05)
     assert d["families"][0]["family"] == "webscout-#", "fastest changing family first"
-    assert d["health"]["grade"] in ("good", "fair", "poor") and len(d["health"]["parts"]) == 6
+    assert d["health"]["grade"] in ("good", "fair", "poor") and len(d["health"]["parts"]) == 7
     assert len(d["samples"]) == 4 and d["paused"] is False
 
 

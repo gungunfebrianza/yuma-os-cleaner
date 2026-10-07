@@ -18,7 +18,7 @@ from yuma.forecast import forecast_disk, temp_growth_per_day
 from yuma.notify import toast
 from yuma.paths import temp_roots
 from yuma.policy import (PolicyError, is_paused, load_policy, pause, policy_path, resume, write_starter)
-from yuma.procs import describe, find_orphans, group_cpu, kill_group, list_procs
+from yuma.procs import ProcInfo, describe, find_orphans, group_cpu, kill_group, list_procs
 from yuma.sandbox import run_sandboxed, sweep_stale
 from yuma.snapshot import take_snapshot
 from yuma.store import Store
@@ -400,6 +400,102 @@ def register(app: typer.Typer, console: Console) -> None:
             console.print(f"[red]orphan[/red] {o.name}: {len(o.procs)} process(es), {o.age_s / 3600:.1f}h old. "
                           f"Fix: yuma reap --execute --clean --all")
 
+    @app.command("mem")
+    def mem_cmd(
+        top: int = typer.Option(15, "--top", min=1, help="Rows to show"),
+        watch: int = typer.Option(0, "--watch", min=0, max=600,
+                                  help="Sample again after N seconds to show who is growing"),
+        free: list[str] = typer.Option(None, "--free", help="Close every process of this exe (repeatable). Preview unless --execute"),
+        execute: bool = typer.Option(False, "--execute", help="With --free: really close them"),
+        yes: bool = typer.Option(False, "--yes", help="With --execute: no prompt"),
+    ):
+        """Who is eating your RAM: apps grouped by exe, biggest processes, startup apps, leaks, spikes, kernel growth."""
+        from yuma.memory import (MB, MemTracker, advise, baseline_for, plan_close, protected_pids, sample_processes,
+                                 sample_system, service_map)
+
+        tracker = MemTracker(top=top)
+        services = service_map()
+        items = None
+        try:
+            from yuma.startup import WinBackend, scan
+            items = scan(WinBackend(), deep=False)
+        except Exception:  # noqa: BLE001 - the startup join is a bonus, never a reason to fail
+            pass
+        store = Store()
+        try:
+            def sample(ts):
+                procs, system = sample_processes(), sample_system()
+                base = baseline_for(store, procs, system, ts)
+                return procs, tracker.add(ts, procs, system, services, baseline=base, startup_items=items)
+
+            _procs, view = sample(time.time() - watch)
+            if watch:
+                with console.status(f"Sampling again in {watch}s to measure growth..."):
+                    time.sleep(watch)
+                _procs, view = sample(time.time())
+        finally:
+            store.close()
+        view["advice"] = advise(view)
+        gb = 1024 ** 3
+        commit = (f", commit {view['commit_total'] / gb:.1f} of {view['commit_limit'] / gb:.1f} GB"
+                  if view["commit_limit"] else "")
+        console.print(f"RAM {view['percent']:.0f}% used: {view['used'] / gb:.1f} of {view['total'] / gb:.1f} GB, "
+                      f"{view['proc_count']} processes, page file {view['swap_used'] / gb:.1f} of "
+                      f"{view['swap_total'] / gb:.1f} GB{commit}")
+        t = Table(title="Apps (all processes of one exe)")
+        for c, j in (("App", "left"), ("Procs", "right"), ("RAM", "right"), ("Share", "right"),
+                     ("Per hour", "right"), ("", "left")):
+            t.add_column(c, justify=j)
+        for g in view["groups"]:
+            rate = "-" if g["per_hour"] is None else f"{g['per_hour'] / MB:+.0f} MB"
+            flag = "[red]possible leak[/red]" if g["leak"] else "[yellow]jumped recently[/yellow]" if g["spike"] else ""
+            t.add_row(g["name"] + (" [dim](system)[/dim]" if g["system"] else ""), str(g["count"]),
+                      f"{g['rss'] / MB:,.0f} MB", f"{g['share']}%", rate, flag)
+        console.print(t)
+        for g in view["groups"]:
+            if g["roles"]:
+                console.print(f"[dim]{g['name']}: " + ", ".join(
+                    f"{r['role']} x{r['count']} ({r['rss'] / MB:,.0f} MB)" for r in g["roles"][:6]) + "[/dim]")
+        t = Table(title="Biggest single processes")
+        for c, j in (("PID", "right"), ("Name", "left"), ("RAM", "right"), ("Hosts", "left")):
+            t.add_column(c, justify=j)
+        for p in view["procs"]:
+            t.add_row(str(p["pid"]), p["name"], f"{p['rss'] / MB:,.0f} MB", ", ".join(p["services"]))
+        console.print(t)
+        if view["startup"]:
+            t = Table(title="Started with Windows, holding RAM now")
+            for c, j in (("Startup app", "left"), ("Source", "left"), ("RAM", "right")):
+                t.add_column(c, justify=j)
+            for r in view["startup"]:
+                t.add_row(r["name"], r["source"], f"{r['rss'] / MB:,.0f} MB")
+            console.print(t)
+        style = {"bad": "red", "warn": "yellow", "info": "dim"}
+        for a in view["advice"]:
+            console.print(f"[{style[a['kind']]}]{a['text']}[/{style[a['kind']]}]")
+        if free:
+            plan = plan_close(sample_processes(), free, protected_pids())
+            for r in plan["refused"]:
+                console.print(f"[yellow]skip {r['name']}: {r['reason']}[/yellow]")
+            for tg in plan["targets"]:
+                console.print(f"{'Closing' if execute else 'Would close'} {tg['name']}: {tg['count']} process(es), "
+                              f"{tg['rss'] / MB:,.0f} MB")
+            if not execute:
+                console.print("[dim]Preview only. Add --execute to close them (unsaved work in them is lost).[/dim]")
+            elif plan["targets"]:
+                if not yes and not typer.confirm("Close these apps now? Unsaved work in them is lost."):
+                    raise typer.Exit(1)
+                st = Store()
+                try:
+                    for tg in plan["targets"]:
+                        n = kill_group([ProcInfo(q.pid, 0, q.create_time, q.name) for q in tg["procs"]])
+                        st.add_event("mem-free", f"closed {tg['name']}: {n} of {tg['count']} process(es), "
+                                                 f"{tg['rss'] // MB} MB", key=tg["name"].lower(), family=tg["name"])
+                        console.print(f"closed {tg['name']}: {n} process(es)")
+                finally:
+                    st.close()
+        elif not watch:
+            console.print("[dim]Add --watch 30 to measure which app is growing, --free <exe> to close one.[/dim]")
+
     @app.command()
     def serve(
         port: int = typer.Option(6666, "--port"),
@@ -408,7 +504,9 @@ def register(app: typer.Typer, console: Console) -> None:
         allow_host: list[str] = typer.Option(None, "--allow-host", help="Extra Host header name to accept (repeatable)"),
         show: bool = typer.Option(False, "--open", help="Open the page in the browser"),
         allow_changes: bool = typer.Option(False, "--allow-changes",
-                                           help="Let the /startup page turn startup apps on and off (default: read-only)"),
+                                           help="Let the /startup page turn startup apps on and off and the live "
+                                                "page close apps (default: read-only)"),
+        notify: bool = typer.Option(False, "--notify", help="Windows toast for RAM pressure, leaks, spikes and kernel growth"),
     ):
         """Live monitor over HTTP: health, temp growth per family, orphans, events, startup apps.
         Read-only unless --allow-changes is given."""
@@ -418,7 +516,7 @@ def register(app: typer.Typer, console: Console) -> None:
 
         pol = _policy(console)
         from yuma.startup_ops import scan_with_history
-        state = LiveState(pol, interval=interval, allow_changes=allow_changes,
+        state = LiveState(pol, interval=interval, allow_changes=allow_changes, notify=toast if notify else None,
                           startup_fn=lambda st: scan_with_history(st, unused_days=pol.startup_unused_days))
         from yuma.bootperf import probe_in_background
         probe_in_background()

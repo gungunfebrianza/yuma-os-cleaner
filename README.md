@@ -43,6 +43,9 @@ yuma restore <run-id>           put a run back (never overwrites existing files)
 yuma purge                      permanently delete quarantined files (frees the space)
 yuma stats                      space freed, from the audit log
 yuma optimize                   read-only startup items and services (see `yuma startup` below)
+yuma mem [--top N] [--watch S]  who eats your RAM: apps by exe, browser tab/extension split, svchost services,
+                                startup apps holding RAM, leaks, spikes, kernel growth, commit charge
+yuma mem --free chrome.exe      preview closing every process of an app; add --execute to do it (never system apps)
 ```
 
 ### Useful options
@@ -73,6 +76,8 @@ yuma startup log                every change, with before/after
 yuma startup suggest [--apply]  broken, suspicious, never-used, heavy or optional entries
 yuma startup profile list|save|apply|delete <name>    built in: minimal, gaming, work
 yuma serve --allow-changes      dashboard at /startup with toggles, bulk actions, profiles, undo
+(the live page at / also shows RAM; with --allow-changes it can close apps, with --notify it toasts RAM alerts;
+ RAM history feeds the report's "RAM by hour of day" and the health score's memory part)
 ```
 
 Scanned: Run and RunOnce (user, machine, 32-bit), Startup folders (shortcut targets resolved), scheduled

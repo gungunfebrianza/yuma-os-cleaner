@@ -42,6 +42,13 @@ CREATE TABLE IF NOT EXISTS startup_obs(
   boot_start INTEGER NOT NULL, label TEXT NOT NULL, source TEXT NOT NULL,
   cpu_s REAL, io_mb REAL, rss_mb REAL, offset_s REAL, degr_ms INTEGER,
   PRIMARY KEY(boot_start, label, source));
+CREATE TABLE IF NOT EXISTS mem_sys_hourly(
+  hour INTEGER PRIMARY KEY, n INTEGER, pct_sum REAL, pct_peak REAL, used_sum REAL, commit_sum REAL, commit_n INTEGER);
+CREATE TABLE IF NOT EXISTS mem_hourly(
+  hour INTEGER NOT NULL, name TEXT NOT NULL, rss_sum REAL, rss_peak INTEGER, PRIMARY KEY(hour, name));
+CREATE TABLE IF NOT EXISTS mem_boot(
+  boot_start INTEGER PRIMARY KEY, ts REAL, used INTEGER, unowned INTEGER, nonpaged INTEGER, paged INTEGER,
+  commit_total INTEGER);
 """
 
 RUN_FIELDS = ("ts", "source", "target", "dry_run", "duration_s", "workers", "scanned", "files", "bytes_freed",
@@ -120,6 +127,8 @@ class Store:
         self.db.execute("DELETE FROM snapshots WHERE ts < ?", (cutoff,))
         self.db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
         self.db.execute("DELETE FROM runs WHERE ts < ?", (cutoff,))
+        self.db.execute("DELETE FROM mem_sys_hourly WHERE hour < ?", (cutoff,))
+        self.db.execute("DELETE FROM mem_hourly WHERE hour < ?", (cutoff,))
         self.db.commit()
 
     def add_event(self, kind: str, message: str, *, key: str | None = None, family: str | None = None,
@@ -273,3 +282,43 @@ class Store:
             d = dict(zip(cols, r))
             out.setdefault((d["source"], d["label"]), []).append(d)
         return out
+
+    # ---- memory history ----
+    def mem_hourly_add(self, ts: float, percent: float, used: int, commit_pct: float | None,
+                       groups: dict[str, int]) -> None:
+        """Fold one memory sample into the hour it belongs to (running sums, so storage stays tiny)."""
+        hour = int(ts // 3600 * 3600)
+        self.db.execute(
+            "INSERT INTO mem_sys_hourly(hour,n,pct_sum,pct_peak,used_sum,commit_sum,commit_n) VALUES (?,1,?,?,?,?,?) "
+            "ON CONFLICT(hour) DO UPDATE SET n=n+1, pct_sum=pct_sum+excluded.pct_sum, "
+            "pct_peak=max(pct_peak,excluded.pct_peak), used_sum=used_sum+excluded.used_sum, "
+            "commit_sum=commit_sum+excluded.commit_sum, commit_n=commit_n+excluded.commit_n",
+            (hour, percent, percent, used, commit_pct or 0.0, 1 if commit_pct is not None else 0))
+        self.db.executemany(
+            "INSERT INTO mem_hourly(hour,name,rss_sum,rss_peak) VALUES (?,?,?,?) "
+            "ON CONFLICT(hour,name) DO UPDATE SET rss_sum=rss_sum+excluded.rss_sum, "
+            "rss_peak=max(rss_peak,excluded.rss_peak)", [(hour, n, b, b) for n, b in groups.items()])
+        self.db.commit()
+
+    def mem_hourly(self, since: float) -> tuple[list[dict], list[dict]]:
+        """(system rows, per-app rows) for hours at or after `since`. App average = rss_sum / system n."""
+        h0 = int(since // 3600 * 3600)
+        sysrows = [{"hour": r[0], "n": r[1], "avg": r[2] / r[1], "peak": r[3], "used": r[4] / r[1]}
+                   for r in self.db.execute(
+                       "SELECT hour,n,pct_sum,pct_peak,used_sum FROM mem_sys_hourly WHERE hour>=? ORDER BY hour", (h0,))]
+        n_by = {r["hour"]: r["n"] for r in sysrows}
+        apps = [{"hour": r[0], "name": r[1], "avg": r[2] / n_by[r[0]], "peak": r[3]}
+                for r in self.db.execute("SELECT hour,name,rss_sum,rss_peak FROM mem_hourly WHERE hour>=?", (h0,))
+                if n_by.get(r[0])]
+        return sysrows, apps
+
+    def mem_boot_get(self, boot_start: int) -> dict | None:
+        r = self.db.execute("SELECT ts,used,unowned,nonpaged,paged,commit_total FROM mem_boot WHERE boot_start=?",
+                            (boot_start,)).fetchone()
+        return dict(zip(("ts", "used", "unowned", "nonpaged", "paged", "commit_total"), r)) if r else None
+
+    def mem_boot_set(self, boot_start: int, ts: float, used: int, unowned: int, nonpaged: int, paged: int,
+                     commit_total: int) -> None:
+        self.db.execute("INSERT OR IGNORE INTO mem_boot VALUES (?,?,?,?,?,?,?)",
+                        (boot_start, ts, used, unowned, nonpaged, paged, commit_total))
+        self.db.commit()

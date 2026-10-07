@@ -1,4 +1,5 @@
-"""One number for "how is my temp doing", from size, leak rate, orphans, locked ratio and free disk.
+"""One number for "how is my machine doing", from temp size, leak rate, orphans, locked ratio, free disk,
+startup load and memory pressure.
 
 Penalties add up to 100, so the score is 100 minus what is wrong. Each part is explained so the
 score is never a black box.
@@ -9,7 +10,8 @@ from yuma.policy import Policy
 from yuma.snapshot import Snapshot
 
 GB = 1024**3
-WEIGHTS = {"temp size": 30, "leak rate": 20, "orphans": 20, "locked files": 10, "free disk": 10, "startup": 10}
+WEIGHTS = {"temp size": 25, "leak rate": 15, "orphans": 15, "locked files": 10, "free disk": 10, "startup": 10,
+           "memory": 15}
 
 
 @dataclass
@@ -42,8 +44,9 @@ def leak_bytes_per_day(snaps: list[Snapshot], now: float, days: float = 3.0) -> 
 
 
 def compute_health(policy: Policy, snaps: list[Snapshot], orphan_groups: int, runs: list[dict],
-                   now: float, startup: dict | None = None) -> Health:
-    """`startup` is startup.boot_cost(): enabled apps, high-impact ones and estimated boot delay."""
+                   now: float, startup: dict | None = None, memory: dict | None = None) -> Health:
+    """`startup` is startup.boot_cost(): enabled apps, high-impact ones and estimated boot delay.
+    `memory` is the live memory view: percent used, commit charge, leak and spike suspects."""
     parts: list[Part] = []
     last = snaps[-1] if snaps else None
     last_full = next((s for s in reversed(snaps) if s.full), None)
@@ -86,6 +89,19 @@ def compute_health(policy: Policy, snaps: list[Snapshot], orphan_groups: int, ru
                           + (f", {startup['suspicious']} suspicious" if startup.get("suspicious") else "")))
     else:
         parts.append(Part("startup", 0.0, WEIGHTS["startup"], "not scanned"))
+
+    if memory:
+        # 70% RAM is fine, 95% is the worst case; so is commit charge from 75% to 95% of the limit
+        lim = memory.get("commit_limit") or 0
+        commit = memory["commit_total"] / lim if lim else 0.0
+        load = max(_clamp((memory["percent"] - 70) / 25), _clamp((commit - 0.75) / 0.2))
+        finds = len(memory.get("leaks", [])) + len(memory.get("spikes", []))
+        pen = WEIGHTS["memory"] * _clamp(load + 0.25 * min(finds, 2))
+        parts.append(Part("memory", pen, WEIGHTS["memory"],
+                          f"RAM {memory['percent']:.0f}% used" + (f", commit {commit:.0%}" if lim else "")
+                          + (f", {finds} leak/spike suspect(s)" if finds else "")))
+    else:
+        parts.append(Part("memory", 0.0, WEIGHTS["memory"], "not sampled"))
 
     score = max(0, round(100 - sum(p.penalty for p in parts)))
     return Health(score, "good" if score >= 80 else "fair" if score >= 60 else "poor", parts)

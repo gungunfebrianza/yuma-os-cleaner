@@ -45,7 +45,7 @@ th{cursor:pointer;user-select:none;white-space:nowrap}.tag{display:inline-block;
  <button id="prof-prev">Preview</button><button id="prof-apply" class="chg pri">Apply</button>
  <button id="prof-save" class="chg">Save current as...</button><button id="prof-del" class="chg">Delete</button><span class="muted" id="prof-about"></span></div>
 <table><thead><tr><th><input type="checkbox" id="all"></th><th data-s="state">State</th><th data-s="name">Name</th><th data-s="source">Source</th>
-<th data-s="publisher">Publisher</th><th data-s="impact">Impact</th><th data-s="verdict">Verdict</th></tr></thead><tbody id="rows"></tbody></table></section>
+<th data-s="publisher">Publisher</th><th data-s="ram">RAM now</th><th data-s="impact">Impact</th><th data-s="verdict">Verdict</th></tr></thead><tbody id="rows"></tbody></table></section>
 <section><h2>Boot time <span class="muted" id="boot-sub"></span></h2><div id="boot-bars" class="bars"></div><div id="boot-eff" class="note"></div></section>
 <section><h2>Change log</h2><div id="log" class="note">none</div></section>
 </main><div id="toast" class="toast" hidden></div><script>
@@ -77,7 +77,8 @@ function renderBoot(){
  const r=B.recent,o=B.older;$('boot-sub').textContent='settle time after sign-in ('+B.metric+'), last '+r.n+': median '+r.median+' s'+(o.n?' (before: '+o.median+' s)':'');
  if(!B.effects.length)ef.appendChild(el('div','Change something above and boot a few times: yuma will tell you what it saved.'));
  B.effects.forEach(e=>ef.appendChild(el('div',new Date(e.ts*1000).toLocaleDateString()+'  '+e.text+(e.estimated_s?'  (estimated '+(e.estimated_s>0?'-':'+')+Math.abs(e.estimated_s)+' s)':''),e.verdict)))}
-const val=(i,k)=>k==='state'?(i.enabled?0:1):k==='impact'?RANK[i.impact]:(i[k]||'').toString().toLowerCase();
+const hb=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?(n/1048576).toFixed(0)+' MB':(n/1024).toFixed(0)+' KB';
+const val=(i,k)=>k==='ram'?-(i.ram||0):k==='state'?(i.enabled?0:1):k==='impact'?RANK[i.impact]:(i[k]||'').toString().toLowerCase();
 function render(){
  const c=V.cost;$('c-en').textContent=c.enabled;$('c-sec').textContent='~'+c.est_seconds+' s';$('c-hi').textContent=c.high;$('c-fl').textContent=c.suspicious;$('c-dead').textContent=c.dead;
  const b=$('banner');const msgs=[];
@@ -104,6 +105,7 @@ function render(){
   if(i.unused_days)c2.appendChild(el('span','unused '+i.unused_days+' d','tag'));if(i.duplicates)c2.appendChild(el('span','duplicate','tag'));tr.appendChild(c2);
   tr.appendChild(el('td',i.source+' / '+i.scope));
   tr.appendChild(el('td',i.publisher||(i.signed===false?'unsigned':'-'),i.signed===false?'high':''));
+  tr.appendChild(el('td',i.ram?hb(i.ram)+(i.ram_procs>1?' ('+i.ram_procs+' procs)':''):'-',i.ram>=314572800?'medium':''));
   tr.appendChild(el('td',i.impact+(i.impact_ms?' ('+(i.impact_source==='estimate'||!i.impact_source?'~':'')+(i.impact_ms/1000).toFixed(1)+' s'+(i.impact_source&&i.impact_source!=='estimate'?', '+i.impact_source:'')+')':''),i.impact));
   tr.appendChild(el('td',i.verdict+(i.category!=='other'?' / '+i.category:''),i.verdict));tb.appendChild(tr)});
  const sb=$('sugg-box'),sg=$('sugg');sg.replaceChildren();sb.hidden=!V.suggestions.length||!V.allow_changes;

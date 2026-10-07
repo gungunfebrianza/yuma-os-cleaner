@@ -19,9 +19,11 @@ from urllib.parse import parse_qs, urlsplit
 from yuma.health import compute_health
 from yuma.paths import temp_roots
 from yuma.policy import Policy, is_paused
-from yuma.procs import find_orphans, list_procs
+from yuma.procs import ProcInfo, find_orphans, kill_group, list_procs
 from yuma.snapshot import Snapshot, take_snapshot
 from yuma import bootperf
+from yuma.memory import (DRIFT_MIN_AGE_S, DRIFT_MIN_BYTES, DRIFT_MIN_POOL, MB, MemTracker, advise, baseline_for,
+                         plan_close, protected_pids, ram_by_exe, sample_processes, sample_system, service_map)
 from yuma.startup import WinBackend, boot_cost
 from yuma.startup_page import STARTUP_PAGE
 from yuma.startup_ops import (BUILTIN_PROFILES, apply_profile, delete_profile, load_profiles, profile_names,
@@ -38,6 +40,13 @@ REPORT_TTL_S = 60
 STARTUP_TTL_S = 60
 STARTUP_EVERY_S = 600
 MAX_BODY = 65536
+MEM_EVERY_S = 30
+MEM_SERVICES_TTL_S = 300
+MEM_PRESSURE_PCT = 90
+MEM_PRESSURE_COOLDOWN_S = 3600
+MEM_LEAK_COOLDOWN_S = 6 * 3600
+MEM_COMMIT_PCT = 0.95
+MEM_HOURLY_TOP = 8
 
 
 class LiveState:
@@ -45,8 +54,13 @@ class LiveState:
 
     def __init__(self, policy: Policy, roots: list[str] | None = None, interval: float = 10.0,
                  snapshot_fn=take_snapshot, procs_fn=list_procs, store_factory=Store, startup_fn=None,
-                 backend=None, allow_changes: bool = False):
-        """startup_fn(store) -> list of startup items; None turns the startup page off."""
+                 backend=None, allow_changes: bool = False, memory_fn=None, notify=None, kill_fn=kill_group,
+                 protect_fn=protected_pids):
+        """startup_fn(store) -> list of startup items; None turns the startup page off.
+        memory_fn() -> (processes, system memory, {pid: service names}); default samples the machine.
+        notify(title, body) is called once per new memory alert (a toast); kill_fn and protect_fn are
+        what the dashboard's close-apps action uses."""
+        self.notify, self._kill_fn, self._protect_fn = notify, kill_fn, protect_fn
         self.policy, self.interval = policy, interval
         self.startup_fn, self.backend, self.allow_changes = startup_fn, backend or WinBackend(), allow_changes
         self.startup_cost: dict | None = None
@@ -66,6 +80,12 @@ class LiveState:
         self._orphans_at = 0.0
         self._health: dict | None = None
         self._health_at = 0.0
+        self._memory_fn = memory_fn or self._sample_memory
+        self._mem = MemTracker()
+        self._mem_at = 0.0
+        self._mem_view: dict | None = None
+        self._services: dict = {}
+        self._services_at = 0.0
         self._error = ""
         self.stop = threading.Event()
         self.version = 0  # bumps on every sample, lets streams skip duplicates
@@ -82,8 +102,73 @@ class LiveState:
             self.version += 1
         if snap.ts - self._orphans_at >= ORPHANS_EVERY_S:
             self._refresh_orphans(snap.ts)
+        if snap.ts - self._mem_at >= MEM_EVERY_S:  # before health: the score reads the memory view
+            self._refresh_memory(snap.ts)
         if snap.ts - self._health_at >= HEALTH_EVERY_S:
             self._refresh_health(snap)
+
+    def _sample_memory(self):
+        now = time.time()
+        if now - self._services_at > MEM_SERVICES_TTL_S:
+            self._services, self._services_at = service_map(), now
+        return sample_processes(), sample_system(), self._services
+
+    def _refresh_memory(self, now: float) -> None:
+        try:
+            store = self._store_factory()
+            try:
+                procs, system, services = self._memory_fn()
+                base = baseline_for(store, procs, system, now)
+                view = self._mem.add(now, procs, system, services, baseline=base, startup_items=self._startup)
+                view["advice"] = advise(view)
+                self._mem_persist(store, view, now)
+                self._mem_alerts(store, view, now)
+            finally:
+                store.close()
+        except Exception as e:  # noqa: BLE001 - a process vanishing mid-scan must not stop sampling
+            view = self._mem_view
+            self._error = f"memory scan failed: {e}"
+        with self._lock:
+            self._mem_view, self._mem_at = view, now
+
+    @staticmethod
+    def _mem_persist(store: Store, view: dict, now: float) -> None:
+        """Hourly running sums for the report's peak-hour view."""
+        lim = view["commit_limit"]
+        groups = {g["name"].lower(): g["rss"] for g in view["groups"][:MEM_HOURLY_TOP]}
+        store.mem_hourly_add(now, view["percent"], view["used"], view["commit_total"] / lim if lim else None, groups)
+
+    def _mem_alerts(self, store: Store, view: dict, now: float) -> None:
+        """Log findings as events, once per cooldown, and toast each new one when a notifier is set."""
+        found = []
+        if view["percent"] >= MEM_PRESSURE_PCT:
+            top = next((g for g in view["groups"] if not g["system"]), None)
+            who = f" Biggest: {top['name']} ({top['rss'] // MB} MB)." if top else ""
+            found.append(("mem-pressure", "ram", MEM_PRESSURE_COOLDOWN_S, f"RAM {view['percent']:.0f}% full.{who}", None))
+        lim = view["commit_limit"]
+        if lim and view["commit_total"] / lim >= MEM_COMMIT_PCT:
+            found.append(("mem-commit", "commit", MEM_PRESSURE_COOLDOWN_S,
+                          f"Commit charge {view['commit_total'] // MB} of {lim // MB} MB: allocations may start failing.", None))
+        for lk in view["leaks"]:
+            found.append(("mem-leak", lk["name"].lower(), MEM_LEAK_COOLDOWN_S,
+                          f"{lk['name']} grew {lk['growth'] // MB} MB in {lk['span_s'] // 60} min "
+                          f"(+{lk['per_hour'] // MB} MB/h)", lk["name"]))
+        for sp in view["spikes"]:
+            found.append(("mem-spike", sp["name"].lower(), MEM_LEAK_COOLDOWN_S,
+                          f"{sp['name']} jumped from {sp['before'] // MB} MB to {sp['now'] // MB} MB "
+                          f"in {max(1, sp['span_s'] // 60)} min", sp["name"]))
+        sess = view["session"]
+        if sess and sess["age_s"] >= DRIFT_MIN_AGE_S and (sess["nonpaged_delta"] >= DRIFT_MIN_POOL
+                                                          or sess["unowned_delta"] >= DRIFT_MIN_BYTES):
+            found.append(("mem-drift", "session", 12 * 3600,
+                          f"Memory no process owns grew {sess['unowned_delta'] // MB} MB (kernel pool "
+                          f"{sess['nonpaged_delta'] // MB:+d} MB) in {sess['age_s'] // 3600} h. A reboot resets it.", None))
+        for kind, key, cooldown, msg, fam in found:
+            if store.recently(kind, key, cooldown, now):
+                continue
+            store.add_event(kind, msg, key=key, family=fam, ts=now)
+            if self.notify:
+                threading.Thread(target=self.notify, args=("yuma: memory", msg), daemon=True).start()
 
     def _refresh_orphans(self, now: float) -> None:
         try:
@@ -105,7 +190,7 @@ class LiveState:
             finally:
                 store.close()
             h = compute_health(self.policy, hist + [snap], len(self._orphans), runs, snap.ts,
-                               startup=self.startup_cost)
+                               startup=self.startup_cost, memory=self._mem_view)
             value = {"score": h.score, "grade": h.grade,
                      "parts": [{"name": p.name, "penalty": round(p.penalty, 1), "max": p.max_penalty,
                                 "detail": p.detail} for p in h.parts]}
@@ -157,9 +242,10 @@ class LiveState:
         with self._lock:
             snap, samples, fam_hist = self._latest, list(self._samples), list(self._fam)
             orphans, health, err, ms = list(self._orphans), self._health, self._error, self._sample_ms
+            memory = self._mem_view
         out = {"ts": now, "uptime_s": int(now - self.started), "interval": self.interval, "paused": is_paused(),
                "roots": self.roots, "sample_ms": ms, "error": err, "health": health, "orphans": orphans,
-               "startup": self.startup_cost, "temp": None, "families": [], "samples": [{"ts": t, "entries": e, "free": f} for t, e, f in samples]}
+               "startup": self.startup_cost, "memory": memory, "temp": None, "families": [], "samples": [{"ts": t, "entries": e, "free": f} for t, e, f in samples]}
         if snap is not None:
             out["temp"] = {"ts": snap.ts, "entries": snap.total_entries, "free_bytes": snap.free_bytes,
                            "disk_bytes": snap.disk_bytes}
@@ -203,8 +289,48 @@ def startup_view(state: LiveState, refresh: bool = False) -> dict:
                  "about": BUILTIN_PROFILES.get(n) or f"saved: {len(custom[n]['enabled'])} on, {len(custom[n]['disabled'])} off"}
                 for n in profile_names()]
     return {"allow_changes": state.allow_changes, "admin": state.backend.is_admin(), "ts": time.time(),
-            "cost": boot_cost(items), "items": [i.to_dict() for i in items], "suggestions": suggestions(items),
+            "cost": boot_cost(items), "items": _items_with_ram(state, items), "suggestions": suggestions(items),
             "profiles": profiles, "log": log, "boot": boot}
+
+
+def _items_with_ram(state: LiveState, items: list) -> list[dict]:
+    ram = ram_by_exe(items, state._mem.all_groups)
+    out = []
+    for i in items:
+        d = i.to_dict()
+        d["ram"], d["ram_procs"] = ram.get(i.key, (0, 0))
+        out.append(d)
+    return out
+
+
+def mem_action(state: LiveState, route: str, body: dict) -> tuple[int, dict]:
+    """Close every process of the named apps. Without `execute: true` it only previews."""
+    if route != "free":
+        return 404, {"error": "unknown action"}
+    names = body.get("names")
+    if (not isinstance(names, list) or not 1 <= len(names) <= 20
+            or not all(isinstance(n, str) and 0 < len(n) <= 80 for n in names)):
+        return 400, {"error": "names must be a list of 1-20 exe names"}
+    execute = body.get("execute") is True
+    with state._change_lock:
+        procs, _system, _svc = state._memory_fn()
+        plan = plan_close(procs, names, state._protect_fn())
+        shown = [{"name": t["name"], "count": t["count"], "rss": t["rss"]} for t in plan["targets"]]
+        if not execute:
+            return 200, {"dry_run": True, "targets": shown, "refused": plan["refused"], "rss": plan["rss"]}
+        done = []
+        for t in plan["targets"]:
+            info = [ProcInfo(p.pid, 0, p.create_time, p.name) for p in t["procs"]]
+            done.append({"name": t["name"], "closed": state._kill_fn(info), "count": t["count"], "rss": t["rss"]})
+        store = state._store_factory()
+        try:
+            for d in done:
+                store.add_event("mem-free", f"closed {d['name']}: {d['closed']} of {d['count']} process(es), "
+                                            f"{d['rss'] // MB} MB", key=d["name"].lower(), family=d["name"])
+        finally:
+            store.close()
+        state._mem_at = 0.0  # resample soon so the page shows the effect
+    return 200, {"dry_run": False, "closed": done, "refused": plan["refused"], "rss": plan["rss"]}
 
 
 def _changes(body: dict) -> list[tuple[str, bool]]:
@@ -309,7 +435,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         url = urlsplit(self.path)
         if url.path == "/":
-            self._send(200, LIVE_PAGE.encode(), "text/html; charset=utf-8")
+            page = LIVE_PAGE.replace("__TOKEN__", self.server.token).replace(  # type: ignore[attr-defined]
+                "__CHANGES__", "1" if self.state.allow_changes else "0")
+            self._send(200, page.encode(), "text/html; charset=utf-8")
         elif url.path == "/startup" and self.state.startup_fn is not None:
             page = STARTUP_PAGE.replace("__TOKEN__", self.server.token).replace(  # type: ignore[attr-defined]
                 "__CHANGES__", "1" if self.state.allow_changes else "0")
@@ -346,15 +474,19 @@ class _Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if not self._host_ok():
             self._send(403, b"forbidden host", "text/plain")
-        elif not self.server.allow_changes or not url.path.startswith("/api/startup/"):  # type: ignore[attr-defined]
+        elif not self.server.allow_changes:  # type: ignore[attr-defined]
             self._method_not_allowed()
+        elif url.path.startswith("/api/startup/"):
+            self._post_action(startup_action, url.path[len("/api/startup/"):])
+        elif url.path.startswith("/api/mem/"):
+            self._post_action(mem_action, url.path[len("/api/mem/"):])
         else:
-            self._post_startup(url.path[len("/api/startup/"):])
+            self._method_not_allowed()
 
     def _json(self, code: int, data: dict) -> None:
         self._send(code, json.dumps(data).encode(), "application/json")
 
-    def _post_startup(self, route: str) -> None:
+    def _post_action(self, action, route: str) -> None:
         origin = self.headers.get("Origin")
         if origin and urlsplit(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
             return self._json(403, {"error": "cross-origin request refused"})
@@ -373,7 +505,7 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             return self._json(400, {"error": "body must be a JSON object"})
         try:
-            code, data = startup_action(self.state, route, body)
+            code, data = action(self.state, route, body)
         except Exception as e:  # noqa: BLE001 - never leak a traceback to the browser
             code, data = 500, {"error": f"{type(e).__name__}: {e}"}
         self._json(code, data)
@@ -456,7 +588,7 @@ section,.card{background:var(--card);border:1px solid var(--line);border-radius:
 .big{font-size:2rem;line-height:1.1;font-weight:600}.good{color:var(--ok)}.fair{color:var(--warn)}.poor{color:var(--bad)}
 table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:.25rem .4rem;text-align:left;vertical-align:top}
 .num{text-align:right;font-variant-numeric:tabular-nums}.up{color:var(--bad)}svg{width:100%;height:60px;display:block}
-polyline{fill:none;stroke:var(--acc);stroke-width:2}.banner{border-color:var(--warn);color:var(--warn)}a{color:var(--acc)}
+polyline{fill:none;stroke:var(--acc);stroke-width:2}.bad{color:var(--bad)}.warn{color:var(--warn)}button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.25rem .55rem;cursor:pointer}button.pri{border-color:var(--acc);color:var(--acc)}.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:.5rem 0}.banner{border-color:var(--warn);color:var(--warn)}a{color:var(--acc)}
 .ev{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-word}
 </style></head><body><main>
 <div class="top"><h1>yuma live</h1><div class="muted"><span id="dot" class="dot"></span><span id="conn">connecting</span>
@@ -466,8 +598,20 @@ polyline{fill:none;stroke:var(--acc);stroke-width:2}.banner{border-color:var(--w
  <div class="card"><div class="muted">Health</div><div id="score" class="big">-</div><div id="grade" class="muted"></div></div>
  <div class="card"><div class="muted">Temp entries</div><div id="entries" class="big">-</div><div id="full" class="muted"></div></div>
  <div class="card"><div class="muted">Disk free</div><div id="free" class="big">-</div><div id="disk" class="muted"></div></div>
+ <div class="card"><div class="muted">RAM used</div><div id="ram" class="big">-</div><div id="ramd" class="muted"></div></div>
  <div class="card"><div class="muted">Orphan groups</div><div id="orph" class="big">-</div><div id="samp" class="muted"></div></div>
 </div>
+<section><h2>Memory: who is eating RAM <span class="muted" id="memsub"></span></h2>
+<div id="advice" class="muted"></div><svg id="s2" viewBox="0 0 600 60" preserveAspectRatio="none"></svg>
+<table><thead><tr><th></th><th>App</th><th class="num">Procs</th><th class="num">RAM</th><th class="num">Share</th><th class="num">Trend / h</th><th></th></tr></thead><tbody id="mapps"></tbody></table>
+<div class="bar" id="mfree" hidden><button id="mprev">Preview closing selected</button><button id="mkill" class="pri">Close selected</button><span class="muted">Closes every process of the app. Unsaved work in it is lost.</span></div>
+<div id="mnote"></div>
+<div id="mroles" class="ev muted"></div>
+<div id="msess" class="muted"></div>
+<h2 style="margin-top:.8rem">Started with Windows, holding RAM now</h2>
+<table><thead><tr><th>Startup app</th><th>Source</th><th class="num">RAM</th></tr></thead><tbody id="mstart"></tbody></table>
+<h2 style="margin-top:.8rem">Biggest single processes</h2>
+<table><thead><tr><th>PID</th><th>Name</th><th class="num">RAM</th><th>Hosts</th></tr></thead><tbody id="mprocs"></tbody></table></section>
 <section><h2>Temp entries, last hour</h2><svg id="s1" viewBox="0 0 600 60" preserveAspectRatio="none"></svg></section>
 <section><h2>Fastest changing families <span class="muted" id="win"></span></h2>
 <table><thead><tr><th>Family</th><th class="num">Entries</th><th class="num">Change</th><th class="num">Per hour</th></tr></thead><tbody id="fams"></tbody></table></section>
@@ -475,8 +619,11 @@ polyline{fill:none;stroke:var(--acc);stroke-width:2}.banner{border-color:var(--w
 <section><h2>Orphan processes</h2><div id="orphs" class="muted">none</div></section>
 <section><h2>Recent events</h2><div id="events" class="ev muted">none</div></section>
 </main><script>
+const TOKEN="__TOKEN__",CHANGES="__CHANGES__"==="1";
 const $=id=>document.getElementById(id);
+const picked=new Set();
 const hb=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?(n/1048576).toFixed(0)+' MB':(n/1024).toFixed(0)+' KB';
+const sgn=n=>(n>0?'+':n<0?'-':'')+hb(Math.abs(n));
 const ago=t=>{const s=Math.max(0,Date.now()/1000-t);return s<90?Math.round(s)+'s ago':s<5400?Math.round(s/60)+'m ago':(s/3600).toFixed(1)+'h ago'};
 function cell(tr,text,cls){const td=document.createElement('td');td.textContent=text;if(cls)td.className=cls;tr.appendChild(td)}
 function render(d){
@@ -496,10 +643,49 @@ function render(d){
  d.orphans.forEach(x=>{const p=document.createElement('div');p.textContent=x.name+': '+x.count+' process(es), '+x.age_h+' h old ('+x.procs.join(', ')+')';o.appendChild(p)});
  const ev=$('events');ev.replaceChildren();if(!d.events.length){ev.textContent='none'}
  d.events.forEach(e=>{const p=document.createElement('div');p.textContent=ago(e.ts)+'  '+e.kind+(e.dry_run?' [dry-run]':'')+'  '+e.message;ev.appendChild(p)});
+ renderMem(d.memory);
  const s=d.samples;if(s.length>1){const xs=s.map(a=>a.ts),ys=s.map(a=>a.entries),x0=xs[0],x1=xs[xs.length-1],lo=Math.min(...ys),hi=Math.max(...ys);
   const pts=s.map(a=>((a.ts-x0)/((x1-x0)||1)*600).toFixed(1)+','+(56-(a.entries-lo)/((hi-lo)||1)*52).toFixed(1)).join(' ');
   const svg=$('s1');svg.replaceChildren();const pl=document.createElementNS('http://www.w3.org/2000/svg','polyline');pl.setAttribute('points',pts);svg.appendChild(pl)}
 }
+function line(svg,pts,fixed){svg.replaceChildren();if(pts.length<2)return;
+ const xs=pts.map(a=>a[0]),ys=pts.map(a=>a[1]),x0=xs[0],x1=xs[xs.length-1],lo=fixed?0:Math.min(...ys),hi=fixed?100:Math.max(...ys);
+ const pl=document.createElementNS('http://www.w3.org/2000/svg','polyline');
+ pl.setAttribute('points',pts.map(a=>((a[0]-x0)/((x1-x0)||1)*600).toFixed(1)+','+(56-(a[1]-lo)/((hi-lo)||1)*52).toFixed(1)).join(' '));svg.appendChild(pl)}
+function renderMem(m){
+ if(!m){$('ram').textContent='-';return}
+ $('ram').textContent=m.percent.toFixed(0)+'%';$('ram').className='big '+(m.percent>=90?'poor':m.percent>=80?'fair':'good');
+ $('ramd').textContent=hb(m.used)+' of '+hb(m.total);
+ $('memsub').textContent='('+m.proc_count+' processes, page file '+hb(m.swap_used)+' of '+hb(m.swap_total)+(m.commit_limit?', commit '+hb(m.commit_total)+' of '+hb(m.commit_limit):'')+')';
+ const ad=$('advice');ad.replaceChildren();
+ m.advice.forEach(a=>{const p=document.createElement('div');p.textContent=(a.kind==='bad'?'! ':a.kind==='warn'?'* ':'- ')+a.text;p.className=a.kind==='info'?'':a.kind;ad.appendChild(p)});
+ line($('s2'),m.history.map(h=>[h.ts,h.percent]),true);
+ const tb=$('mapps');tb.replaceChildren();
+ m.groups.forEach(g=>{const tr=document.createElement('tr');const c0=document.createElement('td');
+  if(CHANGES&&g.can_close){const cb=document.createElement('input');cb.type='checkbox';cb.checked=picked.has(g.name);
+   cb.onchange=()=>{cb.checked?picked.add(g.name):picked.delete(g.name)};c0.appendChild(cb)}tr.appendChild(c0);
+  cell(tr,g.name+(g.system?' (system)':''));cell(tr,g.count,'num');cell(tr,hb(g.rss),'num');
+  cell(tr,g.share+'%','num');cell(tr,g.per_hour==null?'-':sgn(g.per_hour),'num'+(g.per_hour>52428800?' up':''));cell(tr,g.leak?'possible leak':g.spike?'jumped recently':'','bad');tb.appendChild(tr)});
+ $('mfree').hidden=!CHANGES;
+ const ro=$('mroles');ro.replaceChildren();
+ m.groups.filter(g=>g.roles).slice(0,3).forEach(g=>{const p=document.createElement('div');
+  p.textContent=g.name+': '+g.roles.map(r=>r.role+' x'+r.count+' ('+hb(r.rss)+')').join(', ');ro.appendChild(p)});
+ const ss=m.session;$('msess').textContent=ss&&ss.age_s>=600?'Since '+ago(ss.since)+' (first sample after boot): memory no process owns '+sgn(ss.unowned_delta)+(ss.nonpaged_delta?', kernel non-paged pool '+sgn(ss.nonpaged_delta):''):'';
+ const st=$('mstart');st.replaceChildren();
+ m.startup.forEach(s=>{const tr=document.createElement('tr');cell(tr,s.name+(s.count>1?' ('+s.count+' procs)':''));cell(tr,s.source);cell(tr,hb(s.rss),'num');st.appendChild(tr)});
+ const pr=$('mprocs');pr.replaceChildren();
+ m.procs.forEach(p=>{const tr=document.createElement('tr');cell(tr,p.pid);cell(tr,p.name);cell(tr,hb(p.rss),'num');cell(tr,p.services.join(', '),'muted');pr.appendChild(tr)});
+}
+async function freeCall(execute){
+ if(!picked.size){toast('Tick the apps to close first');return}
+ const r=await fetch('/api/mem/free',{method:'POST',headers:{'Content-Type':'application/json','X-Yuma-Token':TOKEN},body:JSON.stringify({names:[...picked],execute})});const d=await r.json();
+ if(!r.ok){toast(d.error||'failed');return null}return d}
+function toast(msg){$('mnote').textContent=msg}
+function summary(d){return d.targets?d.targets.map(t=>t.name+': '+t.count+' process(es), '+hb(t.rss)).join('; '):d.closed.map(t=>t.name+': closed '+t.closed+' of '+t.count).join('; ')}
+$('mprev').onclick=async()=>{const d=await freeCall(false);if(d)toast('Would close '+(summary(d)||'nothing')+(d.refused.length?' | refused: '+d.refused.map(x=>x.name+' ('+x.reason+')').join(', '):''))};
+$('mkill').onclick=async()=>{const d=await freeCall(false);if(!d||!d.targets.length){if(d)toast('Nothing to close');return}
+ if(!confirm('Close '+summary(d)+'?\nUnsaved work in these apps is lost.'))return;
+ const e=await freeCall(true);if(e){picked.clear();toast('Closed '+summary(e))}};
 function connect(){const es=new EventSource('/stream');
  es.onopen=()=>{$('dot').className='dot live';$('conn').textContent='live'};
  es.onmessage=m=>render(JSON.parse(m.data));

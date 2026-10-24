@@ -42,6 +42,8 @@ yuma restore                    list quarantine runs
 yuma restore <run-id>           put a run back (never overwrites existing files)
 yuma purge                      permanently delete quarantined files (frees the space)
 yuma stats                      space freed, from the audit log
+yuma scratch [--min-age-days 3] [--execute]   Claude Code session scratch: remove whole idle sessions
+yuma caches [--only npm,uv] [--execute]       npm, pip, uv, pnpm, yarn caches, cleared by each tool's own command
 yuma optimize                   read-only startup items and services (see `yuma startup` below)
 yuma mem [--top N] [--watch S]  who eats your RAM: apps by exe, browser tab/extension split, svchost services,
                                 startup apps holding RAM, leaks, spikes, kernel growth, commit charge
@@ -60,7 +62,23 @@ yuma mem --free chrome.exe      preview closing every process of an app; add --e
 | `--workers N` | parallel delete threads (default 8) |
 
 Persistent excludes: one glob per line in `%LOCALAPPDATA%\yuma\exclude.txt` (`#` comments ok).
-`claude` (Claude Code session scratch in `%TEMP%`) is always excluded.
+`claude` (Claude Code session scratch in `%TEMP%`) is always excluded from `clean`; `yuma scratch` handles it.
+
+### Claude Code scratch and package caches
+
+Neither is part of `scan`/`clean`, and both can be the biggest thing on the disk.
+
+`yuma scratch` looks at `%TEMP%\claude\<project>\<session-id>`. A session counts as idle when nothing
+in it was written for `--min-age-days` (default 3); idle sessions are removed whole, active ones are never
+touched, and folders that are not sessions (`bundled-skills`, `bash-edit-diff`) are left alone. The per-file
+age filter still applies, so a session revived after the scan keeps its new files. `--quarantine` works as
+in `clean`.
+
+`yuma caches` shows the size of each package-manager cache and, with `--execute`, runs the tool's own
+command (`npm cache clean --force`, `pip cache purge`, `uv cache clean`, `pnpm store prune`,
+`yarn cache clean`). Files are never deleted directly: the tools keep indexes and links into these folders.
+Freed space is the folder's size before minus after, so other programs writing to the disk meanwhile do not
+skew it. A tool that is not installed is skipped. Let running installs finish first.
 
 ## Startup apps
 
@@ -144,7 +162,9 @@ yuma pause / yuma resume        kill switch for all automatic actions
 ```
 
 What a tick does: snapshot (quick each tick, full hourly), alerts (temp size, low disk, growth rate,
-new family, spike against baseline, 6h cooldown per alert), orphan processes, then policy actions.
+new family, spike against baseline, 6h cooldown per alert), orphan processes, then policy actions,
+then (hourly) idle Claude Code sessions and package caches: `scratch_mode` and `caches_mode` in `policy.toml`,
+both `suggest` by default. Cache clears wait for the user to be idle, even when the disk is low.
 
 Policy levels per rule, lowest first: `observe`, `suggest` (toast only), `quarantine`, `delete`.
 Unmatched names are observe. Guards on every automatic action:

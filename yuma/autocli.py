@@ -12,6 +12,7 @@ from rich.table import Table
 
 from yuma.admin import is_admin
 from yuma.attribute import attribute, make_fix_prompt
+from yuma.devcache import CACHES
 from yuma.digest import build_digest, render_html, render_text
 from yuma.families import family_of
 from yuma.forecast import forecast_disk, temp_growth_per_day
@@ -145,7 +146,8 @@ def register(app: typer.Typer, console: Console) -> None:
             rep = tick(pol, store, dry_run=dry_run, force=now, logon=logon,
                        notify=toast if notify else None,
                        startup_fn=lambda st: scan_with_history(st, track=not dry_run,
-                                                               unused_days=pol.startup_unused_days))
+                                                               unused_days=pol.startup_unused_days),
+                       caches=list(CACHES.values()))
             console.print(f"[dim]{datetime.now():%H:%M:%S}[/dim] {rep.snapshot.total_entries:,} entries, "
                           f"{'full' if rep.snapshot.full else 'quick'}, trigger={rep.trigger}, "
                           f"{len(rep.alerts)} alert(s), {len(rep.orphans)} orphan group(s), "
@@ -154,6 +156,8 @@ def register(app: typer.Typer, console: Console) -> None:
                 console.print(f"  [yellow]{a.message}[/yellow]")
             for m in rep.new_startup:
                 console.print(f"  [yellow]{m}[/yellow]")
+            for m in rep.extras:
+                console.print(f"  {m}")
             for s in rep.skipped:
                 console.print(f"  [dim]{s}[/dim]")
             if rep.actions:

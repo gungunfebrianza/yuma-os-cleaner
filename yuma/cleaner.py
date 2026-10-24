@@ -67,6 +67,37 @@ def is_reparse_point(st: os.stat_result) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def tree_stats(root: str) -> tuple[int, int, float]:
+    """(bytes, files, newest mtime) of a folder, its sub-folders included. Junctions and
+    symlinks are not followed, but their own mtime still counts as activity."""
+    total = files = 0
+    try:
+        newest = os.lstat(root).st_mtime
+    except OSError:
+        return 0, 0, 0.0
+    stack = [root]
+    while stack:
+        try:
+            it = os.scandir(stack.pop())
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                newest = max(newest, st.st_mtime)
+                if is_reparse_point(st):
+                    continue
+                if statmod.S_ISDIR(st.st_mode):
+                    stack.append(entry.path)
+                elif statmod.S_ISREG(st.st_mode):
+                    total += st.st_size
+                    files += 1
+    return total, files, newest
+
+
 class Matcher:
     """Exclude globs, compiled once. A pattern without a path separator matches a single
     file/folder name; one with a separator matches the path relative to the scan root.
@@ -332,7 +363,7 @@ def clean_target(
     result = CleanResult(target=target.name, quarantined=quarantine is not None)
     started = time.monotonic()
     cutoff = time.time() - min_age_days * 86400
-    matcher = Matcher(DEFAULT_EXCLUDES + list(excludes or []))
+    matcher = Matcher((DEFAULT_EXCLUDES if target.default_excludes else []) + list(excludes or []))
     ws = _WalkStats()
     dirs: list = []
 

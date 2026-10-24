@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from yuma.admin import is_admin
-from yuma import autocli, startup_cli
+from yuma import autocli, devcache, scratch, startup_cli
 from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
 from yuma.quarantine import Quarantine, list_runs, purge, restore, run_summary
@@ -169,6 +169,9 @@ def scan(
                 bt.add_row(name, str(b["count"]), _human_size(b["bytes"]), _date(b["oldest"]), _date(b["newest"]))
             console.print(bt)
     console.print(f"[bold]Total recoverable:[/bold] {_human_size(total_bytes)}")
+    if any(r.target == "temp" for r in results):
+        console.print("[dim]Not in this scan: Claude Code session scratch (`yuma scratch`) and "
+                      "package-manager caches (`yuma caches`).[/dim]")
 
 
 @app.command()
@@ -332,6 +335,154 @@ def optimize(
         for svc in list_services():
             table.add_row(svc["name"], svc["status"], svc["start_type"])
         console.print(table)
+
+
+@app.command("scratch")
+def scratch_cmd(
+    min_age_days: int = typer.Option(3, "--min-age-days", help="Only sessions with nothing written for this long"),
+    execute: bool = typer.Option(False, "--execute", help="Actually remove sessions (default is dry-run)"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+    quarantine: bool = typer.Option(
+        False, "--quarantine",
+        help="Move files to a holding folder instead of deleting (undo with 'yuma restore')",
+    ),
+    keep_days: int = typer.Option(14, "--keep-days", help="With --quarantine: purge older quarantine runs"),
+    workers: int = typer.Option(8, "--workers", min=1, help="Parallel delete threads"),
+):
+    """Claude Code session scratch in %TEMP%\\claude: remove whole idle sessions. Dry-run unless --execute."""
+    root = scratch.scratch_root()
+    if root is None:
+        console.print("No Claude Code scratch folder in %TEMP%.")
+        return
+    with console.status("Measuring Claude Code sessions..."):
+        sessions = scratch.find_sessions(root)
+    idle, active = scratch.split(sessions, min_age_days)
+
+    idle_paths = {s.path for s in idle}
+    by_project: dict[str, dict] = {}
+    for s in sessions:
+        p = by_project.setdefault(s.project, {"idle": 0, "idle_bytes": 0, "active": 0, "active_bytes": 0, "last": 0.0})
+        kind = "idle" if s.path in idle_paths else "active"
+        p[kind] += 1
+        p[kind + "_bytes"] += s.bytes
+        p["last"] = max(p["last"], s.last_active)
+    table = Table(title=f"Claude Code scratch: {root}")
+    table.add_column("Project", overflow="fold")
+    table.add_column(f"Idle {min_age_days}d+", justify="right")
+    table.add_column("Would free", justify="right")
+    table.add_column("Active", justify="right")
+    table.add_column("Kept", justify="right")
+    table.add_column("Last active")
+    for name, p in sorted(by_project.items(), key=lambda kv: kv[1]["idle_bytes"], reverse=True):
+        table.add_row(name, str(p["idle"]), _human_size(p["idle_bytes"]), str(p["active"]),
+                      _human_size(p["active_bytes"]), _date(p["last"]))
+    console.print(table)
+    idle_bytes = sum(s.bytes for s in idle)
+    console.print(f"{len(idle)} idle session(s), {_human_size(idle_bytes)}; keeping {len(active)} active "
+                  f"({_human_size(sum(s.bytes for s in active))}). Non-session folders are never touched.")
+    if not idle:
+        console.print("Nothing to clean.")
+        return
+    if not execute:
+        console.print("[dim]Dry-run only. Re-run with --execute to remove the idle sessions.[/dim]")
+        return
+    if not yes:
+        verb = "Move to quarantine" if quarantine else "Permanently delete"
+        if not typer.confirm(f"{verb} {len(idle)} Claude Code session(s) ({_human_size(idle_bytes)}) "
+                             f"idle for {min_age_days}+ days?"):
+            console.print("Aborted.")
+            raise typer.Exit(0)
+
+    q = None
+    if quarantine:
+        purged_runs, purged_bytes = purge(keep_days)
+        if purged_runs:
+            console.print(f"Purged {purged_runs} old quarantine run(s), {_human_size(purged_bytes)}.")
+        q = Quarantine()
+    # The age filter applies per file as well, so a session revived since the scan keeps its new files.
+    result = _run_target(scratch.target_for(idle), "Cleaning", min_age_days=min_age_days, dry_run=False,
+                         audit_logger=AuditLogger(), quarantine=q, workers=workers)
+    removed = scratch.remove_emptied(idle)
+    _record(result, workers=workers, dry_run=False, quarantine_run=q.run_id if q else None)
+    console.print(f"{removed} of {len(idle)} session folder(s) removed, {result.deleted:,} files.")
+    _print_locked(result)
+    for err in result.errors[:5]:
+        console.print(f"[red]{err}[/red]")
+    console.print(f"[bold]{'Total quarantined' if q else 'Total freed'}:[/bold] {_human_size(result.bytes_freed)}")
+    if q:
+        console.print(f"Undo with: yuma restore {q.run_id}  (space is freed when the run is purged, "
+                      f"after {keep_days} days or via 'yuma purge')")
+
+
+@app.command("caches")
+def caches_cmd(
+    only: str = typer.Option(None, "--only", help=f"Comma-separated: {', '.join(devcache.CACHES)} (default all)"),
+    execute: bool = typer.Option(False, "--execute", help="Actually clear (default only shows sizes)"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+):
+    """Package-manager caches (npm, pip, uv, pnpm, yarn), cleared by each tool's own command."""
+    try:
+        chosen = devcache.select(only)
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    with console.status("Measuring caches..."):
+        found = devcache.survey(chosen)
+    if not found:
+        console.print("No package-manager caches found.")
+        return
+
+    table = Table(title="Package-manager caches")
+    table.add_column("Cache")
+    table.add_column("Folder", overflow="fold")
+    table.add_column("Size", justify="right")
+    table.add_column("Cleared with")
+    for s in found:
+        how = f"{s.cache.tool} {' '.join(s.cache.clear_args)}" if s.tool_path else "[dim]tool not installed, skipped[/dim]"
+        if s.cache.note and s.tool_path:
+            how += f" [dim]({s.cache.note})[/dim]"
+        table.add_row(s.cache.name, s.path, _human_size(s.bytes), how)
+    console.print(table)
+    todo = [s for s in found if s.clearable]
+    total = sum(s.bytes for s in todo)
+    if not todo:
+        console.print("Nothing to clear.")
+        return
+    if not execute:
+        console.print(f"[dim]Up to {_human_size(total)}. Re-run with --execute to clear. Packages download "
+                      f"again the next time a project needs them.[/dim]")
+        return
+    if not yes and not typer.confirm(
+            f"Clear {len(todo)} cache(s) ({_human_size(total)})? Packages download again when next needed. "
+            f"Let running installs finish first."):
+        console.print("Aborted.")
+        raise typer.Exit(0)
+
+    audit = AuditLogger()
+    out = Table(title="yuma caches")
+    out.add_column("Cache")
+    out.add_column("Before", justify="right")
+    out.add_column("After", justify="right")
+    out.add_column("Freed", justify="right")
+    out.add_column("Result", overflow="fold")
+    freed = 0
+    for s in todo:
+        with console.status(f"Clearing {s.cache.name} ({s.cache.tool} {' '.join(s.cache.clear_args)})..."):
+            r = devcache.clear(s)
+        freed += r.freed
+        if r.freed:
+            audit.log_delete(f"cache_{r.name}", s.path, r.freed)
+        out.add_row(r.name, _human_size(r.bytes_before), _human_size(r.bytes_after), _human_size(r.freed),
+                    r.detail if r.ok else f"[red]{r.detail}[/red]")
+    console.print(out)
+    console.print(f"[bold]Total freed:[/bold] {_human_size(freed)}")
+    try:
+        store = Store()
+        store.add_event("cache_clear", f"cleared {len(todo)} package cache(s), freed {_human_size(freed)}",
+                        data={"caches": [s.cache.name for s in todo], "bytes": freed})
+        store.close()
+    except Exception:  # noqa: BLE001  history only
+        pass
 
 
 @app.command("restore")

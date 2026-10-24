@@ -16,6 +16,7 @@ from yuma.paths import state_dir
 
 MODES = ("observe", "suggest", "quarantine", "delete")
 REAP_MODES = ("off", "suggest", "auto")
+CACHES_MODES = ("observe", "suggest", "clear")
 
 
 class PolicyError(ValueError):
@@ -60,6 +61,13 @@ class Policy:
     # orphan reaper
     reap_grace_minutes: float = 30.0
     reap_max_cpu_percent: float = 10.0
+    # Claude Code session scratch in %TEMP%\claude (whole idle sessions, see scratch.py)
+    scratch_mode: str = "suggest"  # observe | suggest | quarantine | delete
+    scratch_age_days: float = 3.0
+    # package-manager caches, cleared by the tools' own commands (see devcache.py)
+    caches_mode: str = "suggest"  # observe | suggest | clear
+    caches_gb: float = 2.0  # suggest or clear once the caches together pass this
+    caches_every_days: float = 7.0  # at most one automatic clear per this many days
     rules: list[Rule] = field(default_factory=list)
 
     def rule_for(self, name: str) -> Rule | None:
@@ -83,6 +91,10 @@ def _parse(data: dict) -> Policy:
         if not hasattr(pol, key) or key == "rules":
             raise PolicyError(f"unknown setting [general] {key}")
         setattr(pol, key, type(getattr(pol, key))(val))
+    if pol.scratch_mode not in MODES:
+        raise PolicyError(f"[general] scratch_mode must be one of {', '.join(MODES)}")
+    if pol.caches_mode not in CACHES_MODES:
+        raise PolicyError(f"[general] caches_mode must be one of {', '.join(CACHES_MODES)}")
     for raw in data.get("rule", []):
         if "match" not in raw:
             raise PolicyError("every [[rule]] needs a 'match' glob")
@@ -127,6 +139,11 @@ rate_mb_per_hour = 500      # alert when a family grows faster than this
 rate_entries_per_hour = 30  # ...or creates this many new entries per hour
 startup_alerts = true       # alert when a new app registers itself to start automatically
 startup_unused_days = 7     # flag startup apps that run but never show a window for this long
+scratch_mode = "suggest"    # Claude Code sessions in %TEMP%\\claude: observe | suggest | quarantine | delete
+scratch_age_days = 3        # a session is idle when nothing in it was written for this long
+caches_mode = "suggest"     # npm/pip/uv/pnpm/yarn caches: observe | suggest | clear (the tools' own commands)
+caches_gb = 2               # ...once they add up to more than this
+caches_every_days = 7       # at most one automatic cache clear per this many days
 
 [[rule]]
 match = "webscout-*"

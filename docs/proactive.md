@@ -33,7 +33,9 @@ Remove with `yuma watch --uninstall`. Stop all actions any time with `yuma pause
 2. **Alerts.** Compared with history, with a cooldown per alert (`alert_cooldown_hours`).
 3. **Orphan processes.** Processes still holding a temp entry after their parent died.
 4. **Policy clean.** Applies `[[rule]]` entries, gated by triggers and guards below.
-5. **Housekeeping.** Sweeps stale `yuma run` folders, prunes history older than 90 days.
+5. **Claude Code scratch and package caches** (full ticks only, both walk a folder). See
+   [Scratch and caches](#scratch-and-caches).
+6. **Housekeeping.** Sweeps stale `yuma run` folders, prunes history older than 90 days.
 
 ### Families
 
@@ -98,6 +100,31 @@ suggestions:
 
 Even then, a clean that would free less than `min_gain_mb` is skipped, unless emergency or manual.
 For "before a build or backup", call `yuma watch --once --now` from that script.
+
+## Scratch and caches
+
+Neither is a `[[rule]]`: `%TEMP%\claude` is never matched by rules, and caches live outside temp. Both
+are set in `[general]` and default to `suggest`, so without a policy file they only toast.
+
+```toml
+[general]
+scratch_mode = "quarantine"  # observe | suggest | quarantine | delete
+scratch_age_days = 3
+caches_mode = "clear"        # observe | suggest | clear
+caches_gb = 2
+caches_every_days = 7
+```
+
+**Claude Code scratch** (`yuma scratch` by hand). Whole sessions idle for `scratch_age_days` go, oldest
+first; in an emergency the age drops to `emergency_age_days`. Same triggers and PAUSE as the policy clean,
+`min_gain_mb` applies to the idle sessions' total, and `max_gb_per_run` is shared with the policy clean of the
+same tick.
+
+**Package caches** (`yuma caches` by hand). Once the npm, pip, uv, pnpm and yarn caches together pass
+`caches_gb`, `clear` runs each tool's own clear command, at most once per `caches_every_days`. It waits for
+idle, logon or manual, even in an emergency, so it never pulls a cache from under a running install.
+`max_gb_per_run` does not apply: a tool clears its whole cache and the packages download again.
+`yuma watch` checks caches; `yuma serve` does not.
 
 ## Safety guarantees
 

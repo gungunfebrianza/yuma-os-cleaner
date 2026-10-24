@@ -10,6 +10,7 @@ class Target:
     default_enabled: bool = True
     requires_admin: bool = False
     literal: bool = False  # paths are exact filesystem paths: no %VAR% expansion, no globbing
+    default_excludes: bool = True  # apply cleaner.DEFAULT_EXCLUDES on top of user excludes
 
 
 TARGET_REGISTRY: dict[str, Target] = {

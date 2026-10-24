@@ -13,13 +13,18 @@ from typing import Callable
 
 from yuma.actions import ActionReport, apply_policy
 from yuma.audit import AuditLogger
+from yuma.cleaner import clean_target
 from yuma.detect import Alert, detect
+from yuma.devcache import DevCache, clear, survey
 from yuma.forecast import clean_worth_it
 from yuma.health import Health, compute_health
 from yuma.paths import temp_roots
 from yuma.policy import Policy, is_paused
 from yuma.procs import Orphan, describe, find_orphans, group_cpu, held_entries, kill_group, list_procs
+from yuma.quarantine import Quarantine, purge
+from yuma.runlog import record_clean
 from yuma.sandbox import sweep_stale
+from yuma.scratch import find_sessions, remove_emptied, scratch_root, split, target_for
 from yuma.snapshot import Snapshot, take_snapshot
 from yuma.store import Store
 
@@ -49,6 +54,104 @@ class TickReport:
     skipped: list[str] = field(default_factory=list)  # why an action did not run
     health: Health | None = None
     new_startup: list[str] = field(default_factory=list)  # messages for startup entries that just appeared
+    extras: list[str] = field(default_factory=list)  # what the scratch and caches steps found or did
+
+
+def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str], _caches, *, act_ok: bool,
+                  emergency: bool, dry_run: bool, now: float, audit: AuditLogger | None, quarantine_base,
+                  say: Callable[[str, str], None], spent: int, **_kw) -> None:
+    """Idle Claude Code sessions. Same gates as the temp clean (trigger, PAUSE, min gain), the
+    per-run cap is shared with it, and the oldest sessions go first."""
+    if policy.scratch_mode == "observe":
+        return
+    root = scratch_root(roots)
+    if root is None:
+        return
+    age = min(policy.scratch_age_days, policy.emergency_age_days) if emergency else policy.scratch_age_days
+    idle, _active = split(find_sessions(root), age, now)
+    total = sum(s.bytes for s in idle)
+    if not idle or (total < policy.min_gain_mb * 1024**2 and not emergency and rep.trigger != "manual"):
+        return
+    msg = f"Claude Code scratch: {len(idle)} session(s) idle {age:g}d+, {total // 1024**2} MB"
+    mode = policy.scratch_mode
+    if mode == "suggest" or not act_ok or dry_run:
+        rep.extras.append(f"{msg} [{'suggest' if mode == 'suggest' else 'dry-run' if dry_run else 'waiting'}]")
+        if dry_run:
+            store.add_event("proposal", f"{mode} {msg}", key="claude-scratch", dry_run=True, ts=now)
+        elif mode == "suggest" and not store.recently("suggest", "claude-scratch",
+                                                       policy.alert_cooldown_hours * 3600, now):
+            store.add_event("suggest", msg, key="claude-scratch", ts=now)
+            say("yuma: suggestion", msg + " (run `yuma scratch --execute`)")
+        return
+
+    cap = int(policy.max_gb_per_run * 1024**3) - spent
+    chosen, used = [], 0
+    for s in sorted(idle, key=lambda s: s.last_active):
+        if used + s.bytes > cap:
+            break
+        chosen.append(s)
+        used += s.bytes
+    if not chosen:
+        rep.skipped.append(f"scratch: would exceed {policy.max_gb_per_run:g} GB per-run cap")
+        return
+    q = None
+    if mode == "quarantine":
+        purge(policy.keep_days, quarantine_base)
+        q = Quarantine(quarantine_base)
+    res = clean_target(target_for(chosen), min_age_days=age, dry_run=False,
+                       audit_logger=audit if audit is not None else AuditLogger(), quarantine=q, walk_threads=4)
+    removed = remove_emptied(chosen)
+    record_clean(store, res, workers=8, source="watch", dry_run=False, quarantine_run=q.run_id if q else None, ts=now)
+    done = f"{mode} Claude Code scratch: {removed} session(s), {res.deleted} files, {res.bytes_freed // 1024**2} MB"
+    store.add_event("action", done, key="claude-scratch", ts=now,
+                    data={"sessions": removed, "files": res.deleted, "bytes": res.bytes_freed,
+                          "quarantine_run": q.run_id if q else None})
+    rep.extras.append(done)
+    if res.bytes_freed:
+        say("yuma: cleaned", done + (f". Undo: yuma restore {q.run_id}" if q else ""))
+
+
+def _caches_step(policy: Policy, store: Store, rep: TickReport, _roots, caches: list[DevCache] | None, *,
+                 act_ok: bool, user_idle: bool, dry_run: bool, now: float, say: Callable[[str, str], None],
+                 **_kw) -> None:
+    """Package-manager caches. Clearing waits for the user to be idle (or a manual/logon tick), even
+    in an emergency, so it never pulls a cache from under a running install."""
+    if caches is None or policy.caches_mode == "observe":
+        return
+    if store.recently("action", "caches", policy.caches_every_days * 86400, now):
+        return
+    if policy.caches_mode == "suggest" and store.recently("suggest", "caches", policy.alert_cooldown_hours * 3600, now):
+        return
+    found = [s for s in survey(caches) if s.clearable]
+    total = sum(s.bytes for s in found)
+    if total < policy.caches_gb * 1024**3:
+        return
+    parts = ", ".join(f"{s.cache.name} {s.bytes / 1024**3:.1f} GB" for s in sorted(found, key=lambda s: -s.bytes))
+    msg = f"package caches: {total / 1024**3:.1f} GB ({parts})"
+    can_clear = act_ok and (user_idle or rep.trigger in ("manual", "logon"))
+    if policy.caches_mode == "suggest" or not can_clear or dry_run:
+        rep.extras.append(f"{msg} [{'suggest' if policy.caches_mode == 'suggest' else 'dry-run' if dry_run else 'waiting'}]")
+        if dry_run:
+            store.add_event("proposal", f"clear {msg}", key="caches", dry_run=True, ts=now)
+        elif policy.caches_mode == "suggest":
+            store.add_event("suggest", msg, key="caches", ts=now)
+            say("yuma: suggestion", msg + " (run `yuma caches --execute`)")
+        return
+
+    audit = AuditLogger()
+    freed, failed = 0, []
+    for s in found:
+        r = clear(s)
+        freed += r.freed
+        if r.freed:
+            audit.log_delete(f"cache_{r.name}", s.path, r.freed)
+        if not r.ok:
+            failed.append(f"{r.name}: {r.detail}")
+    done = f"cleared package caches: {freed // 1024**2} MB" + (f"; failed {'; '.join(failed)}" if failed else "")
+    store.add_event("action", done, key="caches", ts=now,
+                    data={"caches": [s.cache.name for s in found], "bytes": freed, "failed": failed})
+    rep.extras.append(done)
+    say("yuma: cleaned", done)
 
 
 def _reclaimable(policy: Policy, snap: Snapshot) -> int:
@@ -65,8 +168,10 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
          dry_run: bool = False, force: bool = False, logon: bool = False,
          notify: Callable[[str, str], object] | None = None, idle_fn: Callable[[], float] = idle_seconds,
          procs_fn=list_procs, audit: AuditLogger | None = None, quarantine_base=None,
-         startup_fn: Callable[[Store], list] | None = None) -> TickReport:
-    """startup_fn(store) returns the current startup items; None skips startup checks (the default)."""
+         startup_fn: Callable[[Store], list] | None = None,
+         caches: list[DevCache] | None = None) -> TickReport:
+    """startup_fn(store) returns the current startup items; None skips startup checks (the default).
+    caches: package-manager caches to watch; None skips them (the default)."""
     now = now if now is not None else time.time()
     roots = roots if roots is not None else temp_roots()
     paused = is_paused()
@@ -152,6 +257,7 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
     if paused:
         rep.skipped.append("paused: no automatic actions")
         act_ok = False
+    may_act = act_ok  # trigger and kill switch only; scratch and caches have their own minimum gain
 
     reclaimable = _reclaimable(policy, snap if snap.full else (last_full or snap))
     if act_ok and not emergency and not force and not clean_worth_it(reclaimable, policy.min_gain_mb):
@@ -181,6 +287,16 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
     if rep.actions.bytes_freed:
         say("yuma: cleaned", f"{rep.actions.bytes_freed // 1024**2} MB quarantined/deleted "
                              f"({rep.trigger}). Undo: yuma restore {rep.actions.quarantine_run}")
+
+    # 5. Claude Code scratch and package caches: both need a folder walk, so full ticks only
+    if snap.full:
+        spent = rep.actions.bytes_freed if rep.actions else 0
+        for step in (_scratch_step, _caches_step):
+            try:
+                step(policy, store, rep, roots, caches, act_ok=may_act, emergency=emergency, user_idle=idle,
+                     dry_run=dry_run, now=now, audit=audit, quarantine_base=quarantine_base, say=say, spent=spent)
+            except Exception as e:  # noqa: BLE001 - one broken extra must not stop the tick
+                rep.skipped.append(f"{step.__name__.strip('_')} failed: {e}")
 
     if not dry_run and not paused:
         removed = sweep_stale()

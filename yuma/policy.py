@@ -68,6 +68,8 @@ class Policy:
     caches_mode: str = "suggest"  # observe | suggest | clear
     caches_gb: float = 2.0  # suggest or clear once the caches together pass this
     caches_every_days: float = 7.0  # at most one automatic clear per this many days
+    # hiberfil.sys: only ever suggested (changing it needs admin), see hibernate.py
+    hibernate_alerts: bool = True  # on low disk, suggest turning hibernation off or reduced
     rules: list[Rule] = field(default_factory=list)
 
     def rule_for(self, name: str) -> Rule | None:
@@ -144,6 +146,7 @@ scratch_age_days = 3        # a session is idle when nothing in it was written f
 caches_mode = "suggest"     # npm/pip/uv/pnpm/yarn caches: observe | suggest | clear (the tools' own commands)
 caches_gb = 2               # ...once they add up to more than this
 caches_every_days = 7       # at most one automatic cache clear per this many days
+hibernate_alerts = true     # on low disk, suggest `yuma hibernate off|reduced` when hiberfil.sys exists
 
 [[rule]]
 match = "webscout-*"

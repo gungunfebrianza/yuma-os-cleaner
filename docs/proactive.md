@@ -33,7 +33,7 @@ Remove with `yuma watch --uninstall`. Stop all actions any time with `yuma pause
 2. **Alerts.** Compared with history, with a cooldown per alert (`alert_cooldown_hours`).
 3. **Orphan processes.** Processes still holding a temp entry after their parent died.
 4. **Policy clean.** Applies `[[rule]]` entries, gated by triggers and guards below.
-5. **Claude Code scratch and package caches** (full ticks only, both walk a folder). See
+5. **Claude Code scratch, package caches, hibernation file** (full ticks only). See
    [Scratch and caches](#scratch-and-caches).
 6. **Housekeeping.** Sweeps stale `yuma run` folders, prunes history older than 90 days.
 
@@ -125,6 +125,11 @@ same tick.
 idle, logon or manual, even in an emergency, so it never pulls a cache from under a running install.
 `max_gb_per_run` does not apply: a tool clears its whole cache and the packages download again.
 `yuma watch` checks caches; `yuma serve` does not.
+
+**Hibernation file** (`yuma hibernate` by hand). Only ever a suggestion: switching it is a system setting that
+needs admin, and the watch task runs unelevated. When the disk is low and `hiberfil.sys` exists, one toast per
+`alert_cooldown_hours` names the size and the commands (`off`, or `reduced` to keep Fast Startup). Turn it off
+with `hibernate_alerts = false`.
 
 ## Safety guarantees
 

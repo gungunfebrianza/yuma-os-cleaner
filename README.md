@@ -44,6 +44,7 @@ yuma purge                      permanently delete quarantined files (frees the 
 yuma stats                      space freed, from the audit log
 yuma scratch [--min-age-days 3] [--execute]   Claude Code session scratch: remove whole idle sessions
 yuma caches [--only npm,uv] [--execute]       npm, pip, uv, pnpm, yarn caches, cleared by each tool's own command
+yuma hibernate [off|reduced|full]             hiberfil.sys size and Fast Startup; switch through powercfg (one UAC prompt)
 yuma optimize                   read-only startup items and services (see `yuma startup` below)
 yuma mem [--top N] [--watch S]  who eats your RAM: apps by exe, browser tab/extension split, svchost services,
                                 startup apps holding RAM, leaks, spikes, kernel growth, commit charge
@@ -79,6 +80,18 @@ command (`npm cache clean --force`, `pip cache purge`, `uv cache clean`, `pnpm s
 `yarn cache clean`). Files are never deleted directly: the tools keep indexes and links into these folders.
 Freed space is the folder's size before minus after, so other programs writing to the disk meanwhile do not
 skew it. A tool that is not installed is skipped. Let running installs finish first.
+
+`yuma hibernate` shows whether hibernation and Fast Startup are on and how big `C:\hiberfil.sys` is (Windows
+sizes it at about 40% of RAM, 20% with the `reduced` type), with the size each choice would leave:
+
+| Mode | hiberfil.sys | You keep |
+|---|---|---|
+| `off` | gone | nothing: no Hibernate, no Fast Startup (every boot is a cold boot) |
+| `reduced` | about half | Fast Startup; Hibernate leaves the power menu |
+| `full` | Windows default | Hibernate and Fast Startup |
+
+The file is never deleted directly: yuma runs `powercfg /hibernate ...`, through one UAC prompt when it is not
+elevated, then measures the file again. The output names the command that undoes it.
 
 ## Startup apps
 
@@ -164,7 +177,8 @@ yuma pause / yuma resume        kill switch for all automatic actions
 What a tick does: snapshot (quick each tick, full hourly), alerts (temp size, low disk, growth rate,
 new family, spike against baseline, 6h cooldown per alert), orphan processes, then policy actions,
 then (hourly) idle Claude Code sessions and package caches: `scratch_mode` and `caches_mode` in `policy.toml`,
-both `suggest` by default. Cache clears wait for the user to be idle, even when the disk is low.
+both `suggest` by default. Cache clears wait for the user to be idle, even when the disk is low. On a low disk it
+also suggests `yuma hibernate` when `hiberfil.sys` exists (`hibernate_alerts`); it never changes that setting itself.
 
 Policy levels per rule, lowest first: `observe`, `suggest` (toast only), `quarantine`, `delete`.
 Unmatched names are observe. Guards on every automatic action:

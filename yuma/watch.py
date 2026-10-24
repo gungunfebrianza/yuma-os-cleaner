@@ -18,6 +18,7 @@ from yuma.detect import Alert, detect
 from yuma.devcache import DevCache, clear, survey
 from yuma.forecast import clean_worth_it
 from yuma.health import Health, compute_health
+from yuma.hibernate import HiberStatus
 from yuma.paths import temp_roots
 from yuma.policy import Policy, is_paused
 from yuma.procs import Orphan, describe, find_orphans, group_cpu, held_entries, kill_group, list_procs
@@ -154,6 +155,30 @@ def _caches_step(policy: Policy, store: Store, rep: TickReport, _roots, caches: 
     say("yuma: cleaned", done)
 
 
+def _hibernate_step(policy: Policy, store: Store, rep: TickReport, _roots, _caches, *, emergency: bool,
+                    dry_run: bool, now: float, say: Callable[[str, str], None],
+                    hiber_fn: Callable[[], HiberStatus] | None = None, **_kw) -> None:
+    """hiberfil.sys on a low disk: suggest only. Changing it is a system setting that needs admin, and
+    the watch task runs unelevated."""
+    if hiber_fn is None or not policy.hibernate_alerts or not emergency:
+        return
+    if store.recently("suggest", "hibernate", policy.alert_cooldown_hours * 3600, now):
+        return
+    st = hiber_fn()
+    if not st.bytes:
+        return
+    reduced = st.estimate("reduced")
+    msg = f"hiberfil.sys holds {st.bytes / 1024**3:.1f} GB"
+    hint = "run `yuma hibernate off`" + (f", or `yuma hibernate reduced` to keep Fast Startup "
+                                         f"(~{(st.bytes - reduced) / 1024**3:.1f} GB back)"
+                                         if st.file_type == "full" and reduced < st.bytes else "")
+    rep.extras.append(f"{msg} [suggest]")
+    if not dry_run:
+        store.add_event("suggest", f"{msg}; {hint}", key="hibernate", ts=now,
+                        data={"bytes": st.bytes, "type": st.file_type})
+        say("yuma: low disk", f"{msg}: {hint}")
+
+
 def _reclaimable(policy: Policy, snap: Snapshot) -> int:
     """Upper bound of what quarantine/delete rules could free, from snapshot bytes."""
     total = 0
@@ -169,9 +194,11 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
          notify: Callable[[str, str], object] | None = None, idle_fn: Callable[[], float] = idle_seconds,
          procs_fn=list_procs, audit: AuditLogger | None = None, quarantine_base=None,
          startup_fn: Callable[[Store], list] | None = None,
-         caches: list[DevCache] | None = None) -> TickReport:
+         caches: list[DevCache] | None = None,
+         hiber_fn: Callable[[], HiberStatus] | None = None) -> TickReport:
     """startup_fn(store) returns the current startup items; None skips startup checks (the default).
-    caches: package-manager caches to watch; None skips them (the default)."""
+    caches: package-manager caches to watch; None skips them (the default).
+    hiber_fn() returns the hibernation status; None skips the hiberfil.sys suggestion (the default)."""
     now = now if now is not None else time.time()
     roots = roots if roots is not None else temp_roots()
     paused = is_paused()
@@ -288,13 +315,14 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
         say("yuma: cleaned", f"{rep.actions.bytes_freed // 1024**2} MB quarantined/deleted "
                              f"({rep.trigger}). Undo: yuma restore {rep.actions.quarantine_run}")
 
-    # 5. Claude Code scratch and package caches: both need a folder walk, so full ticks only
+    # 5. Claude Code scratch, package caches, hiberfil.sys: the first two walk folders, so full ticks only
     if snap.full:
         spent = rep.actions.bytes_freed if rep.actions else 0
-        for step in (_scratch_step, _caches_step):
+        for step in (_scratch_step, _caches_step, _hibernate_step):
             try:
                 step(policy, store, rep, roots, caches, act_ok=may_act, emergency=emergency, user_idle=idle,
-                     dry_run=dry_run, now=now, audit=audit, quarantine_base=quarantine_base, say=say, spent=spent)
+                     dry_run=dry_run, now=now, audit=audit, quarantine_base=quarantine_base, say=say, spent=spent,
+                     hiber_fn=hiber_fn)
             except Exception as e:  # noqa: BLE001 - one broken extra must not stop the tick
                 rep.skipped.append(f"{step.__name__.strip('_')} failed: {e}")
 

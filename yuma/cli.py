@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from yuma.admin import is_admin
-from yuma import autocli, devcache, scratch, startup_cli
+from yuma import autocli, devcache, hibernate, scratch, startup_cli
 from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
 from yuma.quarantine import Quarantine, list_runs, purge, restore, run_summary
@@ -172,6 +172,10 @@ def scan(
     if any(r.target == "temp" for r in results):
         console.print("[dim]Not in this scan: Claude Code session scratch (`yuma scratch`) and "
                       "package-manager caches (`yuma caches`).[/dim]")
+        hib = hibernate.file_size(hibernate.hiberfil_path())
+        if hib:
+            console.print(f"[dim]Hibernation file: {_human_size(hib)} (`yuma hibernate` to turn it off or "
+                          f"shrink it).[/dim]")
 
 
 @app.command()
@@ -480,6 +484,72 @@ def caches_cmd(
         store = Store()
         store.add_event("cache_clear", f"cleared {len(todo)} package cache(s), freed {_human_size(freed)}",
                         data={"caches": [s.cache.name for s in todo], "bytes": freed})
+        store.close()
+    except Exception:  # noqa: BLE001  history only
+        pass
+
+
+@app.command("hibernate")
+def hibernate_cmd(
+    mode: str = typer.Argument(None, help=f"{' | '.join(hibernate.MODES)}. Omit to show the current state."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+):
+    """Hibernation file (hiberfil.sys): show its size, turn it off, or shrink it (keeps Fast Startup)."""
+    st = hibernate.status()
+    state = "off" if not st.enabled else f"on, {st.file_type} type"
+    console.print(f"[bold]Hibernation:[/bold] {state}  |  [bold]Fast Startup:[/bold] "
+                  f"{'on' if st.fast_startup else 'off'}  |  [bold]{st.path}:[/bold] "
+                  f"{_human_size(st.bytes) if st.bytes else 'not present'}  |  RAM {_human_size(st.ram_bytes)}")
+    if mode is None:
+        table = Table(title="Choices (yuma hibernate <mode>)")
+        table.add_column("Mode")
+        table.add_column("File size", justify="right")
+        table.add_column("Change", justify="right")
+        table.add_column("What you get")
+        for m, help_ in hibernate.MODE_HELP.items():
+            est = st.estimate(m)
+            mark = " [dim](current)[/dim]" if (m == st.file_type or (m == "off" and not st.enabled)) else ""
+            table.add_row(m + mark, ("~" if m != "off" and est != st.bytes else "") + _human_size(est),
+                          f"{'-' if est < st.bytes else '+'}{_human_size(abs(est - st.bytes))}" if est != st.bytes else "",
+                          help_)
+        console.print(table)
+        console.print("[dim]Changing it needs administrator rights: without them Windows shows one UAC prompt.[/dim]")
+        return
+
+    mode = {"on": "full"}.get(mode.lower(), mode.lower())
+    if mode not in hibernate.MODES:
+        console.print(f"[red]Unknown mode {mode!r}. Use one of: {', '.join(hibernate.MODES)}[/red]")
+        raise typer.Exit(1)
+    if mode == st.file_type or (mode == "off" and not st.enabled):
+        console.print(f"Already {mode}. Nothing to do.")
+        return
+    est = st.estimate(mode)
+    change = f"frees ~{_human_size(st.bytes - est)}" if est < st.bytes else f"uses ~{_human_size(est - st.bytes)} more"
+    if not yes and not typer.confirm(f"Switch hibernation to {mode} ({hibernate.MODE_HELP[mode]}), {change}?"):
+        console.print("Aborted.")
+        raise typer.Exit(0)
+    admin = is_admin()
+    if not admin:
+        console.print("[dim]Not elevated: Windows will ask for administrator permission.[/dim]")
+    with console.status(f"Running {' && '.join('powercfg ' + ' '.join(a) for a in hibernate.MODES[mode])}..."):
+        ok, detail = hibernate.apply(mode, admin=admin)
+    after = hibernate.status()
+    if not ok:
+        console.print(f"[red]Failed: {detail}[/red]")
+        raise typer.Exit(1)
+    freed = st.bytes - after.bytes
+    console.print(f"[green]Hibernation {'off' if not after.enabled else after.file_type}[/green], Fast Startup "
+                  f"{'on' if after.fast_startup else 'off'}. {after.path}: "
+                  f"{_human_size(after.bytes) if after.bytes else 'gone'} "
+                  f"({'freed ' + _human_size(freed) if freed >= 0 else 'grew ' + _human_size(-freed)}).")
+    console.print(f"[dim]Undo: yuma hibernate {st.file_type if st.file_type in hibernate.MODES else 'full'}[/dim]")
+    if freed > 0:
+        AuditLogger().log_delete("hiberfil", after.path, freed)
+    try:
+        store = Store()
+        store.add_event("hibernate", f"hibernation {st.file_type} -> {mode}, file {_human_size(st.bytes)} -> "
+                                     f"{_human_size(after.bytes)}",
+                        data={"from": st.file_type, "to": mode, "bytes_before": st.bytes, "bytes_after": after.bytes})
         store.close()
     except Exception:  # noqa: BLE001  history only
         pass

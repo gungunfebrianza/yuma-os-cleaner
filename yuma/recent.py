@@ -1,0 +1,248 @@
+"""What was written on a drive in the last N hours, and where.
+
+Two ways to find it:
+  journal  the NTFS change journal (USN). Seconds even on millions of files, lists real writes,
+           needs administrator rights.
+  walk     every folder of the drive, in parallel. Works unelevated, takes minutes on a big drive.
+
+A file created inside the window is "new": its whole size is growth. One that only changed
+("modified") is reported at its size, which is not growth: a 1 GB database that got one row is
+still 1 GB. pagefile.sys, hiberfil.sys and swapfile.sys are labelled, since Windows touches them
+at every boot without them growing.
+"""
+import ctypes
+import os
+import stat as statmod
+import struct
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+from yuma.cleaner import is_reparse_point
+
+SYSTEM_FILES = {"pagefile.sys": "page file (virtual memory)", "hiberfil.sys": "hibernation file",
+                "swapfile.sys": "app swap file"}
+BIG_FILE = 100 * 1024**2
+
+
+@dataclass
+class Hit:
+    path: str
+    size: int
+    mtime: float
+    new: bool
+
+
+@dataclass
+class Recent:
+    drive: str
+    hours: float
+    method: str  # journal | walk
+    files: int = 0
+    new_bytes: int = 0
+    modified_bytes: int = 0
+    folders: dict[str, list[int]] = field(default_factory=dict)  # folder -> [new bytes, modified bytes, files]
+    big: list[Hit] = field(default_factory=list)
+    system: list[Hit] = field(default_factory=list)
+    seconds: float = 0.0
+
+    def add(self, hit: Hit, depth: int) -> None:
+        name = os.path.basename(hit.path).lower()
+        if name in SYSTEM_FILES and os.path.dirname(hit.path).rstrip("\\").endswith(":"):
+            self.system.append(hit)
+            return
+        self.files += 1
+        rel = os.path.relpath(os.path.dirname(hit.path), self.drive)
+        key = "(root)" if rel == "." else os.sep.join(rel.split(os.sep)[:depth])
+        agg = self.folders.setdefault(key, [0, 0, 0])
+        agg[0 if hit.new else 1] += hit.size
+        agg[2] += 1
+        if hit.new:
+            self.new_bytes += hit.size
+        else:
+            self.modified_bytes += hit.size
+        if hit.size >= BIG_FILE:
+            self.big.append(hit)
+
+    def top_folders(self, n: int) -> list[tuple[str, int, int, int]]:
+        """(folder, new bytes, modified bytes, files), by new bytes then modified."""
+        return sorted(((k, a[0], a[1], a[2]) for k, a in self.folders.items()),
+                      key=lambda t: (-t[1], -t[2]))[:n]
+
+
+def _created(st: os.stat_result) -> float:
+    return getattr(st, "st_birthtime", st.st_ctime)
+
+
+def _walk_one(start: str, cutoff: float) -> list[Hit]:
+    hits, stack = [], [start]
+    while stack:
+        try:
+            it = os.scandir(stack.pop())
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_reparse_point(st):
+                    continue
+                if statmod.S_ISDIR(st.st_mode):
+                    stack.append(e.path)
+                elif st.st_mtime >= cutoff:
+                    hits.append(Hit(e.path, st.st_size, st.st_mtime, _created(st) >= cutoff))
+    return hits
+
+
+def walk(drive: str, hours: float, depth: int = 3, workers: int = 16, now: float | None = None) -> Recent:
+    """Parallel over the drive's top-level folders: the walk is I/O bound and scandir releases
+    the GIL, so threads help."""
+    started = time.monotonic()
+    cutoff = (now or time.time()) - hours * 3600
+    res = Recent(drive, hours, "walk")
+    tops, loose = [], []
+    with os.scandir(drive) as it:
+        for e in it:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_reparse_point(st):
+                continue
+            if statmod.S_ISDIR(st.st_mode):
+                tops.append(e.path)
+            elif st.st_mtime >= cutoff:
+                loose.append(Hit(e.path, st.st_size, st.st_mtime, _created(st) >= cutoff))
+    for h in loose:
+        res.add(h, depth)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for hits in pool.map(lambda p: _walk_one(p, cutoff), tops):
+            for h in hits:
+                res.add(h, depth)
+    res.seconds = time.monotonic() - started
+    return res
+
+
+# --- change journal -------------------------------------------------------------------------
+
+FSCTL_QUERY_USN_JOURNAL = 0x000900F4
+FSCTL_READ_USN_JOURNAL = 0x000900BB
+USN_REASON_DATA = 0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x40  # data overwrite/extend/truncate (+ named streams)
+USN_REASON_FILE_CREATE = 0x100
+USN_REASON_FILE_DELETE = 0x200
+FILE_ATTRIBUTE_DIRECTORY = 0x10
+EPOCH_DIFF = 11644473600  # seconds from 1601 (FILETIME) to 1970
+_RECORD = struct.Struct("<IHHQQqqIIII HH")  # USN_RECORD_V2 header, FileName follows
+
+
+def _filetime(ft: int) -> float:
+    return ft / 10_000_000 - EPOCH_DIFF
+
+
+def parse_records(buf: bytes, cutoff: float) -> tuple[int, dict[int, list]]:
+    """One FSCTL_READ_USN_JOURNAL buffer: (next usn, {file id: [newest time, created, deleted]})
+    for V2 records of files (not folders) changed at or after cutoff."""
+    next_usn = struct.unpack_from("<q", buf, 0)[0]
+    out: dict[int, list] = {}
+    off = 8
+    while off + _RECORD.size <= len(buf):
+        (length, major, _minor, ref, _parent, _usn, ts, reason, _src, _sec, attrs,
+         _nlen, _noff) = _RECORD.unpack_from(buf, off)
+        if length == 0:
+            break
+        if major == 2 and not attrs & FILE_ATTRIBUTE_DIRECTORY:
+            t = _filetime(ts)
+            if t >= cutoff and reason & (USN_REASON_DATA | USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE):
+                e = out.setdefault(ref, [t, False, False])
+                e[0] = max(e[0], t)
+                e[1] = e[1] or bool(reason & USN_REASON_FILE_CREATE)
+                e[2] = bool(reason & USN_REASON_FILE_DELETE)  # the last record decides
+        off += length
+    return next_usn, out
+
+
+def journal(drive: str, hours: float, depth: int = 3, now: float | None = None) -> Recent:
+    """Read the change journal of `drive` (e.g. "D:\\"). Raises OSError when it cannot (not
+    elevated, not NTFS, journal off); the caller falls back to walk()."""
+    if sys.platform != "win32":
+        raise OSError("change journal is Windows only")
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                    ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    k32.OpenFileById.restype = wintypes.HANDLE
+    k32.OpenFileById.argtypes = [wintypes.HANDLE, ctypes.c_char_p, wintypes.DWORD, wintypes.DWORD,
+                                 ctypes.c_void_p, wintypes.DWORD]
+    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    invalid = wintypes.HANDLE(-1).value
+    started = time.monotonic()
+    cutoff = (now or time.time()) - hours * 3600
+    letter = drive.rstrip("\\")
+    vol = k32.CreateFileW(f"\\\\.\\{letter}", 0x80000000, 0x1 | 0x2, None, 3, 0, None)
+    if vol in (None, invalid):
+        raise OSError(ctypes.get_last_error(), f"cannot open volume {letter} (needs administrator)")
+    try:
+        jd = ctypes.create_string_buffer(64)
+        got = wintypes.DWORD()
+        if not k32.DeviceIoControl(vol, FSCTL_QUERY_USN_JOURNAL, None, 0, jd, 64, ctypes.byref(got), None):
+            raise OSError(ctypes.get_last_error(), "no change journal on this volume")
+        journal_id, first_usn, next_usn = struct.unpack_from("<Qqq", jd.raw, 0)
+        changed: dict[int, list] = {}
+        start = first_usn
+        buf = ctypes.create_string_buffer(1 << 20)
+        while start < next_usn:
+            req = struct.pack("<qIIQQQ", start, 0xFFFFFFFF, 0, 0, 0, journal_id)
+            if not k32.DeviceIoControl(vol, FSCTL_READ_USN_JOURNAL, req, len(req), buf, len(buf),
+                                       ctypes.byref(got), None):
+                raise OSError(ctypes.get_last_error(), "reading the change journal failed")
+            nxt, recs = parse_records(buf.raw[:got.value], cutoff)
+            for ref, (t, created, deleted) in recs.items():
+                e = changed.setdefault(ref, [t, False, False])
+                e[0], e[1], e[2] = max(e[0], t), e[1] or created, deleted
+            if nxt <= start or got.value <= 8:
+                break
+            start = nxt
+
+        res = Recent(drive, hours, "journal")
+        path_buf = ctypes.create_unicode_buffer(32768)
+        for ref, (t, created, deleted) in changed.items():
+            if deleted:
+                continue
+            desc = struct.pack("<IIQ8x", 24, 0, ref)
+            h = k32.OpenFileById(vol, desc, 0x80, 0x1 | 0x2 | 0x4, None, 0)
+            if h in (None, invalid):
+                continue
+            try:
+                n = k32.GetFinalPathNameByHandleW(h, path_buf, len(path_buf), 0)
+                if not n:
+                    continue
+                path = path_buf.value.removeprefix("\\\\?\\")
+            finally:
+                k32.CloseHandle(h)
+            try:
+                st = os.stat(path, follow_symlinks=False)
+            except OSError:
+                continue
+            res.add(Hit(path, st.st_size, t, created), depth)
+        res.seconds = time.monotonic() - started
+        return res
+    finally:
+        k32.CloseHandle(vol)
+
+
+def recent(drive: str, hours: float, depth: int = 3, method: str = "auto") -> Recent:
+    if method in ("auto", "journal"):
+        try:
+            return journal(drive, hours, depth)
+        except OSError:
+            if method == "journal":
+                raise
+    return walk(drive, hours, depth)

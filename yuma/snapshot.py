@@ -81,6 +81,20 @@ def _measure_dir(path: str) -> tuple[int, int, float, float]:
     return files, size, (0.0 if files == 0 else oldest), newest
 
 
+def _add_sessions(snap: Snapshot, roots: list[str]) -> None:
+    """Each Claude Code session in %TEMP%\\claude becomes the family claude:<project>/<id>, so a
+    session that grows by gigabytes is named in alerts like any temp folder."""
+    from yuma.scratch import find_sessions, scratch_root
+
+    root = scratch_root(roots)
+    if root is None:
+        return
+    for s in find_sessions(root):
+        name = f"claude:{s.project}/{s.id[:8]}"
+        snap.families[name] = FamilyStat(family=name, entries=1, files=s.files, bytes=s.bytes,
+                                         oldest=s.last_active, newest=s.last_active, sample=s.path)
+
+
 def take_snapshot(roots: list[str] | None = None, full: bool = True, excludes: list[str] | None = None,
                   workers: int = 8, now: float | None = None) -> Snapshot:
     roots = roots if roots is not None else temp_roots()
@@ -98,6 +112,9 @@ def take_snapshot(roots: list[str] | None = None, full: bool = True, excludes: l
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for path, res in zip(dirs, pool.map(_measure_dir, dirs)):
                 measured[path] = res
+
+    if full:
+        _add_sessions(snap, roots)
 
     for path, name, st in entries:
         fam = snap.families.setdefault(family_of(name), FamilyStat(family=family_of(name), sample=name))

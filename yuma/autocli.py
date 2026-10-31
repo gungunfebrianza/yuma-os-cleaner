@@ -10,6 +10,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from yuma import out
 from yuma.admin import is_admin
 from yuma.attribute import attribute, make_fix_prompt
 from yuma.devcache import CACHES
@@ -254,7 +255,7 @@ def register(app: typer.Typer, console: Console) -> None:
         if not execute:
             console.print("[dim]Dry-run. Re-run with --execute to kill these groups.[/dim]")
             return
-        if not yes and not typer.confirm(f"Kill {sum(len(o.procs) for o in orphans)} process(es) in "
+        if not yes and not out.confirm(f"Kill {sum(len(o.procs) for o in orphans)} process(es) in "
                                          f"{len(orphans)} group(s)?"):
             console.print("Aborted.")
             return
@@ -275,9 +276,11 @@ def register(app: typer.Typer, console: Console) -> None:
         cmd: list[str] = typer.Argument(..., help="Command to run, after --"),
         app_name: str = typer.Option("app", "--app", help="Name for the private temp folder"),
         quota_gb: float = typer.Option(2.0, "--quota-gb", help="Evict oldest files above this size"),
+        base: Path = typer.Option(None, "--base", help="Folder for the private TEMP, e.g. on another drive "
+                                                       "(default %LOCALAPPDATA%\\yuma\\sandbox)"),
     ):
         """Run a command with a private, size-capped TEMP that is deleted on exit (leak prevention)."""
-        code = run_sandboxed(cmd, app_name, int(quota_gb * 1024**3))
+        code = run_sandboxed(cmd, app_name, int(quota_gb * 1024**3), base=base)
         raise typer.Exit(code)
 
     @app.command()
@@ -294,12 +297,15 @@ def register(app: typer.Typer, console: Console) -> None:
         f = forecast_disk(snaps)
         if f is None:
             console.print("Not enough history yet (need 3+ snapshots over 1h+). Run `yuma watch`.")
+            out.done("forecast: not enough history (run `yuma watch`)", free=None)
             return
         eta = f"full in about {f.days_to_full:.0f} days" if f.days_to_full is not None else "stable or growing"
         console.print(f"Free {_hb(f.free_bytes)}; trend {_hb(f.bytes_per_day)}/day: {eta}")
         g = temp_growth_per_day(snaps)
         if g is not None:
             console.print(f"Temp itself grows {_hb(g)}/day (before cleaning effects)")
+        out.done(f"forecast: free {_hb(f.free_bytes)}, {_hb(f.bytes_per_day)}/day, {eta}", free=f.free_bytes,
+                 per_day=int(f.bytes_per_day), days_to_full=f.days_to_full, temp_per_day=g)
 
     @app.command()
     def digest(
@@ -487,7 +493,7 @@ def register(app: typer.Typer, console: Console) -> None:
             if not execute:
                 console.print("[dim]Preview only. Add --execute to close them (unsaved work in them is lost).[/dim]")
             elif plan["targets"]:
-                if not yes and not typer.confirm("Close these apps now? Unsaved work in them is lost."):
+                if not yes and not out.confirm("Close these apps now? Unsaved work in them is lost."):
                     raise typer.Exit(1)
                 st = Store()
                 try:

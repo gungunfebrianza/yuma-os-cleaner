@@ -42,7 +42,15 @@ yuma restore                    list quarantine runs
 yuma restore <run-id>           put a run back (never overwrites existing files)
 yuma purge                      permanently delete quarantined files (frees the space)
 yuma stats                      space freed, from the audit log
-yuma scratch [--min-age-days 3] [--execute]   Claude Code session scratch: remove whole idle sessions
+yuma status                     one line per area: free space and trend, temp, sessions, caches, system files
+yuma rescue [--execute]         free the system drive now: one plan, one confirmation, what stays and why
+yuma stale [--idle-hours 6] [--execute]       temp folders nobody wrote to for N hours, removed whole
+yuma builds [--path DIR] [--execute]          rebuildable output (Cargo target, .next, ...) and big task outputs
+yuma recent [--drive D:] [--hours 24]         what was written on a drive lately: new files vs changed ones
+yuma relocate [--to D:\x --execute | --undo]  point TEMP, CARGO_TARGET_DIR and caches at another drive
+yuma pagefile                   page file size, use since boot, what a smaller one would give back
+yuma scratch [--min-age-days 3 | --min-idle-hours H] [--project P] [--session ID] [--execute]
+                                Claude Code session scratch: remove whole idle sessions, never one in use
 yuma caches [--only npm,uv] [--execute]       npm, pip, uv, pnpm, yarn caches, cleared by each tool's own command
 yuma hibernate [off|reduced|full]             hiberfil.sys size and Fast Startup; switch through powercfg (one UAC prompt)
 yuma optimize                   read-only startup items and services (see `yuma startup` below)
@@ -69,11 +77,16 @@ Persistent excludes: one glob per line in `%LOCALAPPDATA%\yuma\exclude.txt` (`#`
 
 Neither is part of `scan`/`clean`, and both can be the biggest thing on the disk.
 
-`yuma scratch` looks at `%TEMP%\claude\<project>\<session-id>`. A session counts as idle when nothing
-in it was written for `--min-age-days` (default 3); idle sessions are removed whole, active ones are never
-touched, and folders that are not sessions (`bundled-skills`, `bash-edit-diff`) are left alone. The per-file
-age filter still applies, so a session revived after the scan keeps its new files. `--quarantine` works as
-in `clean`.
+`yuma scratch` looks at `%TEMP%\claude\<project>\<session-id>` and lists one row per session: size, last
+write, state, and its biggest part (`scratchpad\p51 9.1 GB`, `tasks\b7e6.output 5.0 GB`). A session is
+**in use** while a process has one of its newest files open (Restart Manager) or runs with its working
+directory or an argument inside it (`tail -f ...\tasks\x.output`, Git Bash `/c/...` paths included); such a
+session is never removed. Otherwise it is idle once nothing was written for `--min-age-days` (default 3) or
+`--min-idle-hours`, counting its transcript `~\.claude\projects\<project>\<session>.jsonl` too, which every
+conversation turn updates. Narrow with `--project amso` (name or glob), `--session <id prefix>`,
+`--exclude-session <id prefix>`. Idle sessions are removed whole; folders that are not sessions
+(`bundled-skills`, `bash-edit-diff`) are left alone. The per-file age filter still applies, so a session
+revived after the scan keeps its new files. `--quarantine` works as in `clean`.
 
 `yuma caches` shows the size of each package-manager cache and, with `--execute`, runs the tool's own
 command (`npm cache clean --force`, `pip cache purge`, `uv cache clean`, `pnpm store prune`,
@@ -92,6 +105,50 @@ sizes it at about 40% of RAM, 20% with the `reduced` type), with the size each c
 
 The file is never deleted directly: yuma runs `powercfg /hibernate ...`, through one UAC prompt when it is not
 elevated, then measures the file again. The output names the command that undoes it.
+
+### When the disk is full: status, rescue, and finding the source
+
+`yuma status` answers "where did my space go" in one call: free space per drive (with the trend from watch
+history), temp with what is idle, sessions in use vs idle, caches, `pagefile.sys`/`hiberfil.sys`, and how much
+`yuma rescue` would free.
+
+`yuma rescue` runs the safe steps in order, from one plan and one confirmation:
+
+| Step | What goes | Kept |
+|---|---|---|
+| `stale` | top-level temp folders with nothing written for `--idle-hours` (6) | folders in use or recent |
+| `temp` | other temp files older than `--min-age-days` (1) | newer files |
+| `scratch` | Claude Code sessions idle `--idle-hours` | sessions in use or recent |
+| `builds` | rebuildable output and big task outputs, idle 30 min | anything in use |
+| `caches` | npm, pip, uv, pnpm, yarn caches through their own commands | |
+
+Leave a step out with `--skip caches,builds`. The plan ends with what stays and why: the sessions in use with
+the process using each, recent big temp folders, and a big page or hibernation file with the command that
+shows it.
+
+Each step also stands alone:
+
+- `yuma stale`: test runs and tools leave folders (`r42full`, `pubconc_repro_*`) that are done within hours but
+  stay younger than `clean`'s 7-day cutoff for a week. A folder with nothing written for `--idle-hours` that no
+  process uses goes whole. Repeats are grouped by family.
+- `yuma builds [--path D:\code]`: folders their tools rebuild (any `CACHEDIR.TAG` folder such as Cargo's
+  `target`, `.next`, `node_modules\.cache`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`) and
+  Claude Code `tasks\*.output` files from `--task-mb` (50) up. Searched in temp and every session, live ones
+  included (a build folder can go while its session continues), plus any `--path`. Skipped while written in the
+  last `--idle-minutes` (30) or in use.
+- `yuma recent --drive D: --hours 18`: what was written lately, by folder. A file created in the window is
+  **new** (its size is growth); one that only changed is listed at its size, which is not growth (a 1 GB
+  database that got one row). `pagefile.sys`, `hiberfil.sys` and `swapfile.sys` are labelled, since Windows
+  touches them at every boot. Elevated, it reads the NTFS change journal in seconds; unelevated it walks the
+  drive in parallel.
+- `yuma relocate`: shows where TEMP/TMP, `CARGO_TARGET_DIR` and the npm/pip/uv/yarn caches point, and with
+  `--to D:\yuma-redirect --execute` sets them as user variables on another drive. Only programs started
+  afterwards see them; nothing is moved. The first value of each variable is saved and `--undo` puts it back.
+  `--to` is required to apply: a USB disk can report as a fixed drive, and an unplugged one breaks temp for
+  every program. `yuma run --base D:\sandbox -- cmd` gives one command a private temp folder there instead.
+- `yuma pagefile`: the page file per drive, in use now and peak since boot, whether Windows manages it, and the
+  size a custom setting could have (twice the peak, at least 4 GB). It only shows the steps: too small a page
+  file crashes programs when memory runs out.
 
 ## Startup apps
 
@@ -177,7 +234,11 @@ yuma pause / yuma resume        kill switch for all automatic actions
 What a tick does: snapshot (quick each tick, full hourly), alerts (temp size, low disk, growth rate,
 new family, spike against baseline, 6h cooldown per alert), orphan processes, then policy actions,
 then (hourly) idle Claude Code sessions and package caches: `scratch_mode` and `caches_mode` in `policy.toml`,
-both `suggest` by default. Cache clears wait for the user to be idle, even when the disk is low. On a low disk it
+both `suggest` by default. Full snapshots count each Claude Code session as a family
+(`claude:<project>/<id>`), so the rate and new-family alerts name a session that grows by gigabytes. When free
+space falls faster than `disk_drop_gb_per_day` (20) the `disk-drop` alert says which families grew most. On a
+low disk a session counts as idle after `scratch_emergency_idle_hours` (2) instead of days; a session in use is
+never touched. Cache clears wait for the user to be idle, even when the disk is low. On a low disk it
 also suggests `yuma hibernate` when `hiberfil.sys` exists (`hibernate_alerts`); it never changes that setting itself.
 
 Policy levels per rule, lowest first: `observe`, `suggest` (toast only), `quarantine`, `delete`.
@@ -212,7 +273,21 @@ Not included: hooks for "before build/backup". Call `yuma watch --once --now` fr
 
 - Only paths from the target registry are walked; junctions/symlinks are skipped, not followed.
 - Quarantine writes its manifest before moving each file, so a crash cannot lose the way back.
-- Every real delete is logged to `%LOCALAPPDATA%\yuma\logs\audit.jsonl`.
+- Every real delete is logged: `%LOCALAPPDATA%\yuma\logs\audit.jsonl` gets one summary line per target per
+  run (files, bytes, biggest folders) and `logs\runs\<run>.jsonl.gz` the per-file list, kept 30 days. The
+  summary file rotates at 20 MB. An older one-line-per-file log is compacted into daily summaries on first
+  use, with the original archived gzipped under `logs\runs`.
+
+## For agents and scripts
+
+- `--json` (one JSON object, `{"ok": true, "summary": ..., ...}`) or `--brief` (one summary line) anywhere on
+  the command line, or `YUMA_OUTPUT=json|brief`. Supported by `status rescue scan clean scratch stale builds
+  caches recent relocate pagefile hibernate forecast stats purge`; other commands say so on stderr and print
+  their normal output. `startup` keeps its own `--json`.
+- Outside a terminal (a pipe, an agent's shell) tables are 200 columns wide instead of wrapping at 80.
+- A command that would ask stops at once with exit code 2 and `needs --yes ...` when nobody can answer
+  (stdin is NUL or closed, or `--json`/`--brief`). Piped answers (`echo y | yuma ...`) still work.
+- Start with `yuma status --brief`; [docs/AGENTS.md](docs/AGENTS.md) maps questions to commands.
 
 ## Tests
 

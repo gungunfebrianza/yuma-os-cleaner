@@ -1,0 +1,77 @@
+"""Temp folders nobody writes to any more, removed whole.
+
+Test runs and tools leave big folders in %TEMP% (r42full, pubconc_repro_*) that are finished
+within hours but still count as new for days, so the per-file age cutoff of `clean` (7 days)
+does not reach them. A top-level folder is stale when nothing in it was written for the idle
+window and no process uses it (see live.py). Its family (families.py) groups the repeats.
+"""
+import os
+import stat as statmod
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+from yuma.families import family_of
+from yuma.live import Proc, folder_stats, users_many
+from yuma.snapshot import list_entries
+from yuma.targets import Target
+
+
+@dataclass
+class Folder:
+    path: str
+    name: str
+    family: str
+    bytes: int
+    files: int
+    newest: float
+    newest_files: list[str] = field(default_factory=list, repr=False)
+    users: list[str] = field(default_factory=list)
+
+
+def find_folders(roots: list[str], excludes: list[str] | None = None, workers: int = 8) -> list[Folder]:
+    """Every top-level folder in the temp roots, measured. Claude Code scratch is excluded
+    (`claude`, see scratch.py), as are reparse points."""
+    dirs = [(p, n) for p, n, st in list_entries(roots, excludes) if statmod.S_ISDIR(st.st_mode)]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        stats = list(pool.map(lambda d: folder_stats(d[0], depth=1, keep_newest=16), dirs))
+    return [Folder(p, n, family_of(n), fs.bytes, fs.files, fs.newest, fs.newest_files)
+            for (p, n), fs in zip(dirs, stats)]
+
+
+def split(folders: list[Folder], idle_hours: float, procs: list[Proc] | None, now: float | None = None,
+          check_users: bool = True):
+    """(stale, busy). Users are only looked up for folders old enough to be stale."""
+    cutoff = (now if now is not None else time.time()) - idle_hours * 3600
+    old = [f for f in folders if f.newest < cutoff]
+    busy = [f for f in folders if f.newest >= cutoff]
+    if check_users:
+        for f, users in zip(old, users_many([(f.path, f.newest_files) for f in old], procs)):
+            f.users = users
+    return [f for f in old if not f.users], busy + [f for f in old if f.users]
+
+
+def by_family(folders: list[Folder]) -> list[tuple[str, int, int]]:
+    """(family, folders, bytes), biggest first."""
+    agg: dict[str, list[int]] = {}
+    for f in folders:
+        a = agg.setdefault(f.family, [0, 0])
+        a[0] += 1
+        a[1] += f.bytes
+    return sorted(((k, n, b) for k, (n, b) in agg.items()), key=lambda t: -t[2])
+
+
+def target_for(folders: list[Folder]) -> Target:
+    return Target("stale_temp", [f.path for f in folders], "Stale temp folders", literal=True,
+                  default_excludes=False)
+
+
+def remove_emptied(folders: list[Folder]) -> int:
+    removed = 0
+    for f in folders:
+        try:
+            os.rmdir(f.path)
+            removed += 1
+        except OSError:
+            pass
+    return removed

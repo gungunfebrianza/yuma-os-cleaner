@@ -131,6 +131,8 @@ def apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_r
         prop.status = "done" if n else "locked-all"
         prop.detail = f"{n} files, {freed} bytes"
 
+    if audit:
+        audit.flush()
     if store is not None and record:
         for p in report.proposals:
             store.add_event(

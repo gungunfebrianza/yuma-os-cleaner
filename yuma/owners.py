@@ -17,10 +17,11 @@ class _Info(ctypes.Structure):
                 ("AppStatus", wintypes.ULONG), ("TSSessionId", wintypes.DWORD), ("bRestartable", wintypes.BOOL)]
 
 
-def owners_of(path: str) -> list[tuple[int, str]]:
-    """(pid, app name) of processes that have `path` open. Empty when none, or on any failure
-    (best effort: a missing answer must never break a report)."""
-    if sys.platform != "win32":
+def owners_of(path: str | list[str]) -> list[tuple[int, str]]:
+    """(pid, app name) of processes that have `path` (or any of a list of paths) open. Empty when
+    none, or on any failure (best effort: a missing answer must never break a report)."""
+    paths = [path] if isinstance(path, str) else list(path)
+    if sys.platform != "win32" or not paths:
         return []
     rm = ctypes.windll.rstrtmgr
     session = wintypes.DWORD(0)
@@ -28,8 +29,8 @@ def owners_of(path: str) -> list[tuple[int, str]]:
     if rm.RmStartSession(ctypes.byref(session), 0, key) != 0:
         return []
     try:
-        files = (wintypes.LPCWSTR * 1)(path)
-        if rm.RmRegisterResources(session, 1, files, 0, None, 0, None) != 0:
+        files = (wintypes.LPCWSTR * len(paths))(*paths)
+        if rm.RmRegisterResources(session, len(paths), files, 0, None, 0, None) != 0:
             return []
         needed, count, reasons = wintypes.UINT(0), wintypes.UINT(0), wintypes.DWORD(0)
         code = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), None, ctypes.byref(reasons))

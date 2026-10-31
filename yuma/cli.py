@@ -10,9 +10,10 @@ from rich.console import Console
 from rich.table import Table
 
 from yuma.admin import is_admin
-from yuma import autocli, devcache, hibernate, scratch, startup_cli
+from yuma import autocli, devcache, diskcli, hibernate, out, scratch, startup_cli
 from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
+from yuma.live import processes
 from yuma.quarantine import Quarantine, list_runs, purge, restore, run_summary
 from yuma.optimizer import list_services, list_startup_items
 from yuma.runlog import record_clean
@@ -21,7 +22,10 @@ from yuma.targets import TARGET_REGISTRY, resolve_targets
 
 app = typer.Typer(help="yuma - safe Windows temp cleaner and performance optimizer")
 console = Console()
+out.register(console, startup_cli.console)
+app.callback()(out.begin)
 autocli.register(app, console)
+diskcli.register(app, console)
 app.add_typer(startup_cli.app, name="startup")
 
 
@@ -48,6 +52,12 @@ def _load_excludes(cli_excludes: list[str] | None) -> list[str]:
 
 def _date(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+
+def _ago(ts: float) -> str:
+    """Time since ts, short: 40m, 5h, 3d."""
+    s = max(0.0, datetime.now().timestamp() - ts)
+    return f"{s / 60:.0f}m" if s < 3600 else f"{s / 3600:.0f}h" if s < 86400 else f"{s / 86400:.0f}d"
 
 
 EXCLUDE_OPT = typer.Option(
@@ -117,19 +127,7 @@ def scan(
 
     usable, blocked = _filter_admin(targets, is_admin())
     if as_json:
-        out = []
-        for t in usable:
-            r = clean_target(t, min_age_days=min_age_days, dry_run=True, excludes=excludes)
-            if record:
-                _record(r, workers=1, dry_run=True)
-            out.append({"target": r.target, "files": r.deleted, "bytes": r.bytes_freed, "scanned": r.scanned,
-                        "skipped_age": r.skipped_age, "skipped_excluded": r.skipped_excluded,
-                        "skipped_links": r.skipped_links, "errors": len(r.errors), "roots": r.roots,
-                        "duration_s": round(r.duration_s, 2)})
-        print(json.dumps({"ts": datetime.now().isoformat(timespec="seconds"), "min_age_days": min_age_days,
-                          "skipped_admin": [t.name for t in blocked], "targets": out,
-                          "total_bytes": sum(o["bytes"] for o in out)}, indent=2))
-        return
+        out.set_mode("json")
     if blocked:
         console.print(f"[yellow]Skipping (needs admin):[/yellow] {', '.join(t.name for t in blocked)}")
 
@@ -169,6 +167,15 @@ def scan(
                 bt.add_row(name, str(b["count"]), _human_size(b["bytes"]), _date(b["oldest"]), _date(b["newest"]))
             console.print(bt)
     console.print(f"[bold]Total recoverable:[/bold] {_human_size(total_bytes)}")
+    rows = [{"target": r.target, "files": r.deleted, "bytes": r.bytes_freed, "scanned": r.scanned,
+             "skipped_age": r.skipped_age, "skipped_excluded": r.skipped_excluded, "skipped_links": r.skipped_links,
+             "errors": len(r.errors), "roots": r.roots, "duration_s": round(r.duration_s, 2),
+             "biggest": [[n, b["bytes"], int(b["newest"])] for n, b in
+                         sorted(r.breakdown.items(), key=lambda kv: -kv[1]["bytes"])[:top]]} for r in results]
+    out.done(f"scan: {_human_size(total_bytes)} older than {min_age_days}d in "
+             + ", ".join(f"{r.target} {_human_size(r.bytes_freed)}" for r in results),
+             ts=datetime.now().isoformat(timespec="seconds"), min_age_days=min_age_days,
+             skipped_admin=[t.name for t in blocked], targets=rows, total_bytes=total_bytes)
     if any(r.target == "temp" for r in results):
         console.print("[dim]Not in this scan: Claude Code session scratch (`yuma scratch`) and "
                       "package-manager caches (`yuma caches`).[/dim]")
@@ -194,6 +201,8 @@ def clean(
     workers: int = typer.Option(8, "--workers", min=1, help="Parallel delete threads"),
 ):
     """Clean target(s). Dry-run unless --execute is passed."""
+    if execute:
+        out.require_yes(yes, "delete files")
     excludes = _load_excludes(exclude)
     try:
         targets = resolve_targets(target)
@@ -220,8 +229,8 @@ def clean(
         if total_files == 0:
             console.print("Nothing to clean.")
             raise typer.Exit(0)
-        confirmed = typer.confirm(
-            f"{verb} {total_files:,} files ({_human_size(total_size)}) older than {min_age_days} days?"
+        confirmed = out.confirm(
+            f"{verb} {total_files:,} files ({_human_size(total_size)}) older than {min_age_days} days?", yes
         )
         if not confirmed:
             console.print("Aborted.")
@@ -285,6 +294,14 @@ def clean(
         )
     if dry_run:
         console.print("[dim]Dry-run only. Re-run with --execute to actually delete.[/dim]")
+    locked = sum(r.skipped_locked for r in results)
+    out.done(f"clean: {'would free' if dry_run else label.split()[1]} {_human_size(total_bytes)}"
+             + (f", {locked:,} locked ({_human_size(sum(r.locked_bytes for r in results))})" if locked else "")
+             + (f"; undo: yuma restore {q.run_id}" if q else ""),
+             dry_run=dry_run, total_bytes=total_bytes, quarantine_run=q.run_id if q else None,
+             targets=[{"target": r.target, "files": r.deleted, "bytes": r.bytes_freed, "locked": r.skipped_locked,
+                       "locked_bytes": r.locked_bytes, "errors": len(r.errors),
+                       "locked_top": r.locked_top[:5]} for r in results])
 
 
 @app.command()
@@ -299,7 +316,7 @@ def optimize(
         if hive == "HKLM" and not is_admin():
             console.print("[red]Disabling an HKLM entry needs admin. Re-run elevated.[/red]")
             raise typer.Exit(1)
-        confirmed = typer.confirm(f"Disable startup item '{disable}' ({hive})? (reversible: yuma startup undo)")
+        confirmed = out.confirm(f"Disable startup item '{disable}' ({hive})? (reversible: yuma startup undo)", False)
         if not confirmed:
             console.print("Aborted.")
             raise typer.Exit(0)
@@ -344,6 +361,12 @@ def optimize(
 @app.command("scratch")
 def scratch_cmd(
     min_age_days: int = typer.Option(3, "--min-age-days", help="Only sessions with nothing written for this long"),
+    min_idle_hours: float = typer.Option(None, "--min-idle-hours",
+                                         help="Idle window in hours instead of days (e.g. 1 on a full disk)"),
+    project: list[str] = typer.Option(None, "--project", help="Only this project: name (amso) or glob; repeatable"),
+    session: list[str] = typer.Option(None, "--session", help="Only sessions whose id starts with this; repeatable"),
+    exclude_session: list[str] = typer.Option(None, "--exclude-session", help="Keep sessions starting with this"),
+    top: int = typer.Option(25, "--top", help="Sessions listed, biggest first (0 = all)"),
     execute: bool = typer.Option(False, "--execute", help="Actually remove sessions (default is dry-run)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
     quarantine: bool = typer.Option(
@@ -353,49 +376,66 @@ def scratch_cmd(
     keep_days: int = typer.Option(14, "--keep-days", help="With --quarantine: purge older quarantine runs"),
     workers: int = typer.Option(8, "--workers", min=1, help="Parallel delete threads"),
 ):
-    """Claude Code session scratch in %TEMP%\\claude: remove whole idle sessions. Dry-run unless --execute."""
+    """Claude Code session scratch in %TEMP%\\claude: remove whole idle sessions. Dry-run unless --execute.
+
+    A session in use (a process has its newest files open or works inside it) is never removed."""
+    if execute:
+        out.require_yes(yes, "remove Claude Code sessions")
     root = scratch.scratch_root()
     if root is None:
         console.print("No Claude Code scratch folder in %TEMP%.")
+        out.done("no Claude Code scratch folder", sessions=[])
         return
     with console.status("Measuring Claude Code sessions..."):
-        sessions = scratch.find_sessions(root)
-    idle, active = scratch.split(sessions, min_age_days)
+        found = scratch.find_sessions(root)
+        chosen = scratch.select(found, project, session, exclude_session)
+        scratch.mark_live(chosen, processes())
+    idle, active = scratch.split(chosen, min_age_days, min_idle_hours=min_idle_hours)
+    window = f"{min_idle_hours:g}h" if min_idle_hours is not None else f"{min_age_days}d"
+    idle_ids = {s.path for s in idle}
 
-    idle_paths = {s.path for s in idle}
-    by_project: dict[str, dict] = {}
-    for s in sessions:
-        p = by_project.setdefault(s.project, {"idle": 0, "idle_bytes": 0, "active": 0, "active_bytes": 0, "last": 0.0})
-        kind = "idle" if s.path in idle_paths else "active"
-        p[kind] += 1
-        p[kind + "_bytes"] += s.bytes
-        p["last"] = max(p["last"], s.last_active)
-    table = Table(title=f"Claude Code scratch: {root}")
+    def state(s) -> str:
+        if s.live:
+            return "live: " + ", ".join(s.users[:2])
+        return "idle" if s.path in idle_ids else "recent"
+
+    ranked = sorted(chosen, key=lambda s: -s.bytes)
+    table = Table(title=f"Claude Code sessions in {root} (idle = nothing written for {window}, not in use)")
+    table.add_column("Session")
     table.add_column("Project", overflow="fold")
-    table.add_column(f"Idle {min_age_days}d+", justify="right")
-    table.add_column("Would free", justify="right")
-    table.add_column("Active", justify="right")
-    table.add_column("Kept", justify="right")
-    table.add_column("Last active")
-    for name, p in sorted(by_project.items(), key=lambda kv: kv[1]["idle_bytes"], reverse=True):
-        table.add_row(name, str(p["idle"]), _human_size(p["idle_bytes"]), str(p["active"]),
-                      _human_size(p["active_bytes"]), _date(p["last"]))
-    console.print(table)
+    table.add_column("Size", justify="right")
+    table.add_column("Last write", justify="right")
+    table.add_column("State", overflow="fold")
+    table.add_column("Biggest part", overflow="fold")
+    for s in ranked[:top or None]:
+        big = ", ".join(f"{p} {_human_size(b)}" for p, b in s.biggest(1))
+        table.add_row(s.id[:8], s.project, _human_size(s.bytes), _ago(s.last_active), state(s), big)
+    if chosen:
+        console.print(table)
+    if top and len(ranked) > top:
+        console.print(f"[dim]...and {len(ranked) - top} smaller session(s) (--top 0 lists all)[/dim]")
     idle_bytes = sum(s.bytes for s in idle)
-    console.print(f"{len(idle)} idle session(s), {_human_size(idle_bytes)}; keeping {len(active)} active "
-                  f"({_human_size(sum(s.bytes for s in active))}). Non-session folders are never touched.")
-    if not idle:
-        console.print("Nothing to clean.")
+    live = [s for s in chosen if s.live]
+    summary = (f"scratch: {len(idle)} idle session(s) {_human_size(idle_bytes)}; kept {len(active)} "
+               f"({_human_size(sum(s.bytes for s in active))}), {len(live)} in use")
+    console.print(summary + (f" [dim](filtered: {len(chosen)} of {len(found)} sessions)[/dim]"
+                             if len(chosen) != len(found) else "") + ". Non-session folders are never touched.")
+    data = {"root": root, "window": window, "idle_bytes": idle_bytes, "sessions": [
+        {"id": s.id, "project": s.project, "bytes": s.bytes, "files": s.files, "last_write": int(s.last_active),
+         "state": "live" if s.live else ("idle" if s.path in idle_ids else "recent"), "users": s.users,
+         "biggest": s.biggest(2)} for s in ranked]}
+    if not idle or not execute:
+        if idle:
+            console.print("[dim]Dry-run only. Re-run with --execute to remove the idle sessions.[/dim]")
+        else:
+            console.print("Nothing to clean.")
+        out.done(summary + ("" if execute or not idle else "; dry-run"), **data)
         return
-    if not execute:
-        console.print("[dim]Dry-run only. Re-run with --execute to remove the idle sessions.[/dim]")
-        return
-    if not yes:
-        verb = "Move to quarantine" if quarantine else "Permanently delete"
-        if not typer.confirm(f"{verb} {len(idle)} Claude Code session(s) ({_human_size(idle_bytes)}) "
-                             f"idle for {min_age_days}+ days?"):
-            console.print("Aborted.")
-            raise typer.Exit(0)
+    verb = "Move to quarantine" if quarantine else "Permanently delete"
+    if not out.confirm(f"{verb} {len(idle)} Claude Code session(s) ({_human_size(idle_bytes)}) idle for {window}+?",
+                       yes):
+        console.print("Aborted.")
+        raise typer.Exit(0)
 
     q = None
     if quarantine:
@@ -404,7 +444,8 @@ def scratch_cmd(
             console.print(f"Purged {purged_runs} old quarantine run(s), {_human_size(purged_bytes)}.")
         q = Quarantine()
     # The age filter applies per file as well, so a session revived since the scan keeps its new files.
-    result = _run_target(scratch.target_for(idle), "Cleaning", min_age_days=min_age_days, dry_run=False,
+    age_days = min_idle_hours / 24 if min_idle_hours is not None else min_age_days
+    result = _run_target(scratch.target_for(idle), "Cleaning", min_age_days=age_days, dry_run=False,
                          audit_logger=AuditLogger(), quarantine=q, workers=workers)
     removed = scratch.remove_emptied(idle)
     _record(result, workers=workers, dry_run=False, quarantine_run=q.run_id if q else None)
@@ -416,6 +457,10 @@ def scratch_cmd(
     if q:
         console.print(f"Undo with: yuma restore {q.run_id}  (space is freed when the run is purged, "
                       f"after {keep_days} days or via 'yuma purge')")
+    out.done(f"scratch: removed {removed} of {len(idle)} session(s), {'quarantined' if q else 'freed'} "
+             f"{_human_size(result.bytes_freed)}" + (f", {result.skipped_locked} locked" if result.skipped_locked else ""),
+             freed=result.bytes_freed, removed=removed, locked=result.skipped_locked,
+             quarantine_run=q.run_id if q else None, **data)
 
 
 @app.command("caches")
@@ -425,15 +470,17 @@ def caches_cmd(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ):
     """Package-manager caches (npm, pip, uv, pnpm, yarn), cleared by each tool's own command."""
+    if execute:
+        out.require_yes(yes, "clear package caches")
     try:
         chosen = devcache.select(only)
     except ValueError as e:
-        console.print(f"[red]{e}[/red]")
-        raise typer.Exit(1)
+        out.fail(str(e))
     with console.status("Measuring caches..."):
         found = devcache.survey(chosen)
     if not found:
         console.print("No package-manager caches found.")
+        out.done("caches: none found", caches=[])
         return
 
     table = Table(title="Package-manager caches")
@@ -449,26 +496,29 @@ def caches_cmd(
     console.print(table)
     todo = [s for s in found if s.clearable]
     total = sum(s.bytes for s in todo)
-    if not todo:
-        console.print("Nothing to clear.")
+    listing = [{"cache": s.cache.name, "path": s.path, "bytes": s.bytes, "clearable": s.clearable} for s in found]
+    if not todo or not execute:
+        if todo:
+            console.print(f"[dim]Up to {_human_size(total)}. Re-run with --execute to clear. Packages download "
+                          f"again the next time a project needs them.[/dim]")
+        else:
+            console.print("Nothing to clear.")
+        out.done(f"caches: {_human_size(total)} clearable ("
+                 + ", ".join(f"{s.cache.name} {_human_size(s.bytes)}" for s in todo) + ")", total=total, caches=listing)
         return
-    if not execute:
-        console.print(f"[dim]Up to {_human_size(total)}. Re-run with --execute to clear. Packages download "
-                      f"again the next time a project needs them.[/dim]")
-        return
-    if not yes and not typer.confirm(
+    if not out.confirm(
             f"Clear {len(todo)} cache(s) ({_human_size(total)})? Packages download again when next needed. "
-            f"Let running installs finish first."):
+            f"Let running installs finish first.", yes):
         console.print("Aborted.")
         raise typer.Exit(0)
 
     audit = AuditLogger()
-    out = Table(title="yuma caches")
-    out.add_column("Cache")
-    out.add_column("Before", justify="right")
-    out.add_column("After", justify="right")
-    out.add_column("Freed", justify="right")
-    out.add_column("Result", overflow="fold")
+    res_table = Table(title="yuma caches")
+    res_table.add_column("Cache")
+    res_table.add_column("Before", justify="right")
+    res_table.add_column("After", justify="right")
+    res_table.add_column("Freed", justify="right")
+    res_table.add_column("Result", overflow="fold")
     freed = 0
     for s in todo:
         with console.status(f"Clearing {s.cache.name} ({s.cache.tool} {' '.join(s.cache.clear_args)})..."):
@@ -476,10 +526,12 @@ def caches_cmd(
         freed += r.freed
         if r.freed:
             audit.log_delete(f"cache_{r.name}", s.path, r.freed)
-        out.add_row(r.name, _human_size(r.bytes_before), _human_size(r.bytes_after), _human_size(r.freed),
+        res_table.add_row(r.name, _human_size(r.bytes_before), _human_size(r.bytes_after), _human_size(r.freed),
                     r.detail if r.ok else f"[red]{r.detail}[/red]")
-    console.print(out)
+    audit.flush()
+    console.print(res_table)
     console.print(f"[bold]Total freed:[/bold] {_human_size(freed)}")
+    out.done(f"caches: freed {_human_size(freed)}", freed=freed, caches=listing)
     try:
         store = Store()
         store.add_event("cache_clear", f"cleared {len(todo)} package cache(s), freed {_human_size(freed)}",
@@ -495,6 +547,8 @@ def hibernate_cmd(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ):
     """Hibernation file (hiberfil.sys): show its size, turn it off, or shrink it (keeps Fast Startup)."""
+    if mode is not None:
+        out.require_yes(yes, "change hibernation")
     st = hibernate.status()
     state = "off" if not st.enabled else f"on, {st.file_type} type"
     console.print(f"[bold]Hibernation:[/bold] {state}  |  [bold]Fast Startup:[/bold] "
@@ -514,18 +568,21 @@ def hibernate_cmd(
                           help_)
         console.print(table)
         console.print("[dim]Changing it needs administrator rights: without them Windows shows one UAC prompt.[/dim]")
+        out.done(f"hibernation {state}, hiberfil.sys {_human_size(st.bytes) if st.bytes else 'not present'}",
+                 enabled=st.enabled, type=st.file_type, fast_startup=st.fast_startup, bytes=st.bytes,
+                 estimates={m: st.estimate(m) for m in hibernate.MODES})
         return
 
     mode = {"on": "full"}.get(mode.lower(), mode.lower())
     if mode not in hibernate.MODES:
-        console.print(f"[red]Unknown mode {mode!r}. Use one of: {', '.join(hibernate.MODES)}[/red]")
-        raise typer.Exit(1)
+        out.fail(f"Unknown mode {mode!r}. Use one of: {', '.join(hibernate.MODES)}")
     if mode == st.file_type or (mode == "off" and not st.enabled):
         console.print(f"Already {mode}. Nothing to do.")
+        out.done(f"hibernation already {mode}", bytes=st.bytes)
         return
     est = st.estimate(mode)
     change = f"frees ~{_human_size(st.bytes - est)}" if est < st.bytes else f"uses ~{_human_size(est - st.bytes)} more"
-    if not yes and not typer.confirm(f"Switch hibernation to {mode} ({hibernate.MODE_HELP[mode]}), {change}?"):
+    if not out.confirm(f"Switch hibernation to {mode} ({hibernate.MODE_HELP[mode]}), {change}?", yes):
         console.print("Aborted.")
         raise typer.Exit(0)
     admin = is_admin()
@@ -535,16 +592,19 @@ def hibernate_cmd(
         ok, detail = hibernate.apply(mode, admin=admin)
     after = hibernate.status()
     if not ok:
-        console.print(f"[red]Failed: {detail}[/red]")
-        raise typer.Exit(1)
+        out.fail(f"Failed: {detail}")
     freed = st.bytes - after.bytes
     console.print(f"[green]Hibernation {'off' if not after.enabled else after.file_type}[/green], Fast Startup "
                   f"{'on' if after.fast_startup else 'off'}. {after.path}: "
                   f"{_human_size(after.bytes) if after.bytes else 'gone'} "
                   f"({'freed ' + _human_size(freed) if freed >= 0 else 'grew ' + _human_size(-freed)}).")
     console.print(f"[dim]Undo: yuma hibernate {st.file_type if st.file_type in hibernate.MODES else 'full'}[/dim]")
+    out.done(f"hibernation {mode}: hiberfil.sys {_human_size(after.bytes)}, freed {_human_size(max(freed, 0))}",
+             freed=freed, bytes=after.bytes)
     if freed > 0:
-        AuditLogger().log_delete("hiberfil", after.path, freed)
+        audit = AuditLogger()
+        audit.log_delete("hiberfil", after.path, freed)
+        audit.flush()
     try:
         store = Store()
         store.add_event("hibernate", f"hibernation {st.file_type} -> {mode}, file {_human_size(st.bytes)} -> "
@@ -599,11 +659,13 @@ def purge_cmd(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ):
     """Permanently delete quarantined files (this frees the disk space)."""
-    if not yes and not typer.confirm("Permanently delete quarantined files? Restore is impossible afterwards."):
+    out.require_yes(yes, "purge the quarantine")
+    if not out.confirm("Permanently delete quarantined files? Restore is impossible afterwards.", yes):
         console.print("Aborted.")
         raise typer.Exit(0)
     runs, freed = purge(older_than_days)
     console.print(f"Purged {runs} run(s), freed {_human_size(freed)}.")
+    out.done(f"purge: {runs} run(s), freed {_human_size(freed)}", runs=runs, freed=freed)
 
 
 @app.command()
@@ -613,12 +675,13 @@ def stats(last: int = typer.Option(30, "--last", help="Days of audit history to 
     entries = logger.read_since(last)
     if not entries:
         console.print(f"No audit entries in the last {last} days.")
+        out.done(f"stats: nothing freed in the last {last} days", total=0, targets={})
         return
 
     by_target: dict[str, dict] = {}
     for e in entries:
         b = by_target.setdefault(e["target"], {"count": 0, "bytes": 0})
-        b["count"] += 1
+        b["count"] += e["files"]
         b["bytes"] += e["size"]
 
     table = Table(title=f"yuma stats (last {last} days)")
@@ -633,12 +696,14 @@ def stats(last: int = typer.Option(30, "--last", help="Days of audit history to 
 
     console.print(table)
     console.print(f"[bold]Total freed:[/bold] {_human_size(total_bytes)}")
+    out.done(f"stats: freed {_human_size(total_bytes)} in {last} days", total=total_bytes, targets=by_target)
 
 
 def main():
     if sys.platform != "win32":
         console.print("[red]yuma is Windows-only.[/red]")
         raise SystemExit(1)
+    sys.argv = out.setup(sys.argv, [console, startup_cli.console])
     app()
 
 

@@ -25,7 +25,8 @@ from yuma.procs import Orphan, describe, find_orphans, group_cpu, held_entries, 
 from yuma.quarantine import Quarantine, purge
 from yuma.runlog import record_clean
 from yuma.sandbox import sweep_stale
-from yuma.scratch import find_sessions, remove_emptied, scratch_root, split, target_for
+from yuma.live import processes
+from yuma.scratch import find_sessions, mark_live, remove_emptied, scratch_root, split, target_for
 from yuma.snapshot import Snapshot, take_snapshot
 from yuma.store import Store
 
@@ -68,12 +69,14 @@ def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str
     root = scratch_root(roots)
     if root is None:
         return
-    age = min(policy.scratch_age_days, policy.emergency_age_days) if emergency else policy.scratch_age_days
-    idle, _active = split(find_sessions(root), age, now)
+    hours = policy.scratch_emergency_idle_hours if emergency else policy.scratch_age_days * 24
+    sessions = find_sessions(root)
+    mark_live(sessions, processes())
+    idle, _active = split(sessions, 0, now, min_idle_hours=hours)
     total = sum(s.bytes for s in idle)
     if not idle or (total < policy.min_gain_mb * 1024**2 and not emergency and rep.trigger != "manual"):
         return
-    msg = f"Claude Code scratch: {len(idle)} session(s) idle {age:g}d+, {total // 1024**2} MB"
+    msg = f"Claude Code scratch: {len(idle)} session(s) idle {hours:g}h+, {total // 1024**2} MB"
     mode = policy.scratch_mode
     if mode == "suggest" or not act_ok or dry_run:
         rep.extras.append(f"{msg} [{'suggest' if mode == 'suggest' else 'dry-run' if dry_run else 'waiting'}]")
@@ -99,7 +102,7 @@ def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str
     if mode == "quarantine":
         purge(policy.keep_days, quarantine_base)
         q = Quarantine(quarantine_base)
-    res = clean_target(target_for(chosen), min_age_days=age, dry_run=False,
+    res = clean_target(target_for(chosen), min_age_days=hours / 24, dry_run=False,
                        audit_logger=audit if audit is not None else AuditLogger(), quarantine=q, walk_threads=4)
     removed = remove_emptied(chosen)
     record_clean(store, res, workers=8, source="watch", dry_run=False, quarantine_run=q.run_id if q else None, ts=now)
@@ -148,6 +151,7 @@ def _caches_step(policy: Policy, store: Store, rep: TickReport, _roots, caches: 
             audit.log_delete(f"cache_{r.name}", s.path, r.freed)
         if not r.ok:
             failed.append(f"{r.name}: {r.detail}")
+    audit.flush()
     done = f"cleared package caches: {freed // 1024**2} MB" + (f"; failed {'; '.join(failed)}" if failed else "")
     store.add_event("action", done, key="caches", ts=now,
                     data={"caches": [s.cache.name for s in found], "bytes": freed, "failed": failed})

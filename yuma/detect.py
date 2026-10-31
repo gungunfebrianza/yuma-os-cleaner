@@ -14,7 +14,7 @@ MIN_BASELINE = 5
 @dataclass
 class Alert:
     key: str
-    kind: str  # temp-size | low-disk | rate | new-family | spike
+    kind: str  # temp-size | low-disk | disk-drop | rate | new-family | spike
     message: str
     family: str | None = None
     severity: str = "warn"
@@ -22,6 +22,16 @@ class Alert:
 
 def _hb(n: float) -> str:
     return f"{n / GB:.1f} GB" if n >= GB else f"{n / MB:.0f} MB"
+
+
+def _growers(ref: Snapshot, cur: Snapshot, n: int = 3) -> str:
+    """'; grew most: a +3.1 GB, b +1.0 GB' from the last full snapshots, or '' without them."""
+    if not (ref.full and cur.full):
+        return ""
+    deltas = sorted(((c.bytes - (ref.families[f].bytes if f in ref.families else 0), f)
+                     for f, c in cur.families.items()), reverse=True)
+    top = [f"{f} +{_hb(d)}" for d, f in deltas[:n] if d >= 100 * MB]
+    return "; grew most: " + ", ".join(top) if top else ""
 
 
 def detect(prev: list[Snapshot], cur: Snapshot, policy: Policy) -> list[Alert]:
@@ -39,6 +49,11 @@ def detect(prev: list[Snapshot], cur: Snapshot, policy: Policy) -> list[Alert]:
     if window:
         ref = window[0]
         hours = (cur.ts - ref.ts) / 3600
+        drop = ref.free_bytes - cur.free_bytes
+        if ref.disk_bytes and cur.disk_bytes and drop >= 2 * GB and                 drop / hours * 24 >= policy.disk_drop_gb_per_day * GB:
+            alerts.append(Alert("disk-drop", "disk-drop",
+                                f"free space fell {_hb(drop)} in {hours:.1f}h ({_hb(drop / hours * 24)}/day)"
+                                + _growers(ref, cur), severity="crit"))
         for fam, c in cur.families.items():
             old = ref.families.get(fam)
             d_entries = c.entries - (old.entries if old else 0)

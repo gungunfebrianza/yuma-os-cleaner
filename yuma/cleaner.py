@@ -420,6 +420,8 @@ def clean_target(
         if pool:
             pool.shutdown()
 
+    if audit_logger:
+        audit_logger.flush()
     if prune_empty and not dry_run:
         result.pruned_dirs = _prune_empty_dirs(dirs, cutoff)
 

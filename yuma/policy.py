@@ -64,6 +64,9 @@ class Policy:
     # Claude Code session scratch in %TEMP%\claude (whole idle sessions, see scratch.py)
     scratch_mode: str = "suggest"  # observe | suggest | quarantine | delete
     scratch_age_days: float = 3.0
+    scratch_emergency_idle_hours: float = 2.0  # on a low disk, idle this long is enough (live ones never go)
+    # whole-drive watch: alert when free space falls faster than this
+    disk_drop_gb_per_day: float = 20.0
     # package-manager caches, cleared by the tools' own commands (see devcache.py)
     caches_mode: str = "suggest"  # observe | suggest | clear
     caches_gb: float = 2.0  # suggest or clear once the caches together pass this
@@ -143,6 +146,8 @@ startup_alerts = true       # alert when a new app registers itself to start aut
 startup_unused_days = 7     # flag startup apps that run but never show a window for this long
 scratch_mode = "suggest"    # Claude Code sessions in %TEMP%\\claude: observe | suggest | quarantine | delete
 scratch_age_days = 3        # a session is idle when nothing in it was written for this long
+scratch_emergency_idle_hours = 2  # ...on a low disk, hours are enough; sessions in use are never touched
+disk_drop_gb_per_day = 20   # alert when free space on the temp drive falls faster than this
 caches_mode = "suggest"     # npm/pip/uv/pnpm/yarn caches: observe | suggest | clear (the tools' own commands)
 caches_gb = 2               # ...once they add up to more than this
 caches_every_days = 7       # at most one automatic cache clear per this many days

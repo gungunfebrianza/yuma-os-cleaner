@@ -6,7 +6,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from yuma import bootperf
+from yuma import bootperf, out
 from yuma.startup import WinBackend, boot_cost
 from yuma.startup_ops import (BUILTIN_PROFILES, apply_profile, delete_profile, load_profiles, plan_profile,
                               profile_names, save_profile, scan_with_history, suggestions, toggle, undo)
@@ -109,7 +109,7 @@ def _change(names: list[str], enabled: bool, dry_run: bool, force: bool, yes: bo
         if not dry_run and not yes:
             for it in picked:
                 console.print(f"  {it.name} ({it.source}, {it.scope}) -> {'enable' if enabled else 'disable'}")
-            if not typer.confirm(f"{'Enable' if enabled else 'Disable'} {len(picked)} entr{'y' if len(picked) == 1 else 'ies'}? "
+            if not out.confirm(f"{'Enable' if enabled else 'Disable'} {len(picked)} entr{'y' if len(picked) == 1 else 'ies'}? "
                                  f"(`yuma startup undo` reverts)"):
                 raise typer.Exit(0)
         bad = _print_results([toggle(store, b, it, enabled, dry_run=dry_run, force=force) for it in picked])
@@ -191,7 +191,7 @@ def suggest_cmd(apply: bool = typer.Option(False, "--apply", help="Disable the s
         if not apply:
             console.print("[dim]Add --apply to turn these off (reversible with `yuma startup undo`).[/dim]")
             return
-        if not yes and not typer.confirm(f"Disable {len(sugg)} entr{'y' if len(sugg) == 1 else 'ies'}?"):
+        if not yes and not out.confirm(f"Disable {len(sugg)} entr{'y' if len(sugg) == 1 else 'ies'}?"):
             return
         by_key = {i.key: i for i in items}
         _print_results([toggle(store, b, by_key[s["key"]], False) for s in sugg])
@@ -239,7 +239,7 @@ def profile_cmd(action: str = typer.Argument(..., help="list | save | apply | de
                 return
             for it, want in plan:
                 console.print(f"  {'enable ' if want else 'disable'} {it.name}")
-            if not dry_run and not yes and not typer.confirm(f"Apply '{name}' ({len(plan)} change(s))?"):
+            if not dry_run and not yes and not out.confirm(f"Apply '{name}' ({len(plan)} change(s))?"):
                 return
             if _print_results(apply_profile(store, b, items, name, dry_run=dry_run)):
                 raise typer.Exit(1)

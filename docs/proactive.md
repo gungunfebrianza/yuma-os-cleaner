@@ -55,11 +55,15 @@ GUIDs `<guid>`:
 |---|---|
 | `temp-size` | full snapshot total >= `temp_gb` |
 | `low-disk` | free space on the temp drive < `low_disk_gb` |
+| `disk-drop` | free space on the temp drive fell >= 2 GB at >= `disk_drop_gb_per_day` over the last 6h; names the families that grew most |
 | `rate` | a family gains >= `rate_entries_per_hour` entries/h, or >= `rate_mb_per_hour` MB/h (full snapshots) |
 | `new-family` | a family absent from the last 20 snapshots appears with >= `new_family_min_entries` entries or `new_family_min_mb` MB |
 | `spike` | entries exceed baseline mean + `spike_sigma` x deviation (and at least 10 more) |
 
 `new-family` and `spike` need at least 5 earlier snapshots, so the first runs do not flag everything.
+
+Full snapshots count each Claude Code session as the family `claude:<project>/<id>`, so `rate`, `new-family`
+and `disk-drop` name a session that grows.
 
 ## Policy
 
@@ -110,13 +114,15 @@ are set in `[general]` and default to `suggest`, so without a policy file they o
 [general]
 scratch_mode = "quarantine"  # observe | suggest | quarantine | delete
 scratch_age_days = 3
+scratch_emergency_idle_hours = 2
 caches_mode = "clear"        # observe | suggest | clear
 caches_gb = 2
 caches_every_days = 7
 ```
 
 **Claude Code scratch** (`yuma scratch` by hand). Whole sessions idle for `scratch_age_days` go, oldest
-first; in an emergency the age drops to `emergency_age_days`. Same triggers and PAUSE as the policy clean,
+first; in an emergency `scratch_emergency_idle_hours` is enough. A session in use (a process has its newest
+files open, works inside it, or names it in its command line) never goes. Same triggers and PAUSE as the policy clean,
 `min_gain_mb` applies to the idle sessions' total, and `max_gb_per_run` is shared with the policy clean of the
 same tick.
 

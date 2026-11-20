@@ -1,4 +1,4 @@
-"""yuma CLI - safe Windows temp cleaner and performance optimizer."""
+"""yuma CLI - safe temp cleaner and performance optimizer for Windows and macOS."""
 import json
 import os
 import sys
@@ -14,19 +14,21 @@ from yuma import autocli, devcache, diskcli, hibernate, out, scratch, startup_cl
 from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
 from yuma.live import processes
+from yuma.paths import app_dir
+from yuma import platforms
 from yuma.quarantine import Quarantine, list_runs, purge, restore, run_summary
 from yuma.optimizer import list_services, list_startup_items
 from yuma.runlog import record_clean
 from yuma.store import Store
 from yuma.targets import TARGET_REGISTRY, resolve_targets
 
-app = typer.Typer(help="yuma - safe Windows temp cleaner and performance optimizer")
+app = typer.Typer(help="yuma - safe temp cleaner and performance optimizer for Windows and macOS")
 console = Console()
 out.register(console, startup_cli.console)
 app.callback()(out.begin)
 autocli.register(app, console)
 diskcli.register(app, console)
-app.add_typer(startup_cli.app, name="startup")
+app.add_typer(startup_cli.app, name="startup", hidden=not platforms.IS_WINDOWS)
 
 
 def _human_size(n: int) -> str:
@@ -39,9 +41,10 @@ def _human_size(n: int) -> str:
 
 
 def _load_excludes(cli_excludes: list[str] | None) -> list[str]:
-    """CLI --exclude values plus one glob per line from %LOCALAPPDATA%/yuma/exclude.txt."""
+    """CLI --exclude values plus one glob per line from exclude.txt in yuma's folder
+    (%LOCALAPPDATA%/yuma on Windows, ~/Library/Application Support/yuma on macOS)."""
     patterns = list(cli_excludes or [])
-    cfg = Path(os.environ.get("LOCALAPPDATA", ".")) / "yuma" / "exclude.txt"
+    cfg = app_dir() / "exclude.txt"
     if cfg.exists():
         for line in cfg.read_text(encoding="utf-8").splitlines():
             line = line.strip()
@@ -179,7 +182,7 @@ def scan(
     if any(r.target == "temp" for r in results):
         console.print("[dim]Not in this scan: Claude Code session scratch (`yuma scratch`) and "
                       "package-manager caches (`yuma caches`).[/dim]")
-        hib = hibernate.file_size(hibernate.hiberfil_path())
+        hib = hibernate.file_size(hibernate.hiberfil_path()) if platforms.IS_WINDOWS else 0
         if hib:
             console.print(f"[dim]Hibernation file: {_human_size(hib)} (`yuma hibernate` to turn it off or "
                           f"shrink it).[/dim]")
@@ -304,7 +307,7 @@ def clean(
                        "locked_top": r.locked_top[:5]} for r in results])
 
 
-@app.command()
+@app.command(hidden=not platforms.IS_WINDOWS)
 def optimize(
     startup: bool = typer.Option(False, "--startup", help="List startup (Run key) entries; `yuma startup` has the full view"),
     services: bool = typer.Option(False, "--services", help="List Windows services"),
@@ -312,6 +315,7 @@ def optimize(
     hive: str = typer.Option("HKCU", "--hive", help="HKCU or HKLM, used with --disable"),
 ):
     """Read-only perf audit by default. Mutation only via explicit --disable + confirm."""
+    platforms.require("Windows", "yuma optimize")
     if disable:
         if hive == "HKLM" and not is_admin():
             console.print("[red]Disabling an HKLM entry needs admin. Re-run elevated.[/red]")
@@ -376,14 +380,14 @@ def scratch_cmd(
     keep_days: int = typer.Option(14, "--keep-days", help="With --quarantine: purge older quarantine runs"),
     workers: int = typer.Option(8, "--workers", min=1, help="Parallel delete threads"),
 ):
-    """Claude Code session scratch in %TEMP%\\claude: remove whole idle sessions. Dry-run unless --execute.
+    """Claude Code session scratch (temp folder/claude): remove whole idle sessions. Dry-run unless --execute.
 
     A session in use (a process has its newest files open or works inside it) is never removed."""
     if execute:
         out.require_yes(yes, "remove Claude Code sessions")
     root = scratch.scratch_root()
     if root is None:
-        console.print("No Claude Code scratch folder in %TEMP%.")
+        console.print("No Claude Code scratch folder in the temp folder.")
         out.done("no Claude Code scratch folder", sessions=[])
         return
     with console.status("Measuring Claude Code sessions..."):
@@ -541,12 +545,13 @@ def caches_cmd(
         pass
 
 
-@app.command("hibernate")
+@app.command("hibernate", hidden=not platforms.IS_WINDOWS)
 def hibernate_cmd(
     mode: str = typer.Argument(None, help=f"{' | '.join(hibernate.MODES)}. Omit to show the current state."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ):
     """Hibernation file (hiberfil.sys): show its size, turn it off, or shrink it (keeps Fast Startup)."""
+    platforms.require("Windows", "yuma hibernate")
     if mode is not None:
         out.require_yes(yes, "change hibernation")
     st = hibernate.status()
@@ -700,8 +705,8 @@ def stats(last: int = typer.Option(30, "--last", help="Days of audit history to 
 
 
 def main():
-    if sys.platform != "win32":
-        console.print("[red]yuma is Windows-only.[/red]")
+    if not platforms.SUPPORTED:
+        console.print(f"[red]yuma runs on Windows and macOS, not {platforms.NAME}.[/red]")
         raise SystemExit(1)
     sys.argv = out.setup(sys.argv, [console, startup_cli.console])
     app()

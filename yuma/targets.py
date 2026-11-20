@@ -1,5 +1,11 @@
-"""Registry of cleanable targets. Paths use %ENV% vars and may contain globs."""
+"""Registry of cleanable targets, one set per OS. Paths use %VAR% / $VAR / ~ and may contain globs.
+
+Targets that mean the same thing on both systems share a name (temp, browser_chrome, logs ...),
+so `--target` and policy files work unchanged on either one.
+"""
 from dataclasses import dataclass, field
+
+from yuma.platforms import IS_MAC
 
 
 @dataclass
@@ -13,7 +19,7 @@ class Target:
     default_excludes: bool = True  # apply cleaner.DEFAULT_EXCLUDES on top of user excludes
 
 
-TARGET_REGISTRY: dict[str, Target] = {
+WINDOWS_TARGETS: dict[str, Target] = {
     "temp": Target(
         name="temp",
         paths=["%TEMP%", "%TMP%", r"%WINDIR%\Temp"],
@@ -58,6 +64,46 @@ TARGET_REGISTRY: dict[str, Target] = {
         requires_admin=True,
     ),
 }
+
+MAC_TARGETS: dict[str, Target] = {
+    "temp": Target(
+        name="temp",
+        paths=["$TMPDIR"],
+        description="Your temp folder (macOS cleans the shared /private/tmp itself)",
+    ),
+    "browser_chrome": Target(
+        name="browser_chrome",
+        paths=["~/Library/Caches/Google/Chrome/*/Cache"],
+        description="Chrome cache",
+        default_enabled=False,
+    ),
+    "browser_edge": Target(
+        name="browser_edge",
+        paths=["~/Library/Caches/Microsoft Edge/*/Cache"],
+        description="Edge cache",
+        default_enabled=False,
+    ),
+    "browser_firefox": Target(
+        name="browser_firefox",
+        paths=["~/Library/Caches/Firefox/Profiles/*/cache2"],
+        description="Firefox cache",
+        default_enabled=False,
+    ),
+    "xcode": Target(
+        name="xcode",
+        paths=["~/Library/Developer/Xcode/DerivedData"],
+        description="Xcode DerivedData (build output, rebuilt on the next build)",
+        default_enabled=False,
+    ),
+    "logs": Target(
+        name="logs",
+        paths=["~/Library/Logs"],
+        description="Your app log files",
+        default_enabled=False,
+    ),
+}
+
+TARGET_REGISTRY: dict[str, Target] = MAC_TARGETS if IS_MAC else WINDOWS_TARGETS
 
 
 def resolve_targets(selector: str) -> list[Target]:

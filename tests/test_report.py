@@ -1,6 +1,8 @@
 """Tests for the report side: run history, analysis walk, health, quarantine health, lock owners, HTML."""
 import json
 import os
+import shutil
+import sys
 import time
 
 import pytest
@@ -94,6 +96,7 @@ def test_analyze_skips_junction(tmp_path):
     assert a.total_bytes == 0 and a.links_skipped == 1
 
 
+@pytest.mark.skipif(sys.platform != "win32" and not shutil.which("lsof"), reason="needs lsof")
 def test_owners_of_finds_this_process(tmp_path):
     f = tmp_path / "held.txt"
     with open(f, "w") as fh:
@@ -185,6 +188,7 @@ def test_scan_json_is_pure_json_and_records_history(tmp_path, monkeypatch):
     make_file(tmp / "a" / "old.bin", 123, age_days=30)
     monkeypatch.setenv("TEMP", str(tmp))
     monkeypatch.setenv("TMP", str(tmp))
+    monkeypatch.setenv("TMPDIR", str(tmp))  # the temp folder on macOS
     res = CliRunner().invoke(app, ["scan", "--target", "temp", "--json", "--min-age-days", "7"])
     assert res.exit_code == 0, res.output
     out = json.loads(res.output)

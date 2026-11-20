@@ -5,6 +5,7 @@ import gzip
 import json
 import os
 import struct
+import sys
 import time
 from pathlib import Path
 
@@ -44,6 +45,7 @@ def env(tmp_path, monkeypatch):
     (temp / "claude").mkdir(parents=True)
     monkeypatch.setenv("TEMP", str(temp))
     monkeypatch.setenv("TMP", str(temp))
+    monkeypatch.setenv("TMPDIR", str(temp))  # the temp folder on macOS
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
     for mod in (diskcli, scratch):
@@ -334,6 +336,7 @@ def test_relocate_apply_and_undo_restore_originals(env, tmp_path, monkeypatch):
     assert restored["TMP"] == "(removed)"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only command")
 def test_relocate_cli_plan_only_without_to(env):
     res = CliRunner().invoke(app, ["relocate", "--only", "cargo", "--execute", "--yes"])
     assert res.exit_code == 0, res.output

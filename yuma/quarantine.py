@@ -13,7 +13,9 @@ from pathlib import Path
 
 
 def default_base() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA", ".")) / "yuma" / "quarantine"
+    from yuma.paths import app_dir
+
+    return app_dir() / "quarantine"
 
 
 class Quarantine:

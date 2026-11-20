@@ -1,17 +1,20 @@
-"""Read-only perf audit: startup items + services. Mutations are opt-in and confirmed."""
-import winreg
-
+"""Read-only perf audit: startup items + services (Windows). Mutations are opt-in and confirmed."""
 import psutil
 
-STARTUP_HIVES = [
-    (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU"),
-    (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM"),
-]
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _startup_hives():
+    import winreg  # imported here: this module is loaded on macOS too
+
+    return [(winreg.HKEY_CURRENT_USER, RUN_KEY, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, RUN_KEY, "HKLM")]
 
 
 def list_startup_items() -> list[dict]:
+    import winreg
+
     items = []
-    for hive, subkey, hive_name in STARTUP_HIVES:
+    for hive, subkey, hive_name in _startup_hives():
         try:
             with winreg.OpenKey(hive, subkey) as key:
                 i = 0
@@ -29,9 +32,10 @@ def list_startup_items() -> list[dict]:
 
 def disable_startup_item(name: str, hive_name: str) -> bool:
     """Deletes a Run-key value. HKLM requires admin. Returns True on success."""
+    import winreg
+
     hive = winreg.HKEY_CURRENT_USER if hive_name == "HKCU" else winreg.HKEY_LOCAL_MACHINE
-    subkey = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    with winreg.OpenKey(hive, subkey, 0, winreg.KEY_SET_VALUE) as key:
+    with winreg.OpenKey(hive, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         winreg.DeleteValue(key, name)
     return True
 

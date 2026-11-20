@@ -1,4 +1,4 @@
-"""Package-manager caches (npm, pip, uv, pnpm, yarn).
+"""Package-manager caches (npm, pip, uv, pnpm, yarn; Homebrew on macOS).
 
 Cleared with each tool's own command, never by deleting files: the tools keep indexes and
 links into these folders that a partial delete would leave pointing at nothing. Freed space is
@@ -7,9 +7,12 @@ meantime is not counted."""
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 
 from yuma.cleaner import tree_stats
+from yuma.paths import check_sandbox
+from yuma.platforms import IS_MAC
 
 CLEAR_TIMEOUT_S = 3600  # pnpm store prune can take many minutes on a big store
 
@@ -19,25 +22,35 @@ class DevCache:
     name: str
     tool: str  # executable name on PATH (or a full path)
     clear_args: list[str]
-    default_dir: str  # %VAR% path
+    default_dir: str  # %VAR%, $VAR or ~ path
     env: str | None = None  # environment variable that moves the cache
     note: str = ""
 
     def cache_dir(self) -> str:
         if self.env and os.environ.get(self.env):
             return os.environ[self.env]
-        return os.path.expandvars(self.default_dir)
+        return os.path.expanduser(os.path.expandvars(self.default_dir))
+
+
+def _where(windows: str, mac: str) -> str:
+    return mac if IS_MAC else windows
 
 
 CACHES: dict[str, DevCache] = {
-    "npm": DevCache("npm", "npm", ["cache", "clean", "--force"], r"%LOCALAPPDATA%\npm-cache",
+    "npm": DevCache("npm", "npm", ["cache", "clean", "--force"], _where(r"%LOCALAPPDATA%\npm-cache", "~/.npm"),
                     env="npm_config_cache", note="_npx and _logs are kept"),
-    "pip": DevCache("pip", "pip", ["cache", "purge"], r"%LOCALAPPDATA%\pip\cache", env="PIP_CACHE_DIR"),
-    "uv": DevCache("uv", "uv", ["cache", "clean"], r"%LOCALAPPDATA%\uv\cache", env="UV_CACHE_DIR"),
-    "pnpm": DevCache("pnpm", "pnpm", ["store", "prune"], r"%LOCALAPPDATA%\pnpm\store",
+    "pip": DevCache("pip", "pip", ["cache", "purge"], _where(r"%LOCALAPPDATA%\pip\cache", "~/Library/Caches/pip"),
+                    env="PIP_CACHE_DIR"),
+    "uv": DevCache("uv", "uv", ["cache", "clean"], _where(r"%LOCALAPPDATA%\uv\cache", "~/.cache/uv"),
+                   env="UV_CACHE_DIR"),
+    "pnpm": DevCache("pnpm", "pnpm", ["store", "prune"], _where(r"%LOCALAPPDATA%\pnpm\store", "~/Library/pnpm/store"),
                      note="only packages no project links to"),
-    "yarn": DevCache("yarn", "yarn", ["cache", "clean"], r"%LOCALAPPDATA%\Yarn\Cache", env="YARN_CACHE_FOLDER"),
+    "yarn": DevCache("yarn", "yarn", ["cache", "clean"], _where(r"%LOCALAPPDATA%\Yarn\Cache", "~/Library/Caches/Yarn"),
+                     env="YARN_CACHE_FOLDER"),
 }
+if IS_MAC:
+    CACHES["brew"] = DevCache("brew", "brew", ["cleanup", "--prune=all", "-s"], "~/Library/Caches/Homebrew",
+                              env="HOMEBREW_CACHE", note="old versions and downloads")
 
 
 @dataclass
@@ -89,6 +102,9 @@ def survey(caches: list[DevCache]) -> list[CacheStatus]:
 
 def clear(status: CacheStatus) -> ClearResult:
     c = status.cache
+    if os.path.normcase(status.tool_path or "") != os.path.normcase(sys.executable):
+        check_sandbox(status.tool_path)  # tests: never a real package manager (fakes run as python)
+    check_sandbox(status.path)
     try:
         proc = subprocess.run([status.tool_path, *c.clear_args], capture_output=True, text=True,
                               errors="replace", stdin=subprocess.DEVNULL, timeout=CLEAR_TIMEOUT_S)

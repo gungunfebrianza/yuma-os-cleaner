@@ -1,18 +1,47 @@
 # yuma
 
-Safe Windows temp cleaner and performance optimizer. Dry-run by default, never follows
-junctions or symlinks, can move files to a quarantine folder instead of deleting.
+Safe temp cleaner and performance optimizer for Windows and macOS. Dry-run by default, never
+follows junctions or symlinks, can move files to a quarantine folder instead of deleting.
 
 ## Install
+
+Windows:
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e .
 ```
 
+macOS:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/yuma scan
+```
+
 This also installs a `yuma` command inside the venv.
 
-## Running it (pick the line for your shell)
+## Windows and macOS
+
+One codebase, the same commands and target names on both. What differs:
+
+| | Windows | macOS |
+|---|---|---|
+| `temp` target | `%TEMP%`, `%TMP%`, `%WINDIR%\Temp` | `$TMPDIR` (macOS cleans the shared `/private/tmp` itself) |
+| Other targets | browser caches, thumbnails, Windows Update, system logs | browser caches, Xcode `DerivedData` (`xcode`), `~/Library/Logs` (`logs`) |
+| `caches` | npm, pip, uv, pnpm, yarn | the same, plus Homebrew (`brew cleanup`) |
+| yuma's own state | `%LOCALAPPDATA%\yuma` | `~/Library/Application Support/yuma` |
+| `watch --install` | two Task Scheduler jobs | one launchd agent, `~/Library/LaunchAgents/local.yuma.watch.plist` |
+| "in use" check | Restart Manager | `lsof` |
+| Notifications | toast | Notification Center |
+| Admin | elevated (UAC) | root (`sudo`) |
+
+Windows only (hidden from `--help` on macOS, and they say so if called): `startup`, `optimize`,
+`hibernate`, `pagefile`, `relocate`. `recent` uses the NTFS change journal on Windows and a
+folder walk of the data volume on macOS. `status` lists `/` and the volumes under `/Volumes`.
+
+## Running it on Windows (pick the line for your shell)
 
 The venv path is written differently per shell. A backslash path in Git Bash / bash is
 eaten as an escape (`.venvScriptspython.exe: command not found`).
@@ -273,8 +302,9 @@ Not included: hooks for "before build/backup". Call `yuma watch --once --now` fr
 
 - Only paths from the target registry are walked; junctions/symlinks are skipped, not followed.
 - Quarantine writes its manifest before moving each file, so a crash cannot lose the way back.
-- Every real delete is logged: `%LOCALAPPDATA%\yuma\logs\audit.jsonl` gets one summary line per target per
-  run (files, bytes, biggest folders) and `logs\runs\<run>.jsonl.gz` the per-file list, kept 30 days. The
+- Every real delete is logged: `%LOCALAPPDATA%\yuma\logs\audit.jsonl` (macOS:
+  `~/Library/Application Support/yuma/logs/audit.jsonl`) gets one summary line per target per run
+  (files, bytes, biggest folders) and `logs\runs\<run>.jsonl.gz` the per-file list, kept 30 days. The
   summary file rotates at 20 MB. An older one-line-per-file log is compacted into daily summaries on first
   use, with the original archived gzipped under `logs\runs`.
 
@@ -296,4 +326,12 @@ Not included: hooks for "before build/backup". Call `yuma watch --once --now` fr
 .venv\Scripts\python.exe -m pytest tests -q
 ```
 
-Tests only use temporary folders (state dir is redirected per test).
+On macOS: `.venv/bin/python -m pytest tests -q`. CI runs both (`.github/workflows/tests.yml`).
+
+Tests only use temporary folders. `tests/conftest.py` gives every test its own `TEMP`, `TMP`,
+`TMPDIR` and `LOCALAPPDATA`, and sets `YUMA_TEST_SANDBOX`: while it is set, yuma refuses to walk,
+delete or run a cache tool outside that folder, so a test that misses a redirect fails instead of
+cleaning your real temp folder.
+
+From Windows, `YUMA_FAKE_MACOS=1 python -m pytest tests -q` runs the suite as if on macOS (an
+import and dispatch check, not a substitute for a Mac).

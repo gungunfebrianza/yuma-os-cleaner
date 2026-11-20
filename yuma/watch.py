@@ -6,6 +6,8 @@ Quarantine/delete rules only run while the user is idle, in an emergency (low di
 or when forced; otherwise they degrade to suggestions.
 """
 import ctypes
+import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -33,6 +35,8 @@ from yuma.store import Store
 
 def idle_seconds() -> float:
     """Seconds since the last keyboard/mouse input. 0 when it cannot be read."""
+    if sys.platform == "darwin":
+        return mac_idle_seconds()
     if sys.platform != "win32":
         return 0.0
 
@@ -43,6 +47,21 @@ def idle_seconds() -> float:
     if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
         return 0.0
     return max(0.0, (ctypes.windll.kernel32.GetTickCount() - info.dwTime) / 1000.0)
+
+
+def parse_hid_idle(text: str) -> float | None:
+    """HIDIdleTime (nanoseconds) from `ioreg -c IOHIDSystem` output, in seconds."""
+    m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', text)
+    return int(m.group(1)) / 1e9 if m else None
+
+
+def mac_idle_seconds() -> float:
+    try:
+        r = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True,
+                           errors="replace", timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    return parse_hid_idle(r.stdout) or 0.0
 
 
 @dataclass

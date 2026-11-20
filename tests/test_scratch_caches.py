@@ -37,6 +37,7 @@ def claude_tmp(tmp_path, monkeypatch):
     root.mkdir(parents=True)
     monkeypatch.setenv("TEMP", str(temp))
     monkeypatch.setenv("TMP", str(temp))
+    monkeypatch.setenv("TMPDIR", str(temp))  # the temp folder on macOS
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
     return root
 

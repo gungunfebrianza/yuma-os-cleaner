@@ -8,7 +8,10 @@ import string
 import subprocess
 from dataclasses import dataclass, field
 
+from yuma.platforms import IS_MAC
+
 MIN_SUGGEST = 4 * 1024**3
+MAC_VM_DIR = "/private/var/vm"
 MB = 1024**2
 
 PS_QUERY = (
@@ -56,8 +59,21 @@ class PageInfo:
 
 def _sys_files(names=("pagefile.sys",)) -> list[tuple[str, int]]:
     """(path, size) of files in drive roots, read from the directory entry: the file itself is
-    always open by the system and cannot be opened to stat."""
+    always open by the system and cannot be opened to stat. On macOS: the swap files and the
+    sleep image in /private/var/vm (names is ignored there)."""
     out = []
+    if IS_MAC:
+        try:
+            with os.scandir(MAC_VM_DIR) as it:
+                for e in it:
+                    if e.name.startswith(("swapfile", "sleepimage")):
+                        try:
+                            out.append((e.path, e.stat(follow_symlinks=False).st_size))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        return out
     for letter in string.ascii_uppercase:
         root = f"{letter}:\\"
         if not os.path.isdir(root):

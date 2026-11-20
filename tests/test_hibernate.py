@@ -1,9 +1,11 @@
 """Tests for `yuma hibernate` and the watch suggestion. powercfg, UAC and the registry are faked;
 nothing changes the real hibernation setting."""
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
+import pytest
 from typer.testing import CliRunner
 
 from yuma import hibernate
@@ -85,6 +87,7 @@ ON = HiberStatus(True, "full", True, r"C:\hiberfil.sys", 13 * GB, RAM)
 OFF = HiberStatus(False, "off", False, r"C:\hiberfil.sys", 0, RAM)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only command")
 def test_cli_status_lists_choices_without_changing_anything(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     applied = _fake(monkeypatch, ON, ON)
@@ -93,6 +96,7 @@ def test_cli_status_lists_choices_without_changing_anything(monkeypatch, tmp_pat
     assert "reduced" in res.output and "Fast Startup" in res.output
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only command")
 def test_cli_off_confirms_then_reports_freed_and_undo(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     applied = _fake(monkeypatch, ON, OFF)
@@ -104,6 +108,7 @@ def test_cli_off_confirms_then_reports_freed_and_undo(monkeypatch, tmp_path):
     assert "freed 13.0 GB" in res.output and "yuma hibernate full" in res.output
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only command")
 def test_cli_already_in_mode_and_failure(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     applied = _fake(monkeypatch, OFF, OFF)

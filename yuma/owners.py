@@ -1,27 +1,35 @@
-"""Who holds a locked file? Windows Restart Manager (rstrtmgr) lists the processes using a path."""
+"""Who holds a file open? Windows Restart Manager (rstrtmgr) or, on macOS, lsof."""
 import ctypes
-import sys
-from ctypes import wintypes
+import os
+import subprocess
+
+from yuma.platforms import IS_MAC, IS_WINDOWS
 
 ERROR_MORE_DATA = 234
 CCH_RM_SESSION_KEY = 32
+LSOF_TIMEOUT_S = 15
 
+if IS_WINDOWS:
+    from ctypes import wintypes
 
-class _Unique(ctypes.Structure):
-    _fields_ = [("dwProcessId", wintypes.DWORD), ("ProcessStartTime", wintypes.FILETIME)]
+    class _Unique(ctypes.Structure):
+        _fields_ = [("dwProcessId", wintypes.DWORD), ("ProcessStartTime", wintypes.FILETIME)]
 
-
-class _Info(ctypes.Structure):
-    _fields_ = [("Process", _Unique), ("strAppName", wintypes.WCHAR * 256),
-                ("strServiceShortName", wintypes.WCHAR * 64), ("ApplicationType", ctypes.c_int),
-                ("AppStatus", wintypes.ULONG), ("TSSessionId", wintypes.DWORD), ("bRestartable", wintypes.BOOL)]
+    class _Info(ctypes.Structure):
+        _fields_ = [("Process", _Unique), ("strAppName", wintypes.WCHAR * 256),
+                    ("strServiceShortName", wintypes.WCHAR * 64), ("ApplicationType", ctypes.c_int),
+                    ("AppStatus", wintypes.ULONG), ("TSSessionId", wintypes.DWORD), ("bRestartable", wintypes.BOOL)]
 
 
 def owners_of(path: str | list[str]) -> list[tuple[int, str]]:
     """(pid, app name) of processes that have `path` (or any of a list of paths) open. Empty when
     none, or on any failure (best effort: a missing answer must never break a report)."""
     paths = [path] if isinstance(path, str) else list(path)
-    if sys.platform != "win32" or not paths:
+    if not paths:
+        return []
+    if IS_MAC:
+        return _lsof(paths)
+    if not IS_WINDOWS:
         return []
     rm = ctypes.windll.rstrtmgr
     session = wintypes.DWORD(0)
@@ -49,3 +57,30 @@ def owners_of(path: str | list[str]) -> list[tuple[int, str]]:
         return []
     finally:
         rm.RmEndSession(session)
+
+
+def parse_lsof(text: str) -> list[tuple[int, str]]:
+    """`lsof -F pc` output: a 'p<pid>' line, then 'c<command>', per process."""
+    found, pid = {}, None
+    for line in text.splitlines():
+        if line.startswith("p"):
+            try:
+                pid = int(line[1:])
+            except ValueError:
+                pid = None
+        elif line.startswith("c") and pid is not None:
+            found[pid] = line[1:]
+    return sorted(found.items())
+
+
+def _lsof(paths: list[str]) -> list[tuple[int, str]]:
+    paths = [p for p in paths if os.path.lexists(p)]
+    if not paths:
+        return []
+    try:
+        # exit code 1 just means nobody has them open
+        r = subprocess.run(["lsof", "-w", "-F", "pc", "--", *paths], capture_output=True, text=True,
+                           errors="replace", timeout=LSOF_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_lsof(r.stdout)

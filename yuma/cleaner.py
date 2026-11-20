@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from yuma.audit import AuditLogger
+from yuma.paths import check_sandbox
 from yuma.quarantine import Quarantine
 from yuma.targets import Target
 
@@ -260,8 +261,9 @@ def _iter_files(pattern: str, matcher: Matcher, ws: _WalkStats, roots_out: list[
     if literal:
         matches = [pattern] if os.path.lexists(pattern) else []
     else:
-        matches = glob.glob(os.path.expandvars(pattern))
+        matches = glob.glob(os.path.expanduser(os.path.expandvars(pattern)))
     for matched in matches:
+        check_sandbox(matched)
         try:
             st = os.lstat(matched)
         except OSError:
@@ -271,6 +273,7 @@ def _iter_files(pattern: str, matcher: Matcher, ws: _WalkStats, roots_out: list[
             root = os.path.realpath(matched)
             if not os.path.isdir(root):
                 continue
+            check_sandbox(root)  # a junction root resolves elsewhere: check where it lands
             if os.path.normcase(root) in {os.path.normcase(r) for r in roots_out}:
                 continue  # %TEMP% and %TMP% usually point at the same folder: walk it once
             roots_out.append(root)

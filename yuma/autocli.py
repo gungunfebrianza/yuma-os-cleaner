@@ -20,6 +20,7 @@ from yuma.families import family_of
 from yuma.forecast import forecast_disk, temp_growth_per_day
 from yuma.notify import toast
 from yuma.paths import temp_roots
+from yuma.platforms import IS_MAC, IS_WINDOWS, open_in_default_app
 from yuma.policy import (PolicyError, is_paused, load_policy, pause, policy_path, resume, write_starter)
 from yuma.procs import ProcInfo, describe, find_orphans, group_cpu, kill_group, list_procs
 from yuma.sandbox import run_sandboxed, sweep_stale
@@ -125,6 +126,18 @@ def register(app: typer.Typer, console: Console) -> None:
     ):
         """Proactive loop: snapshot, detect leaks, alert, and act where policy allows."""
         pol = _policy(console)
+        if (install or uninstall) and IS_MAC:
+            from yuma import launchd
+            from yuma.paths import app_dir
+
+            ok, msg = launchd.uninstall() if uninstall else launchd.install(interval or pol.interval_minutes,
+                                                                            app_dir() / "logs")
+            console.print(f"{launchd.LABEL}: {msg if ok else 'FAILED: ' + msg}")
+            if install and ok:
+                console.print("Stop everything with `yuma pause`, remove with `yuma watch --uninstall`.")
+            if not ok:
+                raise typer.Exit(1)
+            return
         if uninstall:
             for name in (TASK_WATCH, TASK_LOGON):
                 ok, msg = _schtasks(["/Delete", "/TN", name, "/F"])
@@ -147,9 +160,10 @@ def register(app: typer.Typer, console: Console) -> None:
             from yuma.startup_ops import scan_with_history
             rep = tick(pol, store, dry_run=dry_run, force=now, logon=logon,
                        notify=toast if notify else None,
-                       startup_fn=lambda st: scan_with_history(st, track=not dry_run,
-                                                               unused_days=pol.startup_unused_days),
-                       caches=list(CACHES.values()), hiber_fn=hibernate_status)
+                       startup_fn=(lambda st: scan_with_history(st, track=not dry_run,
+                                                                unused_days=pol.startup_unused_days))
+                       if IS_WINDOWS else None,
+                       caches=list(CACHES.values()), hiber_fn=hibernate_status if IS_WINDOWS else None)
             console.print(f"[dim]{datetime.now():%H:%M:%S}[/dim] {rep.snapshot.total_entries:,} entries, "
                           f"{'full' if rep.snapshot.full else 'quick'}, trigger={rep.trigger}, "
                           f"{len(rep.alerts)} alert(s), {len(rep.orphans)} orphan group(s), "
@@ -362,7 +376,7 @@ def register(app: typer.Typer, console: Console) -> None:
         out.write_text(render_report(data), encoding="utf-8")
         console.print(f"Wrote {out.resolve()}  (health {data.health.score}/100, {data.health.grade})")
         if show:
-            os.startfile(out.resolve())  # noqa: S606 - user asked for it
+            open_in_default_app(str(out.resolve()))
 
     @app.command()
     def health():
@@ -528,7 +542,8 @@ def register(app: typer.Typer, console: Console) -> None:
         pol = _policy(console)
         from yuma.startup_ops import scan_with_history
         state = LiveState(pol, interval=interval, allow_changes=allow_changes, notify=toast if notify else None,
-                          startup_fn=lambda st: scan_with_history(st, unused_days=pol.startup_unused_days))
+                          startup_fn=(lambda st: scan_with_history(st, unused_days=pol.startup_unused_days))
+                          if IS_WINDOWS else None)
         from yuma.bootperf import probe_in_background
         probe_in_background()
         try:
@@ -550,7 +565,7 @@ def register(app: typer.Typer, console: Console) -> None:
             console.print("[yellow]Not elevated: machine-wide startup entries, services and system tasks "
                           "will be shown but locked.[/yellow]")
         if show:
-            os.startfile(url)  # noqa: S606 - user asked for it
+            open_in_default_app(url)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:

@@ -4,6 +4,7 @@ Two ways to find it:
   journal  the NTFS change journal (USN). Seconds even on millions of files, lists real writes,
            needs administrator rights.
   walk     every folder of the drive, in parallel. Works unelevated, takes minutes on a big drive.
+           The only way on macOS, where it walks the data volume and stays on it.
 
 A file created inside the window is "new": its whole size is growth. One that only changed
 ("modified") is reported at its size, which is not growth: a 1 GB database that got one row is
@@ -20,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from yuma.cleaner import is_reparse_point
+from yuma.platforms import IS_WINDOWS, walk_root
 
 SYSTEM_FILES = {"pagefile.sys": "page file (virtual memory)", "hiberfil.sys": "hibernation file",
                 "swapfile.sys": "app swap file"}
@@ -75,7 +77,8 @@ def _created(st: os.stat_result) -> float:
     return getattr(st, "st_birthtime", st.st_ctime)
 
 
-def _walk_one(start: str, cutoff: float) -> list[Hit]:
+def _walk_one(start: str, cutoff: float, dev: int | None = None) -> list[Hit]:
+    """dev: stay on this device (macOS): folders that are other mounted volumes are skipped."""
     hits, stack = [], [start]
     while stack:
         try:
@@ -91,7 +94,8 @@ def _walk_one(start: str, cutoff: float) -> list[Hit]:
                 if is_reparse_point(st):
                     continue
                 if statmod.S_ISDIR(st.st_mode):
-                    stack.append(e.path)
+                    if dev is None or st.st_dev in (0, dev):  # 0: not reported, assume same volume
+                        stack.append(e.path)
                 elif st.st_mtime >= cutoff:
                     hits.append(Hit(e.path, st.st_size, st.st_mtime, _created(st) >= cutoff))
     return hits
@@ -102,6 +106,8 @@ def walk(drive: str, hours: float, depth: int = 3, workers: int = 16, now: float
     the GIL, so threads help."""
     started = time.monotonic()
     cutoff = (now or time.time()) - hours * 3600
+    drive = walk_root(drive)
+    dev = None if IS_WINDOWS else os.stat(drive).st_dev
     res = Recent(drive, hours, "walk")
     tops, loose = [], []
     with os.scandir(drive) as it:
@@ -113,13 +119,14 @@ def walk(drive: str, hours: float, depth: int = 3, workers: int = 16, now: float
             if is_reparse_point(st):
                 continue
             if statmod.S_ISDIR(st.st_mode):
-                tops.append(e.path)
+                if dev is None or st.st_dev in (0, dev):
+                    tops.append(e.path)
             elif st.st_mtime >= cutoff:
                 loose.append(Hit(e.path, st.st_size, st.st_mtime, _created(st) >= cutoff))
     for h in loose:
         res.add(h, depth)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for hits in pool.map(lambda p: _walk_one(p, cutoff), tops):
+        for hits in pool.map(lambda p: _walk_one(p, cutoff, dev), tops):
             for h in hits:
                 res.add(h, depth)
     res.seconds = time.monotonic() - started

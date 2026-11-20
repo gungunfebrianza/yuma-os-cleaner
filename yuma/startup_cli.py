@@ -17,6 +17,14 @@ console = Console()
 IMPACT_STYLE = {"high": "red", "medium": "yellow", "low": "green", "unknown": "dim"}
 
 
+@app.callback()
+def _windows_only() -> None:
+    """Startup apps live in the registry, Startup folders, services and scheduled tasks: Windows."""
+    from yuma.platforms import require
+
+    require("Windows", "yuma startup")
+
+
 def _load(store: Store, fast: bool = False, system: bool = False, track: bool = False):
     from yuma.startup import scan
     b = WinBackend()

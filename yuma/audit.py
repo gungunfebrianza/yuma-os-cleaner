@@ -27,7 +27,11 @@ def _top_folder(path: str) -> str:
 
 class AuditLogger:
     def __init__(self, log_dir: Path | None = None):
-        self.log_dir = log_dir or Path(os.environ.get("LOCALAPPDATA", ".")) / "yuma" / "logs"
+        if log_dir is None:
+            from yuma.paths import app_dir
+
+            log_dir = app_dir() / "logs"
+        self.log_dir = log_dir
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.log_dir / "audit.jsonl"
         self.runs_dir = self.log_dir / "runs"

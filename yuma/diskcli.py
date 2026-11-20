@@ -1,7 +1,6 @@
 """CLI for disk space beyond the temp clean: status, rescue, stale, builds, recent, relocate, pagefile."""
 import os
 import shutil
-import string
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -17,7 +16,8 @@ from yuma.audit import AuditLogger
 from yuma.cleaner import CleanResult, clean_target
 from yuma.forecast import forecast_disk
 from yuma.live import processes
-from yuma.paths import temp_roots
+from yuma.paths import check_sandbox, temp_roots
+from yuma.platforms import IS_WINDOWS, require, system_volume, volume_label, volume_of, volumes
 from yuma.quarantine import Quarantine, purge
 from yuma.runlog import record_clean
 from yuma.store import Store
@@ -55,13 +55,18 @@ def _record(result: CleanResult, dry_run: bool = False, q: Quarantine | None = N
         pass
 
 
-def _drives() -> list[str]:
-    return [f"{c}:" for c in string.ascii_uppercase if os.path.isdir(f"{c}:\\")]
-
-
 def _norm_drive(d: str) -> str:
+    """--drive value to a volume root: D: or d -> D:\\ on Windows; a mount path on macOS."""
+    if not IS_WINDOWS:
+        return os.path.realpath(d.strip() or "/")
     d = d.strip().rstrip("\\/").rstrip(":")
     return f"{d.upper()}:\\"
+
+
+def _sys_file_hint(path: str) -> str:
+    if not IS_WINDOWS:
+        return "managed by macOS (swap / sleep image), not something to delete"
+    return f"see `yuma {'hibernate' if 'hiber' in path.lower() else 'pagefile'}`"
 
 
 def remove_builds(items: list[bld.Build], audit: AuditLogger, idle_minutes: float) -> tuple[int, int]:
@@ -69,6 +74,7 @@ def remove_builds(items: list[bld.Build], audit: AuditLogger, idle_minutes: floa
     freed = locked = 0
     for b in items:
         if b.is_file:
+            check_sandbox(b.path)
             try:
                 os.remove(b.path)
                 freed += b.bytes
@@ -133,14 +139,15 @@ def register(app: typer.Typer, console: Console) -> None:
             trend = fc.bytes_per_day if fc else None
         except Exception:  # noqa: BLE001  history only
             pass
-        temp_drive = os.path.splitdrive(roots[0])[0].upper() if roots else ""
+        temp_vol = volume_of(roots[0]) if roots else ""
         disks = []
-        for d in _drives():
+        for v in volumes():
             try:
-                du = shutil.disk_usage(d + "\\")
+                du = shutil.disk_usage(v)
             except OSError:
                 continue
-            t = f", {'+' if trend >= 0 else '-'}{_hb(abs(trend))}/day" if trend is not None and d == temp_drive else ""
+            d = volume_label(v)
+            t = f", {'+' if trend >= 0 else '-'}{_hb(abs(trend))}/day" if trend is not None and v == temp_vol else ""
             disks.append(f"{d} {_hb(du.free)} free of {_hb(du.total)}{t}")
             data.setdefault("drives", []).append({"drive": d, "free": du.free, "total": du.total,
                                                   "per_day": int(trend) if t else None})
@@ -319,7 +326,7 @@ def register(app: typer.Typer, console: Console) -> None:
         if method not in ("auto", "journal", "walk"):
             out.fail("--method must be auto, journal or walk")
         roots = temp_roots()
-        d = _norm_drive(drive) if drive else (os.path.splitdrive(roots[0])[0] + "\\" if roots else "C:\\")
+        d = _norm_drive(drive) if drive else (volume_of(roots[0]) if roots else system_volume())
         if not os.path.isdir(d):
             out.fail(f"No drive {d}")
         with console.status(f"Reading what changed on {d} in the last {hours:g}h..."):
@@ -328,7 +335,7 @@ def register(app: typer.Typer, console: Console) -> None:
             except OSError as e:
                 out.fail(f"change journal: {e}")
         how = ("change journal" if r.method == "journal" else
-               "folder walk (run elevated for the fast change journal)")
+               "folder walk (run elevated for the fast change journal)" if IS_WINDOWS else "folder walk")
         head = (f"{d.rstrip(chr(92))} last {hours:g}h, {how}, {r.seconds:.0f}s: {r.files:,} files written; "
                 f"new {_hb(r.new_bytes)} (growth), changed {_hb(r.modified_bytes)} (their size, not growth)")
         console.print(head)
@@ -358,7 +365,7 @@ def register(app: typer.Typer, console: Console) -> None:
                  system=[[h.path, h.size] for h in r.system])
 
     # --- relocate -------------------------------------------------------------------------
-    @app.command("relocate")
+    @app.command("relocate", hidden=not IS_WINDOWS)
     def relocate_cmd(
         only: str = typer.Option("temp,cargo,npm,pip,uv", "--only", help=f"Comma-separated: {', '.join(rel.GROUPS)}"),
         to: Path = typer.Option(None, "--to", help="Base folder (default: yuma-redirect on the fixed drive with the "
@@ -368,6 +375,7 @@ def register(app: typer.Typer, console: Console) -> None:
         undo: bool = typer.Option(False, "--undo", help="Put back every variable yuma changed"),
     ):
         """Point TEMP/TMP, CARGO_TARGET_DIR and package caches at another drive (user variables, undo-able)."""
+        require("Windows", "yuma relocate")
         reg = rel.RegEnv()
         if undo:
             out.require_yes(yes, "restore the variables")
@@ -414,9 +422,10 @@ def register(app: typer.Typer, console: Console) -> None:
         out.done(f"relocate: set {len(applied)} variable(s) under {base}; undo: yuma relocate --undo", **data)
 
     # --- pagefile -------------------------------------------------------------------------
-    @app.command("pagefile")
+    @app.command("pagefile", hidden=not IS_WINDOWS)
     def pagefile_cmd():
         """Page file size per drive, its use since boot, and what a smaller one would give back. Read-only."""
+        require("Windows", "yuma pagefile")
         with console.status("Reading page file settings..."):
             pi = pagefile.info()
         mode = {True: "managed by Windows", False: "custom size", None: "unknown"}[pi.auto]
@@ -500,9 +509,9 @@ def register(app: typer.Typer, console: Console) -> None:
                           key=lambda s: -s.bytes)
         left += [f"session {s.id[:8]} ({s.project}) {_hb(s.bytes)}: written {_ago(s.last_active)} ago"
                  for s in recent_s[:5]]
-        left += [f"{p} {_hb(b)}: see `yuma {'hibernate' if 'hiber' in p.lower() else 'pagefile'}`"
-                 for p, b in pagefile._sys_files(SYSTEM_NAMES) if b >= 1024**3 and p[:2].upper() ==
-                 os.path.splitdrive(roots[0])[0].upper()] if roots else []
+        left += [f"{p} {_hb(b)}: {_sys_file_hint(p)}"
+                 for p, b in pagefile._sys_files(SYSTEM_NAMES) if b >= 1024**3 and
+                 volume_of(p) == volume_of(roots[0])] if roots else []
         if left:
             console.print("[bold]Stays (in use, recent, or a system setting):[/bold]")
             for ln in left:
@@ -518,7 +527,7 @@ def register(app: typer.Typer, console: Console) -> None:
             console.print("Aborted.")
             raise typer.Exit(0)
 
-        drive = os.path.splitdrive(roots[0])[0] + "\\" if roots else "C:\\"
+        drive = volume_of(roots[0]) if roots else system_volume()
         free_before = shutil.disk_usage(drive).free
         audit = AuditLogger()
         freed: dict[str, int] = {}
@@ -555,7 +564,7 @@ def register(app: typer.Typer, console: Console) -> None:
             console.print(f"  {name}: freed {_hb(freed[name])}")
         free_after = shutil.disk_usage(drive).free
         msg = (f"rescue: freed {_hb(sum(freed.values()))} ("
-               + ", ".join(f"{k} {_hb(v)}" for k, v in freed.items()) + f"); {drive.rstrip(chr(92))} free "
+               + ", ".join(f"{k} {_hb(v)}" for k, v in freed.items()) + f"); {volume_label(drive)} free "
                f"{_hb(free_before)} -> {_hb(free_after)}")
         console.print(f"[bold]{msg}[/bold]")
         try:

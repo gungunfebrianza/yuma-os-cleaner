@@ -63,9 +63,10 @@ def _json(result) -> dict:
 
 def test_audit_writes_one_summary_per_target_and_gzipped_detail(tmp_path):
     a = AuditLogger(tmp_path)
+    top = os.path.join(os.path.abspath(os.sep), "Users", "u", "Temp", "r42full")
     for i in range(500):
-        a.log_delete("temp", rf"C:\Users\u\AppData\Local\Temp\r42full\f{i}.bin", 10)
-    a.log_delete("caches", r"C:\x\npm-cache", 1000)
+        a.log_delete("temp", os.path.join(top, f"f{i}.bin"), 10)
+    a.log_delete("caches", os.path.join(os.path.abspath(os.sep), "x", "npm-cache"), 1000)
     a.flush()
     lines = (tmp_path / "audit.jsonl").read_text().splitlines()
     assert len(lines) == 2
@@ -152,6 +153,7 @@ def test_users_many_bisects_to_the_held_folder(monkeypatch, tmp_path):
     assert len(calls) < len(items)  # fewer questions than folders
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Git Bash /c/... paths exist only on Windows")
 def test_users_many_matches_posix_style_arguments_and_cwd(tmp_path):
     folder = tmp_path / "sess"
     drive, rest = os.path.splitdrive(str(folder / "tasks" / "x.output"))

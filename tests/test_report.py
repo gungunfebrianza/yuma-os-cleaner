@@ -6,6 +6,7 @@ import sys
 import time
 
 import pytest
+from links import make_dir_link
 from typer.testing import CliRunner
 
 from yuma.analyze import analyze
@@ -91,7 +92,8 @@ def test_analyze_skips_junction(tmp_path):
     outside = tmp_path / "outside"
     make_file(outside / "keep.bin", 5000, age_days=50)
     root.mkdir()
-    os.system(f'mklink /J "{root / "link"}" "{outside}" >nul')
+    if not make_dir_link(root / "link", outside):
+        pytest.skip("cannot create a directory link")
     a = analyze([str(root)])
     assert a.total_bytes == 0 and a.links_skipped == 1
 

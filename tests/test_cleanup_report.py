@@ -1,11 +1,13 @@
 """Tests for prune, locked-file report, scan/clean gap, parallel delete, and the confirm prompt.
 All run in isolated temp dirs; nothing touches real user data."""
 import os
+import re
 import stat
 import time
 from pathlib import Path
 
 import pytest
+from links import make_dir_link
 from typer.testing import CliRunner
 
 from yuma import cleaner
@@ -39,7 +41,7 @@ def root(tmp_path, monkeypatch):
 
 
 def _target():
-    return Target(name="t", paths=["%YUMA_TEST_ROOT%"], description="test")
+    return Target(name="t", paths=["$YUMA_TEST_ROOT"], description="test")
 
 
 # ---- prune empty dirs -------------------------------------------------------
@@ -224,7 +226,7 @@ def test_matcher_agrees_with_is_excluded():
 @pytest.fixture
 def cli_env(root, monkeypatch):
     monkeypatch.setitem(TARGET_REGISTRY, "temp", Target(
-        name="temp", paths=["%YUMA_TEST_ROOT%"], description="test"))
+        name="temp", paths=["$YUMA_TEST_ROOT"], description="test"))
     return root
 
 
@@ -246,7 +248,7 @@ def test_confirm_yes_deletes_and_reports_gap_and_locked(cli_env):
         result = CliRunner().invoke(app, ["clean", "--execute", "--target", "temp", "--workers", "1"], input="y\n")
     assert not (cli_env / "gone.tmp").exists()
     assert locked.exists()
-    assert "held.tmp" in result.output
+    assert "held.tmp" in re.sub(r"[\s│]", "", result.output)  # the table folds long paths
     assert "locked" in result.output.lower()
 
 
@@ -276,13 +278,10 @@ def test_threaded_walk_finds_same_files_as_serial(root):
 
 
 def test_threaded_walk_skips_junction(root, tmp_path):
-    import subprocess
     outside = tmp_path / "outside"
     keep = _mk(outside / "keep.txt")
-    proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "lnk"), str(outside)],
-                          capture_output=True, text=True)
-    if proc.returncode != 0:
-        pytest.skip("cannot create junction")
+    if not make_dir_link(root / "lnk", outside):
+        pytest.skip("cannot create a directory link")
     _mk(root / "in.tmp")
     res = clean_target(_target(), 7, dry_run=False, walk_threads=8)
     assert keep.exists() and res.skipped_links == 1

@@ -36,6 +36,7 @@ One codebase, the same commands and target names on both. What differs:
 | "in use" check | Restart Manager | `lsof` |
 | Notifications | toast | Notification Center |
 | Admin | elevated (UAC) | root (`sudo`) |
+| Orphan processes (`reap`) | found when the parent is gone | not reported: macOS hands orphans to launchd, the same parent as apps started from the Dock, so they cannot be told apart safely |
 
 Windows only (hidden from `--help` on macOS, and they say so if called): `startup`, `optimize`,
 `hibernate`, `pagefile`, `relocate`. `recent` uses the NTFS change journal on Windows and a

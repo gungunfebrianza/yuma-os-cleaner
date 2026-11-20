@@ -1,10 +1,10 @@
 """Safety tests: run in an isolated temp dir, never touch real user data."""
 import os
-import subprocess
 import time
 from pathlib import Path
 
 import pytest
+from links import make_dir_link
 
 from yuma.cleaner import clean_target, is_excluded
 from yuma.quarantine import Quarantine, restore
@@ -29,7 +29,7 @@ def root(tmp_path, monkeypatch):
 
 
 def _target():
-    return Target(name="t", paths=["%YUMA_TEST_ROOT%"], description="test")
+    return Target(name="t", paths=["$YUMA_TEST_ROOT"], description="test")
 
 
 def test_age_filter(root):
@@ -53,11 +53,8 @@ def test_junction_is_not_followed(root, tmp_path):
     outside = tmp_path / "outside_precious"
     precious = _mk(outside / "keep.txt")
     link = root / "link_to_outside"
-    proc = subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True, text=True
-    )
-    if proc.returncode != 0:
-        pytest.skip(f"cannot create junction: {proc.stderr}")
+    if not make_dir_link(link, outside):
+        pytest.skip("cannot create a directory link")
     _mk(root / "inside.tmp")
 
     res = clean_target(_target(), 7, dry_run=False)

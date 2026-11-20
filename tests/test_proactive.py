@@ -202,6 +202,7 @@ def proc(pid, ppid, t, arg=None):
     return ProcInfo(pid, ppid, t, "msedge.exe", ["msedge.exe"] + ([arg] if arg else []))
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows paths, compared case-insensitively")
 def test_entry_in_arg():
     arg = rf"--user-data-dir={ROOT}\webscout-crv-tab-profile-1"
     assert entry_in_arg(arg, [ROOT]) == (ROOT + r"\webscout-crv-tab-profile-1").lower()
@@ -229,6 +230,7 @@ def test_not_orphan_when_parent_alive_or_pid_reused_or_young():
     assert find_orphans(young, [ROOT], now=5000.0, grace_s=1800) == []
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="macOS re-parents orphans to launchd, like apps started from the Dock: they cannot be told apart")
 def test_real_orphan_found_and_killed(tmp_path):
     root = tmp_path / "t"
     entry = root / "webscout-real-1"

@@ -1,12 +1,12 @@
 """Tests for `yuma scratch` (idle Claude Code sessions) and `yuma caches` (package-manager caches).
 All run in isolated temp dirs; nothing touches real user data or runs a real package manager."""
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
+from links import make_dir_link
 from typer.testing import CliRunner
 
 from yuma import devcache, scratch
@@ -98,9 +98,8 @@ def test_scratch_does_not_follow_junction_inside_session(claude_tmp, tmp_path):
     session = claude_tmp / "D--proj-b" / S1
     _mk(session / "f.tmp")
     link = session / "link"
-    proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True, text=True)
-    if proc.returncode != 0:
-        pytest.skip(f"cannot create junction: {proc.stderr}")
+    if not make_dir_link(link, outside):
+        pytest.skip("cannot create a directory link")
     # A fresh junction counts as activity and its own mtime cannot be set here, so use age 0.
     result = CliRunner().invoke(app, ["scratch", "--execute", "--yes", "--min-age-days", "0"])
     assert result.exit_code == 0, result.output

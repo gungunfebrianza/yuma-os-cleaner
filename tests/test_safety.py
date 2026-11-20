@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 import pytest
-from links import make_dir_link
+from fsutil import make_dir_link
 
 from yuma.cleaner import clean_target, is_excluded
 from yuma.quarantine import Quarantine, restore

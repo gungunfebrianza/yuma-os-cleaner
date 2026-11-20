@@ -6,7 +6,7 @@ import sys
 import time
 
 import pytest
-from links import make_dir_link
+from fsutil import make_dir_link
 from typer.testing import CliRunner
 
 from yuma.analyze import analyze

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
-from links import make_dir_link
+from fsutil import held, make_dir_link
 from typer.testing import CliRunner
 
 from yuma import cleaner
@@ -110,7 +110,7 @@ def test_prune_also_after_quarantine(root, tmp_path):
 def test_locked_file_reported_with_name_and_reason(root):
     locked = _mk(root / "locked.dat", "y" * 100)
     _mk(root / "free.dat", "z")
-    with open(locked, "rb"):  # Python opens without FILE_SHARE_DELETE
+    with held(locked):
         res = clean_target(_target(), 7, dry_run=False, workers=1)
     assert locked.exists()
     assert res.skipped_locked == 1 and res.locked_bytes == 100
@@ -123,12 +123,8 @@ def test_locked_file_reported_with_name_and_reason(root):
 def test_locked_top_keeps_only_biggest(root, monkeypatch):
     monkeypatch.setattr(cleaner, "LOCKED_KEEP", 2)
     files = [_mk(root / f"f{i}.dat", "a" * (10 * (i + 1))) for i in range(4)]
-    handles = [open(f, "rb") for f in files]
-    try:
+    with held(*files):
         res = clean_target(_target(), 7, dry_run=False, workers=1)
-    finally:
-        for h in handles:
-            h.close()
     assert res.skipped_locked == 4
     assert [i["size"] for i in res.locked_top] == [40, 30]
 
@@ -147,7 +143,7 @@ def test_gap_accounts_for_every_byte(root):
     locked = _mk(root / "locked.dat", "y" * 50)
     _mk(root / "ok.dat", "z" * 30)
     scan = clean_target(_target(), 7, dry_run=True)
-    with open(locked, "rb"):
+    with held(locked):
         real = clean_target(_target(), 7, dry_run=False, workers=1)
     assert scan.bytes_expected == real.bytes_expected == 80
     assert real.bytes_freed == 30
@@ -244,7 +240,7 @@ def test_confirm_prompt_shows_numbers_and_abort_keeps_files(cli_env):
 def test_confirm_yes_deletes_and_reports_gap_and_locked(cli_env):
     _mk(cli_env / "gone.tmp", "1")
     locked = _mk(cli_env / "held.tmp", "22")
-    with open(locked, "rb"):
+    with held(locked):
         result = CliRunner().invoke(app, ["clean", "--execute", "--target", "temp", "--workers", "1"], input="y\n")
     assert not (cli_env / "gone.tmp").exists()
     assert locked.exists()

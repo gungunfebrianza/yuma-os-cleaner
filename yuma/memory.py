@@ -14,9 +14,13 @@ Finding kinds:
 """
 import os
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+
+_CMDLINE_LOCK = threading.Lock()
+_CMDLINE_CACHE: dict[tuple[int, float], list[str]] = {}
 
 MB = 1024**2
 GB = 1024**3
@@ -119,12 +123,28 @@ def sample_processes() -> list[ProcMem]:
         out.append(ProcMem(i["pid"], i.get("name") or "?", int(mi.rss), int(getattr(mi, "private", 0) or 0),
                            i.get("create_time") or 0.0))
     counts: dict[str, int] = {}
+    live_keys: set[tuple[int, float]] = set()
     for p in out:
         counts[p.name.lower()] = counts.get(p.name.lower(), 0) + 1
+        live_keys.add((p.pid, p.create_time))
+    with _CMDLINE_LOCK:
+        # Evict exited processes so the cache never leaks memory across weeks of sampling.
+        stale = [k for k in _CMDLINE_CACHE if k not in live_keys]
+        for k in stale:
+            del _CMDLINE_CACHE[k]
     for p in out:  # command lines are slow to read, so only for multi-process apps (browsers, Electron)
         if counts[p.name.lower()] >= CMDLINE_MIN_COUNT and p.name.lower() not in SYSTEM_NAMES:
+            key = (p.pid, p.create_time)
+            with _CMDLINE_LOCK:
+                cached = _CMDLINE_CACHE.get(key)
+            if cached is not None:
+                p.cmdline = cached
+                continue
             try:
-                p.cmdline = psutil.Process(p.pid).cmdline()
+                cmd = psutil.Process(p.pid).cmdline()
+                p.cmdline = cmd
+                with _CMDLINE_LOCK:
+                    _CMDLINE_CACHE[key] = cmd
             except Exception:  # noqa: BLE001 - gone or denied
                 pass
     return out
@@ -134,28 +154,9 @@ def perf_info() -> dict:
     """Commit charge and kernel pools (bytes) from GetPerformanceInfo. Empty off Windows."""
     if sys.platform != "win32":
         return {}
-    import ctypes
-    from ctypes import wintypes
+    from yuma._win32 import performance_info
 
-    class PERF(ctypes.Structure):
-        _fields_ = [("cb", wintypes.DWORD), ("CommitTotal", ctypes.c_size_t), ("CommitLimit", ctypes.c_size_t),
-                    ("CommitPeak", ctypes.c_size_t), ("PhysicalTotal", ctypes.c_size_t),
-                    ("PhysicalAvailable", ctypes.c_size_t), ("SystemCache", ctypes.c_size_t),
-                    ("KernelTotal", ctypes.c_size_t), ("KernelPaged", ctypes.c_size_t),
-                    ("KernelNonpaged", ctypes.c_size_t), ("PageSize", ctypes.c_size_t),
-                    ("HandleCount", wintypes.DWORD), ("ProcessCount", wintypes.DWORD),
-                    ("ThreadCount", wintypes.DWORD)]
-
-    pi = PERF()
-    pi.cb = ctypes.sizeof(pi)
-    try:
-        if not ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb):
-            return {}
-    except (OSError, AttributeError):
-        return {}
-    ps = pi.PageSize
-    return {"commit_total": pi.CommitTotal * ps, "commit_limit": pi.CommitLimit * ps,
-            "nonpaged": pi.KernelNonpaged * ps, "paged": pi.KernelPaged * ps}
+    return performance_info()
 
 
 def sample_system() -> SysMem:
@@ -175,10 +176,10 @@ def service_map() -> dict[int, list[str]]:
     try:
         for s in psutil.win_service_iter():
             try:
-                d = s.as_dict()
+                d = s.as_dict(attrs=["status", "pid", "display_name", "name"])
             except Exception:  # noqa: BLE001 - one broken service must not hide the rest
                 continue
-            if d.get("pid"):
+            if d.get("status") == "running" and d.get("pid"):
                 out.setdefault(d["pid"], []).append(d.get("display_name") or d.get("name") or "?")
     except Exception:  # noqa: BLE001
         return {}
@@ -314,6 +315,12 @@ def ram_by_exe(items: list, all_groups: dict[str, tuple[str, int, int]]) -> dict
     return out
 
 
+def _accounted_ram(procs: list[ProcMem]) -> int:
+    """Additive per-process RAM without double-counting shared working set pages across processes.
+    Falls back to rss when private bytes are unavailable (e.g. synthetic test ProcMem objects)."""
+    return sum((min(p.rss, p.private) if p.private > 0 else p.rss) for p in procs)
+
+
 @dataclass
 class MemTracker:
     """Rolling history of group sizes and system pressure. One writer; `latest` is the last view."""
@@ -330,21 +337,48 @@ class MemTracker:
         self._hist = deque(maxlen=self.keep)
         self._sys = deque(maxlen=self.sys_keep)
 
+    def _build_series(self) -> tuple[dict[str, list[tuple[float, int]]], dict[str, list[tuple[float, int]]]]:
+        """Single pass over _hist returning (present_series, zero_filled_series) for all tracked names."""
+        present: dict[str, list[tuple[float, int]]] = {}
+        for t, d in self._hist:
+            for k, v in d.items():
+                present.setdefault(k, []).append((t, v))
+        if not present:
+            return {}, {}
+        zeroed: dict[str, list[tuple[float, int]]] = {k: [] for k in present}
+        for t, d in self._hist:
+            for k, lst in zeroed.items():
+                lst.append((t, d.get(k, 0)))
+        return present, zeroed
+
     def add(self, ts: float, procs: list[ProcMem], system: SysMem, services: dict | None = None,
             baseline: dict | None = None, startup_items: list | None = None) -> dict:
         groups = group_procs(procs)
         self._hist.append((ts, {g.name.lower(): g.rss for g in groups if g.rss >= MIN_TRACK_BYTES}))
-        self._names.update({g.name.lower(): g.name for g in groups})
         self.all_groups = {g.name.lower(): (g.name, g.count, g.rss) for g in groups}
+        self._names.update({g.name.lower(): g.name for g in groups})
+        present_series, zero_series = self._build_series()
+        # Prune _names for vanished apps no longer in history or current snapshot (prevents unbounded growth).
+        active_keys = set(self.all_groups) | set(present_series)
+        if len(self._names) > len(active_keys):
+            self._names = {k: v for k, v in self._names.items() if k in active_keys}
         self._sys.append((ts, system.percent, system.used))
-        leaks = {lk.name: lk for lk in self.leaks()}
-        spikes = {sp.name: sp for sp in self.spikes()}
+        found_leaks = sorted(
+            (lk for n, s in present_series.items() if (lk := leak_check(n, s))),
+            key=lambda x: -x.rate_per_h,
+        )
+        found_spikes = sorted(
+            (sp for n, s in zero_series.items() if (sp := spike_check(n, s))),
+            key=lambda x: -(x.now - x.before),
+        )
+        leaks = {lk.name: lk for lk in found_leaks}
+        spikes = {sp.name: sp for sp in found_spikes}
         roles = roles_by_app(procs)
         rows = []
         for g in groups[: self.top]:
-            series = self.series(g.name)
-            rate = slope_per_hour(series) if len(series) >= 6 and series[-1][0] - series[0][0] >= 120 else None
             key = g.name.lower()
+            series = present_series.get(key, [])
+            rate = slope_per_hour(series) if len(series) >= 6 and series[-1][0] - series[0][0] >= 120 else None
             rows.append({"name": g.name, "count": g.count, "rss": g.rss, "private": g.private,
                          "share": round(g.rss / system.total * 100, 1) if system.total else 0.0,
                          "per_hour": None if rate is None else int(rate), "system": g.system,
@@ -354,8 +388,8 @@ class MemTracker:
         proc_rows = [{"pid": p.pid, "name": p.name, "rss": p.rss, "private": p.private,
                       "services": svc.get(p.pid, [])[:4], "age_s": int(ts - p.create_time) if p.create_time else None}
                      for p in sorted(procs, key=lambda p: -p.rss)[:10]]
-        accounted = sum(p.rss for p in procs)
-        unowned = system.used - accounted
+        accounted = _accounted_ram(procs)
+        unowned = max(0, system.used - accounted)
         view = {
             "ts": ts, "total": system.total, "available": system.available, "used": system.used,
             "percent": system.percent, "swap_used": system.swap_used, "swap_total": system.swap_total,
@@ -382,13 +416,13 @@ class MemTracker:
         return [(t, d.get(key, 0)) for t, d in self._hist]
 
     def leaks(self) -> list[Leak]:
-        names = {n for _, d in self._hist for n in d}
-        found = [lk for n in names if (lk := leak_check(n, self.series(n)))]
+        present, _ = self._build_series()
+        found = [lk for n, s in present.items() if (lk := leak_check(n, s))]
         return sorted(found, key=lambda lk: -lk.rate_per_h)
 
     def spikes(self) -> list[Spike]:
-        names = {n for _, d in self._hist for n in d}
-        found = [sp for n in names if (sp := spike_check(n, self.series_zero(n)))]
+        _, zeroed = self._build_series()
+        found = [sp for n, s in zeroed.items() if (sp := spike_check(n, s))]
         return sorted(found, key=lambda sp: -(sp.now - sp.before))
 
 
@@ -506,7 +540,7 @@ def baseline_for(store, procs: list[ProcMem], system: SysMem, now: float) -> dic
         return None
     base = store.mem_boot_get(boot)
     if base is None:
-        unowned = system.used - sum(p.rss for p in procs)
+        unowned = max(0, system.used - _accounted_ram(procs))
         store.mem_boot_set(boot, now, system.used, unowned, system.nonpaged, system.paged, system.commit_total)
         base = store.mem_boot_get(boot)
     return base

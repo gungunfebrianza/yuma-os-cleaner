@@ -122,11 +122,30 @@ def users_many(items: list[tuple[str, list[str]]], procs: list[Proc] | None) -> 
     whatever it is asked, so a batch of folders is asked together, and split in half only when
     someone holds one of its files: thousands of idle folders cost a handful of questions."""
     found: list[dict[int, str]] = [{} for _ in items]
-    for i, (folder, _files) in enumerate(items):
-        f = _norm(folder)
-        for p in procs or []:
-            if (p.cwd and _inside(p.cwd, f)) or any(_inside(a, f) for a in p.args):
-                found[i][p.pid] = p.name
+    if procs and items:
+        sep = os.sep
+        folder_map: dict[str, list[int]] = {}
+        depths: set[int] = set()
+        for i, (folder, _files) in enumerate(items):
+            f = _norm(folder)
+            folder_map.setdefault(f, []).append(i)
+            depths.add(f.count(sep))
+        sorted_depths = sorted(depths)
+        for p in procs:
+            candidates = ([p.cwd] if p.cwd else []) + list(p.args)
+            for cand in candidates:
+                parts = cand.split(sep)
+                nparts = len(parts)
+                for d in sorted_depths:
+                    if nparts <= d:
+                        break
+                    pref = sep.join(parts[: d + 1])
+                    if not pref and cand.startswith(sep):
+                        pref = sep
+                    idxs = folder_map.get(pref)
+                    if idxs:
+                        for idx in idxs:
+                            found[idx][p.pid] = p.name
     me = os.getpid()
 
     def ask(idx: list[int]) -> None:

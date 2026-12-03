@@ -60,8 +60,13 @@ def _pythonw() -> str:
 
 
 def _schtasks(args: list[str]) -> tuple[bool, str]:
-    r = subprocess.run(["schtasks", *args], capture_output=True, text=True)
-    return r.returncode == 0, (r.stdout + r.stderr).strip()
+    kw = {"creationflags": 0x08000000} if IS_WINDOWS else {}
+    try:
+        r = subprocess.run(["schtasks", *args], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, **kw)
+        return r.returncode == 0, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
 
 
 def _quarantine_entry(path: str, roots: list[str], store: Store) -> str:
@@ -101,7 +106,8 @@ def register(app: typer.Typer, console: Console) -> None:
         with console.status("Snapshotting temp..."):
             snap = take_snapshot(full=full)
         if save:
-            Store().add_snapshot(snap)
+            with Store() as store:
+                store.add_snapshot(snap)
         table = Table(title=f"temp by family ({'full' if full else 'quick'}, {time.time() - t0:.0f}s)")
         for col, right in (("Family", False), ("Entries", True), ("Files", True), ("Size", True), ("Newest", False)):
             table.add_column(col, justify="right" if right else "left")
@@ -154,47 +160,53 @@ def register(app: typer.Typer, console: Console) -> None:
             console.print("Stop everything with `yuma pause`, remove with `yuma watch --uninstall`.")
             return
 
-        store = Store()
+        from yuma.fsio import ProcessLock
+        from yuma.paths import state_dir
 
-        def run_tick():
-            from yuma.startup_ops import scan_with_history
-            rep = tick(pol, store, dry_run=dry_run, force=now, logon=logon,
-                       notify=toast if notify else None,
-                       startup_fn=(lambda st: scan_with_history(st, track=not dry_run,
-                                                                unused_days=pol.startup_unused_days))
-                       if IS_WINDOWS else None,
-                       caches=list(CACHES.values()), hiber_fn=hibernate_status if IS_WINDOWS else None)
-            console.print(f"[dim]{datetime.now():%H:%M:%S}[/dim] {rep.snapshot.total_entries:,} entries, "
-                          f"{'full' if rep.snapshot.full else 'quick'}, trigger={rep.trigger}, "
-                          f"{len(rep.alerts)} alert(s), {len(rep.orphans)} orphan group(s), "
-                          f"{_hb(rep.actions.bytes_freed) if rep.actions else '0 B'} freed")
-            for a in rep.alerts:
-                console.print(f"  [yellow]{a.message}[/yellow]")
-            for m in rep.new_startup:
-                console.print(f"  [yellow]{m}[/yellow]")
-            for m in rep.extras:
-                console.print(f"  {m}")
-            for s in rep.skipped:
-                console.print(f"  [dim]{s}[/dim]")
-            if rep.actions:
-                for p in rep.actions.proposals:
-                    console.print(f"  [dim]{p.mode} {p.name}: {p.files} files, {_hb(p.bytes)} [{p.status}] "
-                                  f"{p.detail}[/dim]")
-        if once:
-            run_tick()
-            return
-        if not dry_run:
-            from yuma.bootperf import probe_in_background
-            probe_in_background()
-        wait = (interval or pol.interval_minutes) * 60
-        console.print(f"Watching every {wait // 60} min. Ctrl+C to stop. "
-                      f"{'PAUSED: observe only. ' if is_paused() else ''}")
-        try:
-            while True:
-                run_tick()
-                time.sleep(wait)
-        except KeyboardInterrupt:
-            console.print("Stopped.")
+        with ProcessLock(state_dir() / "watch.lock") as locked_ok:
+            if not locked_ok:
+                console.print("[dim]Another `yuma watch` instance is already running; skipping overlapping tick.[/dim]")
+                return
+            with Store() as store:
+                def run_tick():
+                    from yuma.startup_ops import scan_with_history
+                    rep = tick(pol, store, dry_run=dry_run, force=now, logon=logon,
+                               notify=toast if notify else None,
+                               startup_fn=(lambda st: scan_with_history(st, track=not dry_run,
+                                                                        unused_days=pol.startup_unused_days))
+                               if IS_WINDOWS else None,
+                               caches=list(CACHES.values()), hiber_fn=hibernate_status if IS_WINDOWS else None)
+                    console.print(f"[dim]{datetime.now():%H:%M:%S}[/dim] {rep.snapshot.total_entries:,} entries, "
+                                  f"{'full' if rep.snapshot.full else 'quick'}, trigger={rep.trigger}, "
+                                  f"{len(rep.alerts)} alert(s), {len(rep.orphans)} orphan group(s), "
+                                  f"{_hb(rep.actions.bytes_freed) if rep.actions else '0 B'} freed")
+                    for a in rep.alerts:
+                        console.print(f"  [yellow]{a.message}[/yellow]")
+                    for m in rep.new_startup:
+                        console.print(f"  [yellow]{m}[/yellow]")
+                    for m in rep.extras:
+                        console.print(f"  {m}")
+                    for s in rep.skipped:
+                        console.print(f"  [dim]{s}[/dim]")
+                    if rep.actions:
+                        for p in rep.actions.proposals:
+                            console.print(f"  [dim]{p.mode} {p.name}: {p.files} files, {_hb(p.bytes)} [{p.status}] "
+                                          f"{p.detail}[/dim]")
+                if once:
+                    run_tick()
+                    return
+                if not dry_run:
+                    from yuma.bootperf import probe_in_background
+                    probe_in_background()
+                wait = (interval or pol.interval_minutes) * 60
+                console.print(f"Watching every {wait // 60} min. Ctrl+C to stop. "
+                              f"{'PAUSED: observe only. ' if is_paused() else ''}")
+                try:
+                    while True:
+                        run_tick()
+                        time.sleep(wait)
+                except KeyboardInterrupt:
+                    console.print("Stopped.")
 
     @app.command("policy")
     def policy_cmd(
@@ -228,10 +240,10 @@ def register(app: typer.Typer, console: Console) -> None:
     ):
         """Attribute a family: when it started, how fast it grows, which processes hold it."""
         fam = family_of(family)
-        att = attribute(fam, temp_roots(), list_procs())
+        with console.status(f"Inspecting {fam}..."):
+            att = attribute(fam, temp_roots(), list_procs())
         if not att.entries:
-            console.print(f"[yellow]No entries of family {fam} in temp right now.[/yellow]")
-            raise typer.Exit(1)
+            out.fail(f"No entries of family {fam} in temp right now.")
         console.print(f"[bold]{fam}[/bold]: {att.entries:,} entries, first {_ts(att.first_created)}, "
                       f"latest {_ts(att.last_created)}")
         console.print("new per day: " + ", ".join(f"{d} {n}" for d, n in list(att.per_day.items())[-10:]))
@@ -240,8 +252,16 @@ def register(app: typer.Typer, console: Console) -> None:
             console.print(f"  {h}")
         if att.orphaned:
             console.print("[red]Orphaned: parent process is dead, nothing will clean these up.[/red]")
-        if prompt:
-            console.print("\n" + make_fix_prompt(att), markup=False, highlight=False)
+        fix_prompt = make_fix_prompt(att) if prompt else None
+        if fix_prompt:
+            console.print("\n" + fix_prompt, markup=False, highlight=False)
+        out.done(
+            f"why {fam}: {att.entries:,} entries, {len(att.holders)} holder(s)"
+            + (" (orphaned)" if att.orphaned else ""),
+            family=fam, entries=att.entries, first_created=att.first_created, last_created=att.last_created,
+            per_day=att.per_day, holders=att.holders, orphaned=att.orphaned,
+            **({"prompt": fix_prompt} if fix_prompt else {}),
+        )
 
     @app.command()
     def reap(
@@ -253,37 +273,48 @@ def register(app: typer.Typer, console: Console) -> None:
                                                           "(undo with `yuma restore`)"),
     ):
         """Find processes that hold temp dirs after their parent died. Kills only with --execute."""
+        if execute:
+            out.require_yes(yes, "kill orphan processes")
         pol = _policy(console)
         roots = temp_roots()
         grace_s = (pol.reap_grace_minutes if grace < 0 else grace) * 60
-        orphans = find_orphans(list_procs(), roots, time.time(), grace_s)
+        with console.status("Scanning processes for orphan groups..."):
+            orphans = find_orphans(list_procs(), roots, time.time(), grace_s)
         if not everything:
             orphans = [o for o in orphans if (r := pol.rule_for(o.name)) and r.reap != "off"]
         if not orphans:
             console.print("No orphan process groups.")
+            out.done("reap: no orphan process groups", orphans=[])
             return
+        rows = [{"name": o.name, "entry": o.entry_path, "count": len(o.procs), "age_h": round(o.age_s / 3600, 2),
+                 "pids": [p.pid for p in o.procs]} for o in orphans]
         for o in orphans:
             console.print(f"[bold]{o.name}[/bold]: {len(o.procs)} process(es), {o.age_s / 3600:.1f}h old")
             for p in o.procs[:4]:
                 console.print(f"  {describe(p)}")
         if not execute:
             console.print("[dim]Dry-run. Re-run with --execute to kill these groups.[/dim]")
+            out.done(f"reap: {len(orphans)} orphan group(s) found; dry-run", dry_run=True, orphans=rows)
             return
         if not yes and not out.confirm(f"Kill {sum(len(o.procs) for o in orphans)} process(es) in "
                                          f"{len(orphans)} group(s)?"):
             console.print("Aborted.")
             return
-        store = Store()
-        for o in orphans:
-            o.cpu_percent = group_cpu(o.procs)
-            if o.cpu_percent > pol.reap_max_cpu_percent:
-                console.print(f"[yellow]{o.name}: busy ({o.cpu_percent:.0f}% CPU), skipped[/yellow]")
-                continue
-            n = kill_group(o.procs)
-            store.add_event("reap", f"{o.name}: killed {n} process(es) (manual)", key=o.entry_path, family=o.name)
-            console.print(f"[green]{o.name}: killed {n}[/green]")
-            if clean and n:
-                console.print(_quarantine_entry(o.entry_path, roots, store))
+        killed_total = 0
+        with Store() as store:
+            for o in orphans:
+                o.cpu_percent = group_cpu(o.procs)
+                if o.cpu_percent > pol.reap_max_cpu_percent:
+                    console.print(f"[yellow]{o.name}: busy ({o.cpu_percent:.0f}% CPU), skipped[/yellow]")
+                    continue
+                n = kill_group(o.procs)
+                killed_total += n
+                store.add_event("reap", f"{o.name}: killed {n} process(es) (manual)", key=o.entry_path, family=o.name)
+                console.print(f"[green]{o.name}: killed {n}[/green]")
+                if clean and n:
+                    console.print(_quarantine_entry(o.entry_path, roots, store))
+        out.done(f"reap: killed {killed_total} process(es) across {len(orphans)} group(s)",
+                 dry_run=False, killed=killed_total, orphans=rows)
 
     @app.command("run")
     def run_cmd(
@@ -306,20 +337,21 @@ def register(app: typer.Typer, console: Console) -> None:
     @app.command()
     def forecast():
         """Predict when the disk fills, from snapshot history."""
-        store = Store()
-        snaps = store.snapshots(since=time.time() - 14 * 86400)
+        with Store() as store:
+            snaps = store.snapshots(since=time.time() - 14 * 86400)
         f = forecast_disk(snaps)
         if f is None:
             console.print("Not enough history yet (need 3+ snapshots over 1h+). Run `yuma watch`.")
             out.done("forecast: not enough history (run `yuma watch`)", free=None)
             return
         eta = f"full in about {f.days_to_full:.0f} days" if f.days_to_full is not None else "stable or growing"
-        console.print(f"Free {_hb(f.free_bytes)}; trend {_hb(f.bytes_per_day)}/day: {eta}")
+        conf = f" (fit R²={f.confidence:.2f})" if f.confidence is not None else ""
+        console.print(f"Free {_hb(f.free_bytes)}; trend {_hb(f.bytes_per_day)}/day: {eta}[dim]{conf}[/dim]")
         g = temp_growth_per_day(snaps)
         if g is not None:
             console.print(f"Temp itself grows {_hb(g)}/day (before cleaning effects)")
         out.done(f"forecast: free {_hb(f.free_bytes)}, {_hb(f.bytes_per_day)}/day, {eta}", free=f.free_bytes,
-                 per_day=int(f.bytes_per_day), days_to_full=f.days_to_full, temp_per_day=g)
+                 per_day=int(f.bytes_per_day), days_to_full=f.days_to_full, confidence=f.confidence, temp_per_day=g)
 
     @app.command()
     def digest(
@@ -327,11 +359,22 @@ def register(app: typer.Typer, console: Console) -> None:
         html_out: Path = typer.Option(None, "--html", help="Also write an HTML report to this path"),
     ):
         """Digest: freed, leaked, top offenders, fixed vs regressed."""
-        d = build_digest(Store(), days)
+        with console.status(f"Building {days}-day digest..."):
+            with Store() as store:
+                d = build_digest(store, days)
         console.print(render_text(d), markup=False, highlight=False)
         if html_out:
             html_out.write_text(render_html(d), encoding="utf-8")
             console.print(f"Wrote {html_out}")
+        out.done(
+            f"digest ({days}d): {_hb(d.freed_bytes)} freed, {d.reaped_groups} reaped, {d.alerts} alert(s), "
+            f"{len(d.offenders)} offender(s)",
+            days=d.days, snapshots=d.snapshots, freed_bytes=d.freed_bytes, reaped_groups=d.reaped_groups,
+            alerts=d.alerts,
+            offenders=[{"family": o.family, "inflow_entries": o.inflow_entries, "inflow_bytes": o.inflow_bytes,
+                        "now_entries": o.now_entries, "now_bytes": o.now_bytes, "trend": o.trend}
+                       for o in d.offenders[:20]],
+        )
 
     @app.command()
     def events(
@@ -340,13 +383,16 @@ def register(app: typer.Typer, console: Console) -> None:
         limit: int = typer.Option(40, "--limit"),
     ):
         """Log of alerts and automatic actions (including dry-run decisions)."""
-        rows = Store().events(since=time.time() - days * 86400, kind=kind, limit=limit)
+        with Store() as store:
+            rows = store.events(since=time.time() - days * 86400, kind=kind, limit=limit)
         if not rows:
             console.print("No events.")
+            out.done("events: none", events=[])
             return
         for e in rows:
             tag = " [dry-run]" if e["dry_run"] else ""
             console.print(f"{_ts(e['ts'])}  {e['kind']:<12}{tag} {e['message']}", markup=False, highlight=False)
+        out.done(f"events: {len(rows)} event(s) in last {days}d", events=rows)
 
     @app.command()
     def report(
@@ -369,10 +415,10 @@ def register(app: typer.Typer, console: Console) -> None:
             with console.status("Walking temp for treemap and age histogram..."):
                 analysis = analyze(roots, _load_excludes(None))
         orphans = find_orphans(list_procs(), roots, time.time(), pol.reap_grace_minutes * 60)
-        store = Store()
         with console.status("Building report..."):
-            data = collect_report(store, pol, days=days, analysis=analysis, orphans=orphans,
-                                  min_age_days=min_age_days)
+            with Store() as store:
+                data = collect_report(store, pol, days=days, analysis=analysis, orphans=orphans,
+                                      min_age_days=min_age_days)
         out.write_text(render_report(data), encoding="utf-8")
         console.print(f"Wrote {out.resolve()}  (health {data.health.score}/100, {data.health.grade})")
         if show:
@@ -385,14 +431,21 @@ def register(app: typer.Typer, console: Console) -> None:
 
         pol = _policy(console)
         now = time.time()
-        store = Store()
-        orphans = find_orphans(list_procs(), temp_roots(), now, pol.reap_grace_minutes * 60)
-        h = compute_health(pol, store.snapshots(since=now - 14 * 86400), len(orphans),
-                           store.runs(since=now - 14 * 86400), now)
+        with console.status("Computing health score..."):
+            orphans = find_orphans(list_procs(), temp_roots(), now, pol.reap_grace_minutes * 60)
+            with Store() as store:
+                h = compute_health(pol, store.snapshots(since=now - 14 * 86400), len(orphans),
+                                   store.runs(since=now - 14 * 86400), now)
         colour = {"good": "green", "fair": "yellow", "poor": "red"}[h.grade]
         console.print(f"Health [{colour}]{h.score}/100 ({h.grade})[/{colour}]  alert below {pol.health_min_score}")
         for p in h.parts:
             console.print(f"  {p.name:<13} -{p.penalty:>4.0f} / {p.max_penalty:<3} {p.detail}")
+        out.done(
+            f"health: {h.score}/100 ({h.grade})",
+            score=h.score, grade=h.grade, alert_below=pol.health_min_score,
+            parts=[{"name": p.name, "penalty": round(p.penalty, 1), "max": p.max_penalty, "detail": p.detail}
+                   for p in h.parts],
+        )
 
     @app.command()
     def locked(
@@ -402,28 +455,37 @@ def register(app: typer.Typer, console: Console) -> None:
         """Files the last cleans could not remove, with the process holding each, plus orphan groups."""
         from yuma.owners import owners_of
 
-        store = Store()
-        seen, rows = set(), []
-        for r in reversed(store.runs(since=time.time() - days * 86400)):
-            for item in r["locked_top"]:
-                if item["path"] not in seen and len(rows) < limit:
-                    seen.add(item["path"])
-                    rows.append(item)
-        if rows:
+        with console.status("Checking recent locked files and orphan processes..."):
+            with Store() as store:
+                seen, rows = set(), []
+                for r in reversed(store.runs(since=time.time() - days * 86400)):
+                    for item in r["locked_top"]:
+                        if item["path"] not in seen and len(rows) < limit:
+                            seen.add(item["path"])
+                            rows.append(item)
+            resolved = []
+            for item in rows:
+                owners = [f"{n} ({p})" for p, n in owners_of(item["path"])]
+                resolved.append({**item, "owners": owners, "who": ", ".join(owners) or item["reason"]})
+            orphans = find_orphans(list_procs(), temp_roots(), time.time(), 0)
+        if resolved:
             table = Table(title="locked files from recent cleans")
             table.add_column("File", overflow="fold")
             table.add_column("Size", justify="right")
             table.add_column("Held by")
-            for item in rows:
-                who = ", ".join(f"{n} ({p})" for p, n in owners_of(item["path"])) or item["reason"]
-                table.add_row(item["path"], _hb(item["size"]), who)
+            for item in resolved:
+                table.add_row(item["path"], _hb(item["size"]), item["who"])
             console.print(table)
         else:
             console.print("No locked files recorded in recent cleans.")
-        orphans = find_orphans(list_procs(), temp_roots(), time.time(), 0)
         for o in orphans:
             console.print(f"[red]orphan[/red] {o.name}: {len(o.procs)} process(es), {o.age_s / 3600:.1f}h old. "
                           f"Fix: yuma reap --execute --clean --all")
+        out.done(
+            f"locked: {len(resolved)} file(s), {len(orphans)} orphan group(s)",
+            locked=resolved,
+            orphans=[{"name": o.name, "count": len(o.procs), "age_h": round(o.age_s / 3600, 2)} for o in orphans],
+        )
 
     @app.command("mem")
     def mem_cmd(
@@ -439,27 +501,28 @@ def register(app: typer.Typer, console: Console) -> None:
                                  sample_system, service_map)
 
         tracker = MemTracker(top=top)
-        services = service_map()
-        items = None
-        try:
-            from yuma.startup import WinBackend, scan
-            items = scan(WinBackend(), deep=False)
-        except Exception:  # noqa: BLE001 - the startup join is a bonus, never a reason to fail
-            pass
-        store = Store()
-        try:
-            def sample(ts):
-                procs, system = sample_processes(), sample_system()
-                base = baseline_for(store, procs, system, ts)
-                return procs, tracker.add(ts, procs, system, services, baseline=base, startup_items=items)
+        with console.status("Sampling memory, services and processes..."):
+            services = service_map()
+            items = None
+            try:
+                from yuma.startup import WinBackend, scan
+                items = scan(WinBackend(), deep=False)
+            except Exception:  # noqa: BLE001 - the startup join is a bonus, never a reason to fail
+                pass
+            with Store() as store:
+                def sample(ts):
+                    procs, system = sample_processes(), sample_system()
+                    base = baseline_for(store, procs, system, ts)
+                    return procs, tracker.add(ts, procs, system, services, baseline=base, startup_items=items)
 
-            _procs, view = sample(time.time() - watch)
-            if watch:
-                with console.status(f"Sampling again in {watch}s to measure growth..."):
-                    time.sleep(watch)
-                _procs, view = sample(time.time())
-        finally:
-            store.close()
+                _procs, view = sample(time.time() - watch)
+        if watch:
+            with console.status(f"Sampling again in {watch}s to measure growth..."):
+                time.sleep(watch)
+                with Store() as store:
+                    procs, system = sample_processes(), sample_system()
+                    base = baseline_for(store, procs, system, time.time())
+                    view = tracker.add(time.time(), procs, system, services, baseline=base, startup_items=items)
         view["advice"] = advise(view)
         gb = 1024 ** 3
         commit = (f", commit {view['commit_total'] / gb:.1f} of {view['commit_limit'] / gb:.1f} GB"
@@ -509,17 +572,21 @@ def register(app: typer.Typer, console: Console) -> None:
             elif plan["targets"]:
                 if not yes and not out.confirm("Close these apps now? Unsaved work in them is lost."):
                     raise typer.Exit(1)
-                st = Store()
-                try:
+                with Store() as st:
                     for tg in plan["targets"]:
                         n = kill_group([ProcInfo(q.pid, 0, q.create_time, q.name) for q in tg["procs"]])
                         st.add_event("mem-free", f"closed {tg['name']}: {n} of {tg['count']} process(es), "
                                                  f"{tg['rss'] // MB} MB", key=tg["name"].lower(), family=tg["name"])
                         console.print(f"closed {tg['name']}: {n} process(es)")
-                finally:
-                    st.close()
         elif not watch:
             console.print("[dim]Add --watch 30 to measure which app is growing, --free <exe> to close one.[/dim]")
+        out.done(
+            f"mem: {view['percent']:.0f}% used ({view['used'] / gb:.1f} / {view['total'] / gb:.1f} GB), "
+            f"{view['proc_count']} processes",
+            percent=view["percent"], used=view["used"], total=view["total"], proc_count=view["proc_count"],
+            groups=view["groups"], procs=view["procs"], leaks=view["leaks"], spikes=view["spikes"],
+            advice=view["advice"],
+        )
 
     @app.command()
     def serve(
@@ -584,3 +651,27 @@ def register(app: typer.Typer, console: Console) -> None:
     def resume_cmd():
         """Lift the kill switch."""
         console.print("Resumed." if resume() else "Was not paused.")
+
+    @app.command("doctor")
+    def doctor_cmd():
+        """Self-check: DB integrity & WAL size, quarantine, stale sandboxes, policy, kill switch, elevation."""
+        from yuma.doctor import run_doctor
+
+        with console.status("Running yuma self-diagnostics..."):
+            checks = run_doctor()
+        styles = {"ok": "green", "warn": "yellow", "bad": "red"}
+        t = Table(title="yuma doctor")
+        t.add_column("Check")
+        t.add_column("Status")
+        t.add_column("Detail", overflow="fold")
+        for c in checks:
+            st = styles.get(c.status, "")
+            t.add_row(c.name, f"[{st}]{c.status}[/{st}]", c.detail)
+        console.print(t)
+        bad = [c for c in checks if c.status == "bad"]
+        warns = [c for c in checks if c.status == "warn"]
+        summary = (f"doctor: {len(checks)} checks, {len(bad)} failed, {len(warns)} warning(s)"
+                   if bad or warns else f"doctor: all {len(checks)} checks ok")
+        out.done(summary, checks=[c.to_dict() for c in checks], failed=len(bad), warnings=len(warns))
+        if bad:
+            raise typer.Exit(1)

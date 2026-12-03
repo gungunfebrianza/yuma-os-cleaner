@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 
 from yuma.audit import AuditLogger
-from yuma.cleaner import clean_target, _remove_one
+from yuma.cleaner import CleanPlan, clean_target, _remove_one
 from yuma.policy import Policy
 from yuma.procs import ProcInfo
 from yuma.quarantine import Quarantine, purge
@@ -75,10 +75,12 @@ def apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_r
         is_dir = statmod.S_ISDIR(st.st_mode)
         mode = "suggest" if only_suggest and rule.level() >= 2 else rule.mode
 
-        # size what is eligible, without touching anything
+        # size what is eligible once and reuse the collected plan if we execute (no double walk)
+        plan: CleanPlan | None = None
         if is_dir:
+            plan = CleanPlan()
             pre = clean_target(Target("policy", [path], "", literal=True), min_age_days=age, dry_run=True,
-                               walk_threads=1)
+                               walk_threads=4, collect_plan=plan)
             files, size = pre.deleted, pre.bytes_freed
         else:
             files, size = (1, st.st_size) if _eligible_file(path, st, age, now) else (0, 0)
@@ -109,7 +111,8 @@ def apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_r
                 report.quarantine_run = q.run_id
         if is_dir:
             res = clean_target(Target("policy", [path], "", literal=True), min_age_days=age, dry_run=False,
-                               audit_logger=audit, quarantine=q if mode == "quarantine" else None, walk_threads=4)
+                               audit_logger=audit, quarantine=q if mode == "quarantine" else None,
+                               walk_threads=4, plan=plan)
             freed, n = res.bytes_freed, res.deleted
             report.scanned += res.scanned
             report.locked += res.skipped_locked
@@ -133,12 +136,16 @@ def apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_r
 
     if audit:
         audit.flush()
-    if store is not None and record:
-        for p in report.proposals:
-            store.add_event(
-                "action" if p.status == "done" else "proposal",
-                f"{p.mode} {p.name}: {p.files} files, {p.bytes} bytes [{p.status}] {p.detail}".strip(),
-                family=p.name, dry_run=dry_run,
-                data={"mode": p.mode, "files": p.files, "bytes": p.bytes, "status": p.status,
-                      "quarantine_run": report.quarantine_run})
+    if store is not None and record and report.proposals:
+        store.add_events([
+            {
+                "kind": "action" if p.status == "done" else "proposal",
+                "message": f"{p.mode} {p.name}: {p.files} files, {p.bytes} bytes [{p.status}] {p.detail}".strip(),
+                "family": p.name,
+                "dry_run": dry_run,
+                "data": {"mode": p.mode, "files": p.files, "bytes": p.bytes, "status": p.status,
+                         "quarantine_run": report.quarantine_run},
+            }
+            for p in report.proposals
+        ])
     return report

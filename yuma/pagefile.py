@@ -8,7 +8,7 @@ import string
 import subprocess
 from dataclasses import dataclass, field
 
-from yuma.platforms import IS_MAC
+from yuma.platforms import IS_MAC, logical_drives
 
 MIN_SUGGEST = 4 * 1024**3
 MAC_VM_DIR = "/private/var/vm"
@@ -74,10 +74,7 @@ def _sys_files(names=("pagefile.sys",)) -> list[tuple[str, int]]:
         except OSError:
             pass
         return out
-    for letter in string.ascii_uppercase:
-        root = f"{letter}:\\"
-        if not os.path.isdir(root):
-            continue
+    for root in logical_drives(fixed_only=True):
         try:
             with os.scandir(root) as it:
                 for e in it:

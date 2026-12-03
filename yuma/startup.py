@@ -76,6 +76,73 @@ class StartupItem:
 # ---------------------------------------------------------------------------------------------
 # Backend: the only code that touches the machine
 # ---------------------------------------------------------------------------------------------
+def _parse_lnk_binary(path: str) -> str | None:
+    """Thread-safe pure-Python MS-SHLLINK (.lnk) target + arguments reader (zero COM overhead)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(65536)
+    except OSError:
+        return None
+    if len(data) < 76 or struct.unpack_from("<I", data, 0)[0] != 0x4C:
+        return None
+    flags = struct.unpack_from("<I", data, 20)[0]
+    has_idlist = bool(flags & 0x01)
+    has_linkinfo = bool(flags & 0x02)
+    has_name = bool(flags & 0x04)
+    has_relpath = bool(flags & 0x08)
+    has_workdir = bool(flags & 0x10)
+    has_args = bool(flags & 0x20)
+    is_unicode = bool(flags & 0x80)
+    pos = 76
+    if has_idlist:
+        if pos + 2 > len(data):
+            return None
+        pos += 2 + struct.unpack_from("<H", data, pos)[0]
+    target = ""
+    if has_linkinfo:
+        if pos + 28 > len(data):
+            return None
+        li_size, li_hdr, li_flags = struct.unpack_from("<III", data, pos)
+        if li_flags & 0x01:  # VolumeIDAndLocalBasePath
+            if li_hdr >= 36 and pos + 36 <= len(data):
+                uoff = struct.unpack_from("<I", data, pos + 28)[0]
+                if uoff and pos + uoff < pos + li_size <= len(data):
+                    raw = data[pos + uoff: pos + li_size]
+                    end = raw.find(b"\x00\x00")
+                    if end >= 0:
+                        end += end % 2
+                        target = raw[:end].decode("utf-16-le", errors="ignore")
+            if not target:
+                off = struct.unpack_from("<I", data, pos + 16)[0]
+                if off and pos + off < pos + li_size <= len(data):
+                    raw = data[pos + off: pos + li_size]
+                    end = raw.find(b"\x00")
+                    if end > 0:
+                        target = raw[:end].decode("mbcs" if sys.platform == "win32" else "latin-1", errors="ignore")
+        pos += li_size
+
+    def _read_str(p: int) -> tuple[str, int]:
+        if p + 2 > len(data):
+            return "", len(data)
+        cnt = struct.unpack_from("<H", data, p)[0]
+        p += 2
+        if is_unicode:
+            end = p + cnt * 2
+            return data[p:end].decode("utf-16-le", errors="ignore"), end
+        end = p + cnt
+        return data[p:end].decode("mbcs" if sys.platform == "win32" else "latin-1", errors="ignore"), end
+
+    args = ""
+    for present, is_arg in ((has_name, False), (has_relpath, False), (has_workdir, False), (has_args, True)):
+        if present:
+            val, pos = _read_str(pos)
+            if is_arg:
+                args = val
+    if not target:
+        return None
+    return f'"{target}" {args}'.strip()
+
+
 class WinBackend:
     """Real Windows access. Reads are cheap; every write goes through reg_set, sc or powershell."""
 
@@ -158,12 +225,28 @@ class WinBackend:
 
     def resolve_lnk(self, path: str) -> str:
         """Target and arguments of a .lnk shortcut, or the shortcut path when it cannot be read."""
+        parsed = _parse_lnk_binary(path)
+        if parsed:
+            return parsed
+        coinit = False
+        try:
+            import pythoncom  # type: ignore[import-not-found]
+            pythoncom.CoInitialize()
+            coinit = True
+        except Exception:  # noqa: BLE001
+            pass
         try:
             import win32com.client  # type: ignore[import-not-found]
             sh = win32com.client.Dispatch("WScript.Shell").CreateShortCut(path)
             return f'"{sh.TargetPath}" {sh.Arguments}'.strip() if sh.TargetPath else path
         except Exception:  # noqa: BLE001 - COM can fail in many ways; the path is a fine fallback
             return path
+        finally:
+            if coinit:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def powershell(self, script: str, env: dict | None = None, timeout: float = 90) -> str:
         script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script
@@ -181,20 +264,39 @@ class WinBackend:
 
     def services(self) -> list[dict]:
         import psutil
+        import winreg
+
         out = []
         for svc in psutil.win_service_iter():
             try:
-                info = svc.as_dict()
+                info = svc.as_dict(attrs=["name", "display_name", "binpath", "status", "username"])
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue
             path = rf"SYSTEM\CurrentControlSet\Services\{info['name']}"
-            start = self.reg_value(HKLM, path, "Start")
-            stype = self.reg_value(HKLM, path, "Type") or 0
+            start = None
+            stype = 0
+            delayed = False
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ) as key:
+                    try:
+                        start = winreg.QueryValueEx(key, "Start")[0]
+                    except OSError:
+                        pass
+                    try:
+                        stype = winreg.QueryValueEx(key, "Type")[0] or 0
+                    except OSError:
+                        pass
+                    try:
+                        delayed = bool(winreg.QueryValueEx(key, "DelayedAutostart")[0])
+                    except OSError:
+                        pass
+            except OSError:
+                continue
             if start is None or not (stype & 0x30):  # not a user-mode service
                 continue
             out.append({"name": info["name"], "display": info.get("display_name") or "",
                         "binpath": info.get("binpath") or "", "start": int(start),
-                        "delayed": bool(self.reg_value(HKLM, path, "DelayedAutostart")),
+                        "delayed": delayed,
                         "status": info.get("status") or "", "user": info.get("username") or ""})
         return out
 
@@ -449,7 +551,9 @@ def signatures(b, paths: list[str]) -> dict[str, dict]:
                 out[low] = cache[low] = {"status": r.get("Status") or "", "publisher": _publisher(r.get("Subject") or ""),
                                          "stamp": stamps[low]}
     try:
-        cache_file.write_text(json.dumps(cache), encoding="utf-8")
+        from yuma.fsio import atomic_write_text
+
+        atomic_write_text(cache_file, json.dumps(cache))
     except OSError:
         pass
     return out
@@ -568,7 +672,7 @@ def enrich(items: list[StartupItem], b, *, sigs: dict | None = None, degr: dict 
 
 
 def scan(b=None, *, include_system: bool = False, yuma_touched: set[str] | None = None, deep: bool = True,
-         measured: dict | None = None) -> list[StartupItem]:
+         measured: dict | None = None, procs: dict | None = None) -> list[StartupItem]:
     """Every startup item, enriched. deep=False skips the slow lookups (signatures, boot log).
     `measured` is {lowercase exe path: {cpu_s, io_mb}} from yuma's own boot probe."""
     b = b or WinBackend()
@@ -580,10 +684,11 @@ def scan(b=None, *, include_system: bool = False, yuma_touched: set[str] | None 
         except Exception:  # noqa: BLE001 - one broken source (no admin, no PowerShell) must not hide the rest
             continue
     if deep:
-        try:
-            procs = running_stats()
-        except Exception:  # noqa: BLE001
-            procs = {}
+        if procs is None:
+            try:
+                procs = running_stats()
+            except Exception:  # noqa: BLE001
+                procs = {}
         enrich(items, b, degr=boot_degradation(b), procs=procs, measured=measured)
     else:
         enrich(items, b, sigs={}, degr={}, procs={})

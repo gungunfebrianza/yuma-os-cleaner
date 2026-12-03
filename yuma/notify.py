@@ -20,11 +20,22 @@ _OSASCRIPT = ["-e", "on run argv", "-e", "display notification (item 2 of argv) 
               "-e", "end run"]
 
 
+def _clip(text: str, limit: int) -> str:
+    """Truncate cleanly at a word boundary instead of slicing mid-word."""
+    text = " ".join(str(text).split())
+    if len(text) <= limit:
+        return text
+    cut = text[: max(1, limit - 1)].rsplit(" ", 1)[0]
+    if len(cut) < limit // 2:
+        cut = text[: max(1, limit - 1)]
+    return cut.rstrip(" ,;:") + "…"
+
+
 def mac_notification(title: str, body: str) -> bool:
     """Notification Center banner. Title and body go in as arguments, never into the script text."""
     try:
-        r = subprocess.run(["osascript", *_OSASCRIPT, title[:100], body[:250]], capture_output=True, timeout=20,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run(["osascript", *_OSASCRIPT, _clip(title, 100), _clip(body, 250)],
+                           capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -40,9 +51,20 @@ def toast(title: str, body: str) -> bool:
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS],
-            env=dict(os.environ, YUMA_TITLE=title[:100], YUMA_BODY=body[:250]),
+            env=dict(os.environ, YUMA_TITLE=_clip(title, 100), YUMA_BODY=_clip(body, 250)),
             capture_output=True, timeout=20, creationflags=0x08000000,  # CREATE_NO_WINDOW
         )
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def toast_many(items: list[tuple[str, str]], sender=toast) -> bool:
+    """Coalesce multiple notifications from a single tick into one toast to avoid alert storms."""
+    if not items:
+        return False
+    if len(items) == 1:
+        return bool(sender(items[0][0], items[0][1]))
+    title = f"yuma: {len(items)} alerts"
+    body = " | ".join(b for _t, b in items)
+    return bool(sender(title, _clip(body, 250)))

@@ -6,8 +6,11 @@ Crashed runs leave a marker with the owner pid; `sweep_stale` removes those.
 """
 import json
 import os
+import re
 import shutil
+import stat as statmod
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,27 +19,40 @@ from yuma.cleaner import is_reparse_point
 from yuma.paths import state_dir
 
 MARKER = ".yuma-owner"
+_SAFE_APP_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def sandbox_base() -> Path:
     return state_dir() / "sandbox"
 
 
+def _sanitize_app(app: str) -> str:
+    clean = _SAFE_APP_RE.sub("_", app or "").strip("._-")
+    return (clean or "app")[:48]
+
+
 def _files_by_age(root: Path):
     out = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        # never follow links
-        dirnames[:] = [d for d in dirnames if not is_reparse_point(os.lstat(os.path.join(dirpath, d)))]
-        for f in filenames:
-            p = os.path.join(dirpath, f)
-            if f == MARKER:
-                continue
-            try:
-                st = os.lstat(p)
-            except OSError:
-                continue
-            if not is_reparse_point(st):
-                out.append((st.st_mtime, st.st_size, p))
+    stack = [str(root)]
+    while stack:
+        try:
+            it = os.scandir(stack.pop())
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                if e.name == MARKER:
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_reparse_point(st):
+                    continue
+                if statmod.S_ISDIR(st.st_mode):
+                    stack.append(e.path)
+                elif statmod.S_ISREG(st.st_mode):
+                    out.append((st.st_mtime, st.st_size, e.path))
     return sorted(out)
 
 
@@ -53,7 +69,11 @@ def enforce_quota(root: Path, quota_bytes: int) -> int:
         if total <= quota_bytes:
             break
         try:
-            os.chmod(path, 0o600)
+            st = os.lstat(path)
+            if is_reparse_point(st):
+                continue
+            if not (st.st_mode & statmod.S_IWRITE):
+                os.chmod(path, statmod.S_IWRITE)
             os.remove(path)
         except OSError:
             continue  # locked: leave it, try the next
@@ -63,10 +83,24 @@ def enforce_quota(root: Path, quota_bytes: int) -> int:
 
 
 def rmtree_retry(path: Path, seconds: float = 5.0) -> bool:
+    def _on_err(func, p, _exc):
+        try:
+            if not is_reparse_point(os.lstat(p)):
+                os.chmod(p, statmod.S_IWRITE)
+                func(p)
+        except OSError:
+            pass
+
     deadline = time.time() + seconds
     delay = 0.1
     while True:
-        shutil.rmtree(path, ignore_errors=True)
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_on_err)
+            else:
+                shutil.rmtree(path, onerror=_on_err)
+        except OSError:
+            pass
         if not path.exists():
             return True
         if time.time() >= deadline:
@@ -97,7 +131,8 @@ def run_sandboxed(cmd: list[str], app: str, quota_bytes: int, base: Path | None 
 
     base = base or sandbox_base()
     base.mkdir(parents=True, exist_ok=True)
-    run_dir = base / f"{app}-{os.getpid()}-{int(time.time())}"
+    safe_app = _sanitize_app(app)
+    run_dir = base / f"{safe_app}-{os.getpid()}-{int(time.time())}"
     run_dir.mkdir()
     me = psutil.Process()
     (run_dir / MARKER).write_text(json.dumps({"pid": me.pid, "create_time": me.create_time()}))
@@ -106,7 +141,10 @@ def run_sandboxed(cmd: list[str], app: str, quota_bytes: int, base: Path | None 
 
     def watcher():
         while not stop.wait(poll_s):
-            enforce_quota(run_dir, quota_bytes)
+            try:
+                enforce_quota(run_dir, quota_bytes)
+            except OSError:
+                pass
 
     proc = subprocess.Popen(cmd, env=env)
     t = threading.Thread(target=watcher, daemon=True)
@@ -118,6 +156,7 @@ def run_sandboxed(cmd: list[str], app: str, quota_bytes: int, base: Path | None 
     finally:
         stop.set()
         _kill_tree(proc.pid)
+        t.join(timeout=2.0)
         rmtree_retry(run_dir)
     return code
 

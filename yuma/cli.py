@@ -1,7 +1,9 @@
 """yuma CLI - safe temp cleaner and performance optimizer for Windows and macOS."""
 import json
 import os
+import shutil
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -12,7 +14,7 @@ from rich.table import Table
 from yuma.admin import is_admin
 from yuma import autocli, devcache, diskcli, hibernate, out, scratch, startup_cli
 from yuma.audit import AuditLogger
-from yuma.cleaner import clean_target
+from yuma.cleaner import CleanPlan, clean_target
 from yuma.live import processes
 from yuma.paths import app_dir
 from yuma import platforms
@@ -70,10 +72,15 @@ EXCLUDE_OPT = typer.Option(
 
 
 def _run_target(target, label: str, **kwargs):
-    """clean_target under a spinner showing live file count."""
+    """clean_target under a spinner showing live file count, bytes and throughput."""
+    t0 = time.perf_counter()
     with console.status(f"{label} {target.name}...") as status:
         def progress(r):
-            status.update(f"{label} {target.name}: {r.scanned:,} files seen, {r.deleted:,} handled")
+            dt = max(time.perf_counter() - t0, 0.001)
+            rate = r.scanned / dt
+            status.update(
+                f"{label} {target.name}: {r.scanned:,} files · {_human_size(r.bytes_freed)} · {rate:,.0f}/s"
+            )
         return clean_target(target, progress=progress, **kwargs)
 
 
@@ -93,10 +100,9 @@ def _print_locked(result, limit: int = 10) -> None:
 def _record(result, *, workers: int, dry_run: bool, quarantine_run: str | None = None) -> None:
     """Store the run for `yuma report`. History is a convenience: a DB problem never breaks a clean."""
     try:
-        store = Store()
-        record_clean(store, result, workers=workers, source="clean", dry_run=dry_run,
-                     quarantine_run=quarantine_run)
-        store.close()
+        with Store() as store:
+            record_clean(store, result, workers=workers, source="clean", dry_run=dry_run,
+                         quarantine_run=quarantine_run)
     except Exception as e:  # noqa: BLE001
         console.print(f"[dim]run history not saved: {e}[/dim]")
 
@@ -132,9 +138,12 @@ def scan(
     if as_json:
         out.set_mode("json")
     if blocked:
-        console.print(f"[yellow]Skipping (needs admin):[/yellow] {', '.join(t.name for t in blocked)}")
+        console.print(
+            f"[yellow]Skipping (needs admin):[/yellow] {', '.join(t.name for t in blocked)} "
+            f"[dim](re-run from an elevated terminal to include)[/dim]"
+        )
 
-    table = Table(title="yuma scan (dry-run)")
+    table = Table(title="[cyan]yuma scan (dry-run)[/cyan]")
     table.add_column("Target")
     table.add_column("Files", justify="right")
     table.add_column("Would free", justify="right")
@@ -215,14 +224,21 @@ def clean(
 
     usable, blocked = _filter_admin(targets, is_admin())
     if blocked:
-        console.print(f"[yellow]Skipping (needs admin):[/yellow] {', '.join(t.name for t in blocked)}")
+        console.print(
+            f"[yellow]Skipping (needs admin):[/yellow] {', '.join(t.name for t in blocked)} "
+            f"[dim](re-run from an elevated terminal to include)[/dim]"
+        )
 
     dry_run = not execute
+    plans: dict[str, CleanPlan] = {}
     if execute and not yes:
         verb = "Move to quarantine" if quarantine else "Permanently delete"
         total_files = total_size = 0
         for t in usable:
-            pre = _run_target(t, "Previewing", min_age_days=min_age_days, dry_run=True, excludes=excludes)
+            plan = CleanPlan()
+            pre = _run_target(t, "Previewing", min_age_days=min_age_days, dry_run=True,
+                              excludes=excludes, prune_empty=prune, collect_plan=plan)
+            plans[t.name] = plan
             total_files += pre.deleted
             total_size += pre.bytes_freed
             console.print(
@@ -247,7 +263,10 @@ def clean(
             console.print(f"Purged {purged_runs} old quarantine run(s), {_human_size(purged_bytes)}.")
         q = Quarantine()
 
-    table = Table(title="yuma clean" + (" (dry-run)" if dry_run else ""))
+    table_title = "[cyan]yuma clean (dry-run)[/cyan]" if dry_run else (
+        "[yellow]yuma clean (quarantine)[/yellow]" if q else "[red]yuma clean (permanent delete)[/red]"
+    )
+    table = Table(title=table_title)
     table.add_column("Target")
     table.add_column("Deleted", justify="right")
     table.add_column("Freed", justify="right")
@@ -256,12 +275,23 @@ def clean(
     table.add_column("Errors", justify="right")
     table.add_column("Empty dirs", justify="right")
 
+    drive = None
+    free_before = None
+    if not dry_run and not q:
+        first_root = next((r for p in plans.values() for r in p.roots), None)
+        drive = platforms.volume_of(first_root) if first_root else platforms.system_volume()
+        try:
+            free_before = shutil.disk_usage(drive).free
+        except OSError:
+            free_before = None
+
     total_bytes = 0
     results = []
     for t in usable:
         result = _run_target(
             t, "Cleaning", min_age_days=min_age_days, dry_run=dry_run, audit_logger=audit_logger,
             excludes=excludes, quarantine=q, prune_empty=prune, workers=workers,
+            plan=plans.get(t.name) if not dry_run else None,
         )
         results.append(result)
         _record(result, workers=workers, dry_run=dry_run, quarantine_run=q.run_id if q else None)
@@ -277,6 +307,13 @@ def clean(
             f"{result.pruned_dirs:,}",
         )
 
+    free_after = None
+    if free_before is not None and drive is not None:
+        try:
+            free_after = shutil.disk_usage(drive).free
+        except OSError:
+            free_after = None
+
     console.print(table)
     for r in results:
         if not dry_run and r.gap_bytes:
@@ -290,18 +327,28 @@ def clean(
             console.print(f"[red]{err}[/red]")
     label = "Total quarantined" if q else "Total freed"
     console.print(f"[bold]{label}:[/bold] {_human_size(total_bytes)}")
+    if free_before is not None and free_after is not None and drive is not None:
+        delta = free_after - free_before
+        sign = "+" if delta >= 0 else "-"
+        console.print(
+            f"[dim]{platforms.volume_label(drive)} free: {_human_size(free_before)} -> "
+            f"{_human_size(free_after)} ({sign}{_human_size(abs(delta))})[/dim]"
+        )
     if q:
         console.print(
             f"Undo with: yuma restore {q.run_id}  (space is freed when the run is purged, "
             f"after {keep_days} days or via 'yuma purge')"
         )
     if dry_run:
-        console.print("[dim]Dry-run only. Re-run with --execute to actually delete.[/dim]")
+        console.print(
+            f"[dim]Dry-run only. Re-run with `--execute --quarantine` (undo-able) or `--execute` to delete.[/dim]"
+        )
     locked = sum(r.skipped_locked for r in results)
     out.done(f"clean: {'would free' if dry_run else label.split()[1]} {_human_size(total_bytes)}"
              + (f", {locked:,} locked ({_human_size(sum(r.locked_bytes for r in results))})" if locked else "")
              + (f"; undo: yuma restore {q.run_id}" if q else ""),
              dry_run=dry_run, total_bytes=total_bytes, quarantine_run=q.run_id if q else None,
+             free_before=free_before, free_after=free_after,
              targets=[{"target": r.target, "files": r.deleted, "bytes": r.bytes_freed, "locked": r.skipped_locked,
                        "locked_bytes": r.locked_bytes, "errors": len(r.errors),
                        "locked_top": r.locked_top[:5]} for r in results])
@@ -326,8 +373,8 @@ def optimize(
             raise typer.Exit(0)
         from yuma.startup import WinBackend, scan
         from yuma.startup_ops import toggle
-        store, b = Store(), WinBackend()
-        try:
+        with Store() as store:
+            b = WinBackend()
             scope = "user" if hive == "HKCU" else "machine"
             hits = [i for i in scan(b, deep=False) if i.source == "run" and i.scope == scope
                     and i.name.lower() == disable.lower()]
@@ -335,8 +382,6 @@ def optimize(
                 console.print(f"[red]No {hive} Run entry named '{disable}'. See `yuma startup list`.[/red]")
                 raise typer.Exit(1)
             res = toggle(store, b, hits[0], False, via="optimize")
-        finally:
-            store.close()
         console.print(f"[{'green' if res.ok else 'red'}]{res.message}[/]")
         raise typer.Exit(0 if res.ok else 1)
 
@@ -537,10 +582,9 @@ def caches_cmd(
     console.print(f"[bold]Total freed:[/bold] {_human_size(freed)}")
     out.done(f"caches: freed {_human_size(freed)}", freed=freed, caches=listing)
     try:
-        store = Store()
-        store.add_event("cache_clear", f"cleared {len(todo)} package cache(s), freed {_human_size(freed)}",
-                        data={"caches": [s.cache.name for s in todo], "bytes": freed})
-        store.close()
+        with Store() as store:
+            store.add_event("cache_clear", f"cleared {len(todo)} package cache(s), freed {_human_size(freed)}",
+                            data={"caches": [s.cache.name for s in todo], "bytes": freed})
     except Exception:  # noqa: BLE001  history only
         pass
 
@@ -611,11 +655,10 @@ def hibernate_cmd(
         audit.log_delete("hiberfil", after.path, freed)
         audit.flush()
     try:
-        store = Store()
-        store.add_event("hibernate", f"hibernation {st.file_type} -> {mode}, file {_human_size(st.bytes)} -> "
-                                     f"{_human_size(after.bytes)}",
-                        data={"from": st.file_type, "to": mode, "bytes_before": st.bytes, "bytes_after": after.bytes})
-        store.close()
+        with Store() as store:
+            store.add_event("hibernate", f"hibernation {st.file_type} -> {mode}, file {_human_size(st.bytes)} -> "
+                                         f"{_human_size(after.bytes)}",
+                            data={"from": st.file_type, "to": mode, "bytes_before": st.bytes, "bytes_after": after.bytes})
     except Exception:  # noqa: BLE001  history only
         pass
 
@@ -626,36 +669,41 @@ def restore_cmd(
 ):
     """List quarantine runs, or restore one to the original paths."""
     if run is None:
-        runs = list_runs()
-        if not runs:
+        with console.status("Listing quarantine runs..."):
+            runs = list_runs()
+            summaries = [run_summary(r) for r in runs]
+        if not summaries:
             console.print("No quarantine runs.")
+            out.done("restore: no quarantine runs", runs=[])
             return
         table = Table(title="Quarantine runs")
         table.add_column("Run")
         table.add_column("Files", justify="right")
         table.add_column("Size", justify="right")
-        for r in runs:
-            info = run_summary(r)
+        for info in summaries:
             table.add_row(info["run"], str(info["files"]), _human_size(info["bytes"]))
         console.print(table)
+        console.print(f"[dim]Restore with: yuma restore {summaries[-1]['run']}[/dim]")
+        out.done(f"restore: {len(summaries)} quarantine run(s)", runs=summaries)
         return
     try:
-        restored, problems = restore(run)
-    except FileNotFoundError as e:
-        console.print(f"[red]{e}[/red]")
-        raise typer.Exit(1)
+        with console.status(f"Restoring quarantine run {run}..."):
+            restored, problems = restore(run)
+    except (FileNotFoundError, ValueError) as e:
+        out.fail(str(e))
     console.print(f"[green]Restored {restored} file(s).[/green]")
     try:
-        store = Store()
-        store.add_event("restore", f"restored {restored} file(s) from {run}", key=run,
-                        data={"files": restored, "problems": len(problems)})
-        store.close()
+        with Store() as store:
+            store.add_event("restore", f"restored {restored} file(s) from {run}", key=run,
+                            data={"files": restored, "problems": len(problems)})
     except Exception:  # noqa: BLE001  history only
         pass
     for p in problems[:20]:
         console.print(f"[yellow]{p}[/yellow]")
     if len(problems) > 20:
         console.print(f"[yellow]...and {len(problems) - 20} more[/yellow]")
+    out.done(f"restore: {restored} file(s) from {run}" + (f", {len(problems)} skipped/problem(s)" if problems else ""),
+             run=run, restored=restored, problems=problems)
 
 
 @app.command("purge")
@@ -668,7 +716,8 @@ def purge_cmd(
     if not out.confirm("Permanently delete quarantined files? Restore is impossible afterwards.", yes):
         console.print("Aborted.")
         raise typer.Exit(0)
-    runs, freed = purge(older_than_days)
+    with console.status("Purging quarantined files..."):
+        runs, freed = purge(older_than_days)
     console.print(f"Purged {runs} run(s), freed {_human_size(freed)}.")
     out.done(f"purge: {runs} run(s), freed {_human_size(freed)}", runs=runs, freed=freed)
 

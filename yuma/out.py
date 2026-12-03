@@ -23,7 +23,8 @@ EXIT_NEEDS_YES = 2
 
 # commands that end with done(); the flags are ignored (with a note) elsewhere
 SUPPORTED = {"scan", "clean", "scratch", "caches", "hibernate", "stats", "purge", "forecast", "status",
-             "rescue", "stale", "builds", "recent", "relocate", "pagefile"}
+             "rescue", "stale", "builds", "recent", "relocate", "pagefile", "restore", "mem", "events",
+             "digest", "why", "reap", "health", "locked", "doctor"}
 
 _mode = "human"
 _base = "human"  # what setup() chose; begin() goes back to it at the start of every command
@@ -66,6 +67,9 @@ def setup(argv: list[str], consoles: list[Console]) -> list[str]:
     """Pick the mode, size the consoles, and return argv without the global flags."""
     global _base
     register(*consoles)
+    if os.environ.get("NO_COLOR"):
+        for c in consoles:
+            c.no_color = True
     if not sys.stdout.isatty() and "COLUMNS" not in os.environ:
         for c in consoles:
             c.width = WIDE
@@ -127,16 +131,14 @@ def can_prompt() -> bool:
         return False
     if sys.platform != "win32":
         return os.isatty(fd)
-    import ctypes
     import msvcrt
-    from ctypes import wintypes
+    from yuma._win32 import is_console_handle
 
-    console_mode = wintypes.DWORD()
     try:
         handle = msvcrt.get_osfhandle(fd)
     except OSError:
         return False
-    return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(console_mode)))
+    return is_console_handle(handle)
 
 
 def require_yes(yes: bool, what: str) -> None:

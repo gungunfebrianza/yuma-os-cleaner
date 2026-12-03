@@ -8,13 +8,15 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from yuma.cleaner import tree_stats
 from yuma.paths import check_sandbox
-from yuma.platforms import IS_MAC
+from yuma.platforms import IS_MAC, IS_WINDOWS
 
 CLEAR_TIMEOUT_S = 3600  # pnpm store prune can take many minutes on a big store
+_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 
 
 @dataclass
@@ -88,16 +90,25 @@ def select(only: str | None) -> list[DevCache]:
     return [CACHES[n] for n in names]
 
 
+def _measure_cache(c: DevCache) -> CacheStatus | None:
+    path = c.cache_dir()
+    tool = shutil.which(c.tool)
+    exists = os.path.isdir(path)
+    if not (exists or tool):
+        return None
+    size = tree_stats(path, deduplicate_hardlinks=True)[0] if exists else 0
+    return CacheStatus(c, path, size, tool)
+
+
 def survey(caches: list[DevCache]) -> list[CacheStatus]:
-    """Caches whose folder exists or whose tool is installed."""
-    out = []
-    for c in caches:
-        path = c.cache_dir()
-        tool = shutil.which(c.tool)
-        exists = os.path.isdir(path)
-        if exists or tool:
-            out.append(CacheStatus(c, path, tree_stats(path)[0] if exists else 0, tool))
-    return out
+    """Caches whose folder exists or whose tool is installed, measured in parallel."""
+    if not caches:
+        return []
+    if len(caches) == 1:
+        res = _measure_cache(caches[0])
+        return [res] if res is not None else []
+    with ThreadPoolExecutor(max_workers=min(len(caches), 6)) as pool:
+        return [r for r in pool.map(_measure_cache, caches) if r is not None]
 
 
 def clear(status: CacheStatus) -> ClearResult:
@@ -105,9 +116,10 @@ def clear(status: CacheStatus) -> ClearResult:
     if os.path.normcase(status.tool_path or "") != os.path.normcase(sys.executable):
         check_sandbox(status.tool_path)  # tests: never a real package manager (fakes run as python)
     check_sandbox(status.path)
+    kw = {"creationflags": _NO_WINDOW} if IS_WINDOWS else {}
     try:
         proc = subprocess.run([status.tool_path, *c.clear_args], capture_output=True, text=True,
-                              errors="replace", stdin=subprocess.DEVNULL, timeout=CLEAR_TIMEOUT_S)
+                              errors="replace", stdin=subprocess.DEVNULL, timeout=CLEAR_TIMEOUT_S, **kw)
         ok = proc.returncode == 0
         lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
         detail = lines[-1] if lines else ""
@@ -117,5 +129,5 @@ def clear(status: CacheStatus) -> ClearResult:
         ok, detail = False, f"timed out after {CLEAR_TIMEOUT_S}s"
     except OSError as e:
         ok, detail = False, str(e)
-    after = tree_stats(status.path)[0] if os.path.isdir(status.path) else 0
+    after = tree_stats(status.path, deduplicate_hardlinks=True)[0] if os.path.isdir(status.path) else 0
     return ClearResult(c.name, status.bytes, after, ok, detail)

@@ -127,7 +127,8 @@ def find_task_outputs(roots: list[str], min_mb: float = TASK_OUTPUT_MB) -> list[
             if not SESSION_RE.match(os.path.basename(sess)):
                 continue
             try:
-                entries = list(os.scandir(os.path.join(sess, "tasks")))
+                with os.scandir(os.path.join(sess, "tasks")) as it:
+                    entries = list(it)
             except OSError:
                 continue
             for e in entries:

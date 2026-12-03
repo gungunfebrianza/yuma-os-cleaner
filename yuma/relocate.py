@@ -9,15 +9,18 @@
 
 The variables go to HKCU\\Environment, so only programs started afterwards see them. Nothing is
 moved: the old folders stay where they were until cleaned (`yuma clean`, `yuma caches`). The
-first value of every variable changed is saved, and `yuma relocate --undo` puts it back.
+first value of every variable changed is saved atomically before mutating the registry, and
+`yuma relocate --undo` puts it back.
 """
 import json
 import os
 import shutil
-import string
 from dataclasses import dataclass
 
+from yuma._win32 import DRIVE_FIXED, broadcast_environment, drive_type
+from yuma.fsio import atomic_write_text
 from yuma.paths import state_dir
+from yuma.platforms import logical_drives
 
 GROUPS: dict[str, tuple[list[str], str]] = {
     "temp": (["TEMP", "TMP"], "temp"),
@@ -61,14 +64,7 @@ class RegEnv:
 
 def broadcast() -> None:
     """Tell Explorer and others that the environment changed, so new windows get it."""
-    try:
-        import ctypes
-
-        result = ctypes.c_ulong()
-        ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000,
-                                                 ctypes.byref(result))
-    except (AttributeError, OSError):
-        pass
+    broadcast_environment()
 
 
 def saved_path():
@@ -82,16 +78,18 @@ def _saved() -> dict:
         return {}
 
 
+def _save_atomic(data: dict) -> None:
+    atomic_write_text(saved_path(), json.dumps(data, indent=1))
+
+
 def drive_of(path: str) -> str:
     return os.path.splitdrive(os.path.abspath(os.path.expandvars(path)))[0].upper() if path else ""
 
 
 def _fixed(drive: str) -> bool:
     try:
-        import ctypes
-
-        return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 3  # DRIVE_FIXED
-    except (AttributeError, OSError):
+        return drive_type(drive + "\\") == DRIVE_FIXED
+    except OSError:
         return True
 
 
@@ -100,12 +98,12 @@ def default_base() -> str | None:
     Only a suggestion: a USB disk can report as fixed, so --execute wants --to."""
     system = os.environ.get("SystemDrive", "C:").upper()
     best = None
-    for letter in string.ascii_uppercase:
-        d = f"{letter}:"
-        if d == system or not os.path.isdir(d + "\\") or not _fixed(d):
+    for root in logical_drives(fixed_only=True):
+        d = root.rstrip("\\").upper()
+        if d == system or not _fixed(d):
             continue
         try:
-            free = shutil.disk_usage(d + "\\").free
+            free = shutil.disk_usage(root).free
         except OSError:
             continue
         if best is None or free > best[1]:
@@ -136,19 +134,22 @@ def plan(base: str, groups: list[str], reg: RegEnv) -> list[Change]:
 
 
 def apply(changes: list[Change], reg: RegEnv) -> list[Change]:
-    """Write the variables, keeping the first original of each for undo. Returns what changed."""
+    """Write-ahead save of original values, then mutate HKCU\\Environment. Returns what changed."""
     saved = _saved()
-    applied = []
-    for c in changes:
-        if c.done:
-            continue
+    todo = [c for c in changes if not c.done]
+    if not todo:
+        return []
+    for c in todo:
         os.makedirs(c.target, exist_ok=True)
         if c.var not in saved:
             cur = reg.get(c.var)
             saved[c.var] = {"value": cur[0], "kind": cur[1]} if cur else None
+    # Persist originals atomically BEFORE touching the registry so a mid-loop error never loses undo.
+    _save_atomic(saved)
+    applied = []
+    for c in todo:
         reg.set(c.var, c.target)
         applied.append(c)
-    saved_path().write_text(json.dumps(saved, indent=1), encoding="utf-8")
     if applied:
         broadcast()
     return applied

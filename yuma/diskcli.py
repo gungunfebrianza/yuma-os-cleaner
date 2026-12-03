@@ -48,9 +48,8 @@ def _excludes(cli: list[str] | None) -> list[str]:
 
 def _record(result: CleanResult, dry_run: bool = False, q: Quarantine | None = None) -> None:
     try:
-        store = Store()
-        record_clean(store, result, workers=8, source="clean", dry_run=dry_run, quarantine_run=q.run_id if q else None)
-        store.close()
+        with Store() as store:
+            record_clean(store, result, workers=8, source="clean", dry_run=dry_run, quarantine_run=q.run_id if q else None)
     except Exception:  # noqa: BLE001  history only
         pass
 
@@ -133,9 +132,8 @@ def register(app: typer.Typer, console: Console) -> None:
         lines, data = [], {}
         trend = None
         try:
-            store = Store()
-            fc = forecast_disk(store.snapshots(since=time.time() - 86400))
-            store.close()
+            with Store() as store:
+                fc = forecast_disk(store.snapshots(since=time.time() - 86400))
             trend = fc.bytes_per_day if fc else None
         except Exception:  # noqa: BLE001  history only
             pass
@@ -568,9 +566,8 @@ def register(app: typer.Typer, console: Console) -> None:
                f"{_hb(free_before)} -> {_hb(free_after)}")
         console.print(f"[bold]{msg}[/bold]")
         try:
-            store = Store()
-            store.add_event("action", msg, key="rescue", data={"freed": freed})
-            store.close()
+            with Store() as store:
+                store.add_event("action", msg, key="rescue", data={"freed": freed})
         except Exception:  # noqa: BLE001  history only
             pass
         out.done(msg, freed=freed, free_before=free_before, free_after=free_after, **data)

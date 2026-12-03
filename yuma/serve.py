@@ -72,6 +72,7 @@ class LiveState:
         self._snapshot_fn, self._procs_fn, self._store_factory = snapshot_fn, procs_fn, store_factory
         self.started = time.time()
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._samples: deque = deque(maxlen=SAMPLES_KEPT)  # (ts, entries, free_bytes)
         self._fam: deque = deque(maxlen=FAMILY_SAMPLES_KEPT)  # (ts, {family: entries})
         self._latest: Snapshot | None = None
@@ -89,17 +90,22 @@ class LiveState:
         self._error = ""
         self.stop = threading.Event()
         self.version = 0  # bumps on every sample, lets streams skip duplicates
+        self._status_cache_ver = -1
+        self._status_cache_paused: bool | None = None
+        self._status_cache_bytes: bytes = b""
+        self._status_cache_at = 0.0
 
     # ---- sampling ----
     def sample_once(self, now: float | None = None) -> None:
         t0 = time.monotonic()
         snap = self._snapshot_fn(self.roots, full=False, now=now)
         ms = int((time.monotonic() - t0) * 1000)
-        with self._lock:
+        with self._cond:
             self._latest, self._sample_ms, self._error = snap, ms, ""
             self._samples.append((snap.ts, snap.total_entries, snap.free_bytes))
             self._fam.append((snap.ts, {f: s.entries for f, s in snap.families.items()}))
             self.version += 1
+            self._cond.notify_all()
         if snap.ts - self._orphans_at >= ORPHANS_EVERY_S:
             self._refresh_orphans(snap.ts)
         if snap.ts - self._mem_at >= MEM_EVERY_S:  # before health: the score reads the memory view
@@ -163,12 +169,22 @@ class LiveState:
             found.append(("mem-drift", "session", 12 * 3600,
                           f"Memory no process owns grew {sess['unowned_delta'] // MB} MB (kernel pool "
                           f"{sess['nonpaged_delta'] // MB:+d} MB) in {sess['age_s'] // 3600} h. A reboot resets it.", None))
+        new_toasts: list[tuple[str, str]] = []
+        new_events: list[dict] = []
         for kind, key, cooldown, msg, fam in found:
             if store.recently(kind, key, cooldown, now):
                 continue
-            store.add_event(kind, msg, key=key, family=fam, ts=now)
-            if self.notify:
-                threading.Thread(target=self.notify, args=("yuma: memory", msg), daemon=True).start()
+            new_events.append({"kind": kind, "message": msg, "key": key, "family": fam, "ts": now})
+            new_toasts.append(("yuma: memory", msg))
+        store.add_events(new_events)
+        if self.notify and new_toasts:
+            def _send_toasts(items=new_toasts):
+                if len(items) == 1:
+                    self.notify(items[0][0], items[0][1])
+                else:
+                    self.notify(f"yuma: {len(items)} memory alerts", " | ".join(m for _t, m in items))
+
+            threading.Thread(target=_send_toasts, daemon=True).start()
 
     def _refresh_orphans(self, now: float) -> None:
         try:
@@ -237,6 +253,23 @@ class LiveState:
             self.stop.wait(self.interval)
 
     # ---- read side ----
+    def status_bytes(self) -> bytes:
+        """Cached JSON serialization of status(), shared across all SSE subscribers per version."""
+        paused = is_paused()
+        now = time.monotonic()
+        with self._lock:
+            if (self._status_cache_ver == self.version and self._status_cache_paused == paused
+                    and self._status_cache_bytes and now - self._status_cache_at < max(1.0, self.interval)):
+                return self._status_cache_bytes
+            ver = self.version
+        payload = json.dumps(self.status()).encode()
+        with self._lock:
+            self._status_cache_ver = ver
+            self._status_cache_paused = paused
+            self._status_cache_bytes = payload
+            self._status_cache_at = now
+        return payload
+
     def status(self) -> dict:
         now = time.time()
         with self._lock:
@@ -412,14 +445,15 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet by default
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str, *, nonce: str | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
-                                                    "script-src 'unsafe-inline'; connect-src 'self'")
+        script_src = f"'nonce-{nonce}'" if nonce else "'none'"
+        self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; "
+                                                    f"script-src {script_src}; connect-src 'self'")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -435,13 +469,17 @@ class _Handler(BaseHTTPRequestHandler):
             return
         url = urlsplit(self.path)
         if url.path == "/":
-            page = LIVE_PAGE.replace("__TOKEN__", self.server.token).replace(  # type: ignore[attr-defined]
-                "__CHANGES__", "1" if self.state.allow_changes else "0")
-            self._send(200, page.encode(), "text/html; charset=utf-8")
+            nonce = secrets.token_urlsafe(16)
+            page = (LIVE_PAGE.replace("__TOKEN__", self.server.token)  # type: ignore[attr-defined]
+                    .replace("__CHANGES__", "1" if self.state.allow_changes else "0")
+                    .replace("__NONCE__", nonce))
+            self._send(200, page.encode(), "text/html; charset=utf-8", nonce=nonce)
         elif url.path == "/startup" and self.state.startup_fn is not None:
-            page = STARTUP_PAGE.replace("__TOKEN__", self.server.token).replace(  # type: ignore[attr-defined]
-                "__CHANGES__", "1" if self.state.allow_changes else "0")
-            self._send(200, page.encode(), "text/html; charset=utf-8")
+            nonce = secrets.token_urlsafe(16)
+            page = (STARTUP_PAGE.replace("__TOKEN__", self.server.token)  # type: ignore[attr-defined]
+                    .replace("__CHANGES__", "1" if self.state.allow_changes else "0")
+                    .replace("__NONCE__", nonce))
+            self._send(200, page.encode(), "text/html; charset=utf-8", nonce=nonce)
         elif url.path == "/api/startup" and self.state.startup_fn is not None:
             try:
                 view = startup_view(self.state, parse_qs(url.query).get("refresh", ["0"])[0] == "1")
@@ -450,7 +488,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, json.dumps(view).encode(), "application/json")
         elif url.path == "/api/status":
-            self._send(200, json.dumps(self.state.status()).encode(), "application/json")
+            self._send(200, self.state.status_bytes(), "application/json")
         elif url.path == "/healthz":
             self._send(200, b"ok", "text/plain")
         elif url.path == "/stream":
@@ -462,7 +500,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     do_HEAD = do_GET  # noqa: N815
 
+    def _drain_body(self) -> None:
+        """Drain small POST bodies before sending an early error so Windows Winsock does not
+        emit TCP RST (WinError 10053) when closing a socket with unread bytes."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if 0 < length <= MAX_BODY:
+                self.rfile.read(length)
+        except (ValueError, OSError):
+            pass
+
     def _method_not_allowed(self) -> None:
+        self._drain_body()
         self.send_response(405)
         self.send_header("Allow", "GET, HEAD")
         self.send_header("Content-Length", "0")
@@ -489,11 +538,14 @@ class _Handler(BaseHTTPRequestHandler):
     def _post_action(self, action, route: str) -> None:
         origin = self.headers.get("Origin")
         if origin and urlsplit(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
+            self._drain_body()
             return self._json(403, {"error": "cross-origin request refused"})
         if "application/json" not in (self.headers.get("Content-Type") or ""):
+            self._drain_body()
             return self._json(415, {"error": "send application/json"})
         sent = self.headers.get("X-Yuma-Token") or ""
         if not hmac.compare_digest(sent.encode(), self.server.token.encode()):  # type: ignore[attr-defined]
+            self._drain_body()
             return self._json(403, {"error": "bad or missing token (reload the page)"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -519,15 +571,23 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command == "HEAD":
             return
         last = -1
+        keepalive_every = max(1.0, self.state.interval / 2)
+        last_sent = 0.0
         try:
             while not self.state.stop.is_set():
-                if self.state.version != last:
-                    last = self.state.version
-                    self.wfile.write(b"data: " + json.dumps(self.state.status()).encode() + b"\n\n")
-                else:
+                ver = self.state.version
+                if ver != last:
+                    last = ver
+                    self.wfile.write(b"data: " + self.state.status_bytes() + b"\n\n")
+                    self.wfile.flush()
+                    last_sent = time.monotonic()
+                elif time.monotonic() - last_sent >= keepalive_every:
                     self.wfile.write(b": keepalive\n\n")
-                self.wfile.flush()
-                self.state.stop.wait(max(1.0, self.state.interval / 2))
+                    self.wfile.flush()
+                    last_sent = time.monotonic()
+                with self.state._cond:
+                    if self.state.version == last and not self.state.stop.is_set():
+                        self.state._cond.wait(timeout=min(0.5, keepalive_every))
         except (BrokenPipeError, ConnectionError, OSError):
             return
 
@@ -543,13 +603,15 @@ class _Handler(BaseHTTPRequestHandler):
                 if analyze_now:
                     from yuma.analyze import analyze
                     analysis = analyze(self.state.roots)
-                store = Store()
+                store = self.state._store_factory()
                 try:
                     data = collect_report(store, self.state.policy, days=30, analysis=analysis)
                 finally:
                     store.close()
-                hit = cache[key] = (time.time(), render_report(data).encode())
-        self._send(200, hit[1], "text/html; charset=utf-8")
+                nonce = secrets.token_urlsafe(16)
+                body = render_report(data).encode().replace(b"<script>", f'<script nonce="{nonce}">'.encode())
+                hit = cache[key] = (time.time(), nonce, body)
+        self._send(200, hit[2], "text/html; charset=utf-8", nonce=hit[1])
 
 
 class _Server(ThreadingHTTPServer):
@@ -576,24 +638,39 @@ def make_server(state: LiveState, host: str = "127.0.0.1", port: int = 6666,
 
 
 LIVE_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>yuma live</title><style>
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="yuma-token" content="__TOKEN__"><meta name="yuma-changes" content="__CHANGES__"><title>yuma live</title><style>
 :root{--bg:#fafaf8;--fg:#1c1c1a;--mut:#6b6b66;--line:#0002;--card:#fff;--ok:#15803d;--bad:#b91c1c;--warn:#b45309;--acc:#2563eb}
 @media (prefers-color-scheme:dark){:root{--bg:#151514;--fg:#e8e8e4;--mut:#9a9a93;--line:#fff3;--card:#1e1e1c;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--acc:#60a5fa}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,Segoe UI,sans-serif}
 main{max-width:980px;margin:0 auto;padding:1rem 16px 3rem}h1{font-size:1.3rem;margin:.6rem 0}h2{font-size:1rem;margin:0 0 .5rem}
 .top{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:.5rem}.muted{color:var(--mut)}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--bad);margin-right:6px}.dot.live{background:var(--ok)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--bad);margin-right:6px}.dot.live{background:var(--ok)}.dot.stale{background:var(--warn)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
 section,.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.8rem 1rem;margin:12px 0}.grid .card{margin:0}
-.big{font-size:2rem;line-height:1.1;font-weight:600}.good{color:var(--ok)}.fair{color:var(--warn)}.poor{color:var(--bad)}
-table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:.25rem .4rem;text-align:left;vertical-align:top}
-.num{text-align:right;font-variant-numeric:tabular-nums}.up{color:var(--bad)}svg{width:100%;height:60px;display:block}
-polyline{fill:none;stroke:var(--acc);stroke-width:2}.bad{color:var(--bad)}.warn{color:var(--warn)}button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.25rem .55rem;cursor:pointer}button.pri{border-color:var(--acc);color:var(--acc)}.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:.5rem 0}.banner{border-color:var(--warn);color:var(--warn)}a{color:var(--acc)}
+.big{font-size:2rem;line-height:1.1;font-weight:600;font-variant-numeric:tabular-nums}.good{color:var(--ok)}.fair{color:var(--warn)}.poor{color:var(--bad)}
+.tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:.3rem .45rem;text-align:left;vertical-align:top}
+tbody tr:hover td{background:color-mix(in srgb,var(--fg) 4%,transparent)}
+.num{text-align:right;font-variant-numeric:tabular-nums}.up{color:var(--bad)}
+.chart-wrap{position:relative}svg{width:100%;height:64px;display:block}
+polyline{fill:none;stroke:var(--acc);stroke-width:2}
+.tip{font-size:12px;color:var(--mut);min-height:1.2em;font-variant-numeric:tabular-nums}
+.bad{color:var(--bad)}.warn{color:var(--warn)}
+button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.25rem .55rem;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}button.pri{border-color:var(--acc);color:var(--acc)}button.danger{border-color:var(--bad);color:var(--bad)}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:.5rem 0}
+.confirm-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:color-mix(in srgb,var(--bad) 8%,var(--card));border:1px solid var(--bad);border-radius:8px;padding:.55rem .8rem;margin:.5rem 0}
+.confirm-bar[hidden]{display:none}
+.banner{border-color:var(--warn);color:var(--warn)}a{color:var(--acc)}
 .ev{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-word}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body><main>
 <div class="top"><h1>yuma live</h1><div class="muted"><span id="dot" class="dot"></span><span id="conn">connecting</span>
+ <span id="fresh"></span>
+ &middot; <button id="pause-btn" type="button" style="padding:1px 7px;font-size:12px">Pause</button>
  &middot; <a href="/startup">startup apps</a> &middot; <a href="/report">report</a> &middot; <a href="/report?analyze=1">report + treemap</a> &middot; <a href="/api/status">json</a></div></div>
-<div id="banner" class="card banner" hidden></div>
+<div id="banner" class="card banner" role="status" aria-live="polite" hidden></div>
 <div class="grid">
  <div class="card"><div class="muted">Health</div><div id="score" class="big">-</div><div id="grade" class="muted"></div></div>
  <div class="card"><div class="muted">Temp entries</div><div id="entries" class="big">-</div><div id="full" class="muted"></div></div>
@@ -602,31 +679,72 @@ polyline{fill:none;stroke:var(--acc);stroke-width:2}.bad{color:var(--bad)}.warn{
  <div class="card"><div class="muted">Orphan groups</div><div id="orph" class="big">-</div><div id="samp" class="muted"></div></div>
 </div>
 <section><h2>Memory: who is eating RAM <span class="muted" id="memsub"></span></h2>
-<div id="advice" class="muted"></div><svg id="s2" viewBox="0 0 600 60" preserveAspectRatio="none"></svg>
-<table><thead><tr><th></th><th>App</th><th class="num">Procs</th><th class="num">RAM</th><th class="num">Share</th><th class="num">Trend / h</th><th></th></tr></thead><tbody id="mapps"></tbody></table>
+<div id="advice" class="muted"></div>
+<div class="chart-wrap"><svg id="s2" viewBox="0 0 600 64" preserveAspectRatio="none"></svg><div id="t2" class="tip"></div></div>
+<div class="tbl-wrap"><table><thead><tr><th></th><th>App</th><th class="num">Procs</th><th class="num">RAM</th><th class="num">Share</th><th class="num">Trend / h</th><th></th></tr></thead><tbody id="mapps"></tbody></table></div>
 <div class="bar" id="mfree" hidden><button id="mprev">Preview closing selected</button><button id="mkill" class="pri">Close selected</button><span class="muted">Closes every process of the app. Unsaved work in it is lost.</span></div>
-<div id="mnote"></div>
+<div id="mconfirm" class="confirm-bar" role="region" aria-live="polite" hidden>
+ <span id="mconfirm-msg" style="flex:1"></span>
+ <button id="mconfirm-go" class="danger">Confirm close</button>
+ <button id="mconfirm-no">Cancel</button>
+</div>
+<div id="mnote" role="status" aria-live="polite"></div>
 <div id="mroles" class="ev muted"></div>
 <div id="msess" class="muted"></div>
 <h2 style="margin-top:.8rem">Started with Windows, holding RAM now</h2>
-<table><thead><tr><th>Startup app</th><th>Source</th><th class="num">RAM</th></tr></thead><tbody id="mstart"></tbody></table>
+<div class="tbl-wrap"><table><thead><tr><th>Startup app</th><th>Source</th><th class="num">RAM</th></tr></thead><tbody id="mstart"></tbody></table></div>
 <h2 style="margin-top:.8rem">Biggest single processes</h2>
-<table><thead><tr><th>PID</th><th>Name</th><th class="num">RAM</th><th>Hosts</th></tr></thead><tbody id="mprocs"></tbody></table></section>
-<section><h2>Temp entries, last hour</h2><svg id="s1" viewBox="0 0 600 60" preserveAspectRatio="none"></svg></section>
+<div class="tbl-wrap"><table><thead><tr><th>PID</th><th>Name</th><th class="num">RAM</th><th>Hosts</th></tr></thead><tbody id="mprocs"></tbody></table></div></section>
+<section><h2>Temp entries, last hour</h2>
+<div class="chart-wrap"><svg id="s1" viewBox="0 0 600 64" preserveAspectRatio="none"></svg><div id="t1" class="tip"></div></div></section>
 <section><h2>Fastest changing families <span class="muted" id="win"></span></h2>
-<table><thead><tr><th>Family</th><th class="num">Entries</th><th class="num">Change</th><th class="num">Per hour</th></tr></thead><tbody id="fams"></tbody></table></section>
-<section><h2>Health parts</h2><table><tbody id="parts"></tbody></table></section>
+<div class="tbl-wrap"><table><thead><tr><th>Family</th><th class="num">Entries</th><th class="num">Change</th><th class="num">Per hour</th></tr></thead><tbody id="fams"></tbody></table></div></section>
+<section><h2>Health parts</h2><div class="tbl-wrap"><table><tbody id="parts"></tbody></table></div></section>
 <section><h2>Orphan processes</h2><div id="orphs" class="muted">none</div></section>
 <section><h2>Recent events</h2><div id="events" class="ev muted">none</div></section>
-</main><script>
+</main><script nonce="__NONCE__">
 const TOKEN="__TOKEN__",CHANGES="__CHANGES__"==="1";
 const $=id=>document.getElementById(id);
 const picked=new Set();
+let es=null,streamPaused=false,lastData=null,lastRecvAt=0,expectedInterval=10,isLive=false;
 const hb=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?(n/1048576).toFixed(0)+' MB':(n/1024).toFixed(0)+' KB';
 const sgn=n=>(n>0?'+':n<0?'-':'')+hb(Math.abs(n));
 const ago=t=>{const s=Math.max(0,Date.now()/1000-t);return s<90?Math.round(s)+'s ago':s<5400?Math.round(s/60)+'m ago':(s/3600).toFixed(1)+'h ago'};
-function cell(tr,text,cls){const td=document.createElement('td');td.textContent=text;if(cls)td.className=cls;tr.appendChild(td)}
+function setCell(td,text,cls){if(td.textContent!==String(text))td.textContent=text;const c=cls||'';if(td.className!==c)td.className=c}
+function syncTable(tb,rows,keyFn,fillRow){
+ const existing=new Map();
+ Array.from(tb.children).forEach(tr=>{if(tr.dataset.k)existing.set(tr.dataset.k,tr)});
+ const ordered=[];
+ rows.forEach(item=>{
+  const k=String(keyFn(item));
+  let tr=existing.get(k);
+  if(!tr){tr=document.createElement('tr');tr.dataset.k=k}
+  else existing.delete(k);
+  fillRow(tr,item);
+  ordered.push(tr);
+ });
+ existing.forEach(tr=>tr.remove());
+ ordered.forEach((tr,idx)=>{if(tb.children[idx]!==tr)tb.insertBefore(tr,tb.children[idx]||null)});
+}
+function ensureCells(tr,n){while(tr.children.length<n)tr.appendChild(document.createElement('td'))}
+function drawChart(svg,tipEl,pts,fixed,fmtVal){
+ svg.replaceChildren();
+ if(pts.length<2){tipEl.textContent='';return}
+ const xs=pts.map(a=>a[0]),ys=pts.map(a=>a[1]),x0=xs[0],x1=xs[xs.length-1];
+ const lo=fixed?0:Math.min(...ys),hi=fixed?100:Math.max(...ys);
+ const pl=document.createElementNS('http://www.w3.org/2000/svg','polyline');
+ pl.setAttribute('points',pts.map(a=>((a[0]-x0)/((x1-x0)||1)*600).toFixed(1)+','+(58-(a[1]-lo)/((hi-lo)||1)*52).toFixed(1)).join(' '));
+ svg.appendChild(pl);
+ const baseTxt='min '+fmtVal(Math.min(...ys))+' \u00b7 max '+fmtVal(Math.max(...ys));
+ tipEl.textContent=baseTxt;
+ svg.onmousemove=e=>{const r=svg.getBoundingClientRect();if(!r.width)return;
+  const frac=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));
+  const idx=Math.round(frac*(pts.length-1)),pt=pts[idx];
+  if(pt)tipEl.textContent=new Date(pt[0]*1000).toLocaleTimeString()+': '+fmtVal(pt[1])+'  ('+baseTxt+')'};
+ svg.onmouseleave=()=>{tipEl.textContent=baseTxt};
+}
 function render(d){
+ lastData=d;expectedInterval=d.interval||10;
  const t=d.temp;
  $('banner').hidden=!(d.paused||d.error);$('banner').textContent=(d.paused?'PAUSED: automatic actions are off. ':'')+(d.error||'');
  if(d.health){$('score').textContent=d.health.score;$('score').className='big '+d.health.grade;$('grade').textContent=d.health.grade}
@@ -634,24 +752,23 @@ function render(d){
  $('full').textContent=d.last_full?hb(d.last_full.bytes)+' at last full snapshot ('+ago(d.last_full.ts)+')':'no full snapshot yet';
  $('orph').textContent=d.orphans.length;$('samp').textContent='sampled in '+d.sample_ms+' ms, every '+d.interval+' s';
  $('win').textContent=d.window_s?'(last '+Math.round(d.window_s/60)+' min)':'';
- const tb=$('fams');tb.replaceChildren();
- d.families.forEach(f=>{const tr=document.createElement('tr');cell(tr,f.family);cell(tr,f.entries.toLocaleString(),'num');
-  cell(tr,(f.delta>0?'+':'')+f.delta,'num'+(f.delta>0?' up':''));cell(tr,f.per_hour==null?'-':f.per_hour,'num');tb.appendChild(tr)});
- const pt=$('parts');pt.replaceChildren();
- (d.health?d.health.parts:[]).forEach(p=>{const tr=document.createElement('tr');cell(tr,p.name);cell(tr,p.detail);cell(tr,'-'+p.penalty+' / '+p.max,'num');pt.appendChild(tr)});
+ syncTable($('fams'),d.families,f=>f.family,(tr,f)=>{
+  ensureCells(tr,4);
+  setCell(tr.children[0],f.family);setCell(tr.children[1],f.entries.toLocaleString(),'num');
+  setCell(tr.children[2],(f.delta>0?'+':'')+f.delta,'num'+(f.delta>0?' up':''));
+  setCell(tr.children[3],f.per_hour==null?'-':f.per_hour,'num');
+ });
+ syncTable($('parts'),d.health?d.health.parts:[],p=>p.name,(tr,p)=>{
+  ensureCells(tr,3);
+  setCell(tr.children[0],p.name);setCell(tr.children[1],p.detail);setCell(tr.children[2],'-'+p.penalty+' / '+p.max,'num');
+ });
  const o=$('orphs');o.replaceChildren();if(!d.orphans.length){o.textContent='none'}
  d.orphans.forEach(x=>{const p=document.createElement('div');p.textContent=x.name+': '+x.count+' process(es), '+x.age_h+' h old ('+x.procs.join(', ')+')';o.appendChild(p)});
  const ev=$('events');ev.replaceChildren();if(!d.events.length){ev.textContent='none'}
  d.events.forEach(e=>{const p=document.createElement('div');p.textContent=ago(e.ts)+'  '+e.kind+(e.dry_run?' [dry-run]':'')+'  '+e.message;ev.appendChild(p)});
  renderMem(d.memory);
- const s=d.samples;if(s.length>1){const xs=s.map(a=>a.ts),ys=s.map(a=>a.entries),x0=xs[0],x1=xs[xs.length-1],lo=Math.min(...ys),hi=Math.max(...ys);
-  const pts=s.map(a=>((a.ts-x0)/((x1-x0)||1)*600).toFixed(1)+','+(56-(a.entries-lo)/((hi-lo)||1)*52).toFixed(1)).join(' ');
-  const svg=$('s1');svg.replaceChildren();const pl=document.createElementNS('http://www.w3.org/2000/svg','polyline');pl.setAttribute('points',pts);svg.appendChild(pl)}
+ drawChart($('s1'),$('t1'),(d.samples||[]).map(a=>[a.ts,a.entries]),false,v=>Math.round(v).toLocaleString()+' entries');
 }
-function line(svg,pts,fixed){svg.replaceChildren();if(pts.length<2)return;
- const xs=pts.map(a=>a[0]),ys=pts.map(a=>a[1]),x0=xs[0],x1=xs[xs.length-1],lo=fixed?0:Math.min(...ys),hi=fixed?100:Math.max(...ys);
- const pl=document.createElementNS('http://www.w3.org/2000/svg','polyline');
- pl.setAttribute('points',pts.map(a=>((a[0]-x0)/((x1-x0)||1)*600).toFixed(1)+','+(56-(a[1]-lo)/((hi-lo)||1)*52).toFixed(1)).join(' '));svg.appendChild(pl)}
 function renderMem(m){
  if(!m){$('ram').textContent='-';return}
  $('ram').textContent=m.percent.toFixed(0)+'%';$('ram').className='big '+(m.percent>=90?'poor':m.percent>=80?'fair':'good');
@@ -659,37 +776,78 @@ function renderMem(m){
  $('memsub').textContent='('+m.proc_count+' processes, page file '+hb(m.swap_used)+' of '+hb(m.swap_total)+(m.commit_limit?', commit '+hb(m.commit_total)+' of '+hb(m.commit_limit):'')+')';
  const ad=$('advice');ad.replaceChildren();
  m.advice.forEach(a=>{const p=document.createElement('div');p.textContent=(a.kind==='bad'?'! ':a.kind==='warn'?'* ':'- ')+a.text;p.className=a.kind==='info'?'':a.kind;ad.appendChild(p)});
- line($('s2'),m.history.map(h=>[h.ts,h.percent]),true);
- const tb=$('mapps');tb.replaceChildren();
- m.groups.forEach(g=>{const tr=document.createElement('tr');const c0=document.createElement('td');
-  if(CHANGES&&g.can_close){const cb=document.createElement('input');cb.type='checkbox';cb.checked=picked.has(g.name);
-   cb.onchange=()=>{cb.checked?picked.add(g.name):picked.delete(g.name)};c0.appendChild(cb)}tr.appendChild(c0);
-  cell(tr,g.name+(g.system?' (system)':''));cell(tr,g.count,'num');cell(tr,hb(g.rss),'num');
-  cell(tr,g.share+'%','num');cell(tr,g.per_hour==null?'-':sgn(g.per_hour),'num'+(g.per_hour>52428800?' up':''));cell(tr,g.leak?'possible leak':g.spike?'jumped recently':'','bad');tb.appendChild(tr)});
+ drawChart($('s2'),$('t2'),m.history.map(h=>[h.ts,h.percent]),true,v=>v.toFixed(0)+'% RAM');
+ syncTable($('mapps'),m.groups,g=>g.name.toLowerCase(),(tr,g)=>{
+  ensureCells(tr,7);
+  const c0=tr.children[0];
+  let cb=c0.querySelector('input');
+  if(CHANGES&&g.can_close){
+   if(!cb){cb=document.createElement('input');cb.type='checkbox';c0.appendChild(cb)}
+   cb.ariaLabel='Select '+g.name;
+   cb.checked=picked.has(g.name);
+   cb.onchange=()=>{cb.checked?picked.add(g.name):picked.delete(g.name)};
+  }else if(cb){cb.remove()}
+  setCell(tr.children[1],g.name+(g.system?' (system)':''));
+  setCell(tr.children[2],g.count,'num');
+  setCell(tr.children[3],hb(g.rss),'num');
+  setCell(tr.children[4],g.share+'%','num');
+  setCell(tr.children[5],g.per_hour==null?'-':sgn(g.per_hour),'num'+(g.per_hour>52428800?' up':''));
+  setCell(tr.children[6],g.leak?'possible leak':g.spike?'jumped recently':'','bad');
+ });
  $('mfree').hidden=!CHANGES;
  const ro=$('mroles');ro.replaceChildren();
  m.groups.filter(g=>g.roles).slice(0,3).forEach(g=>{const p=document.createElement('div');
   p.textContent=g.name+': '+g.roles.map(r=>r.role+' x'+r.count+' ('+hb(r.rss)+')').join(', ');ro.appendChild(p)});
  const ss=m.session;$('msess').textContent=ss&&ss.age_s>=600?'Since '+ago(ss.since)+' (first sample after boot): memory no process owns '+sgn(ss.unowned_delta)+(ss.nonpaged_delta?', kernel non-paged pool '+sgn(ss.nonpaged_delta):''):'';
- const st=$('mstart');st.replaceChildren();
- m.startup.forEach(s=>{const tr=document.createElement('tr');cell(tr,s.name+(s.count>1?' ('+s.count+' procs)':''));cell(tr,s.source);cell(tr,hb(s.rss),'num');st.appendChild(tr)});
- const pr=$('mprocs');pr.replaceChildren();
- m.procs.forEach(p=>{const tr=document.createElement('tr');cell(tr,p.pid);cell(tr,p.name);cell(tr,hb(p.rss),'num');cell(tr,p.services.join(', '),'muted');pr.appendChild(tr)});
+ syncTable($('mstart'),m.startup,s=>s.key||s.name,(tr,s)=>{
+  ensureCells(tr,3);
+  setCell(tr.children[0],s.name+(s.count>1?' ('+s.count+' procs)':''));setCell(tr.children[1],s.source);setCell(tr.children[2],hb(s.rss),'num');
+ });
+ syncTable($('mprocs'),m.procs,p=>p.pid,(tr,p)=>{
+  ensureCells(tr,4);
+  setCell(tr.children[0],p.pid,'num');setCell(tr.children[1],p.name);setCell(tr.children[2],hb(p.rss),'num');setCell(tr.children[3],p.services.join(', '),'muted');
+ });
 }
-async function freeCall(execute){
- if(!picked.size){toast('Tick the apps to close first');return}
- const r=await fetch('/api/mem/free',{method:'POST',headers:{'Content-Type':'application/json','X-Yuma-Token':TOKEN},body:JSON.stringify({names:[...picked],execute})});const d=await r.json();
- if(!r.ok){toast(d.error||'failed');return null}return d}
+async function freeCall(execute,btn){
+ if(!picked.size){toast('Tick the apps to close first');return null}
+ const oldTxt=btn?btn.textContent:'';if(btn){btn.disabled=true;btn.textContent=execute?'Closing...':'Checking...'}
+ try{
+  const r=await fetch('/api/mem/free',{method:'POST',headers:{'Content-Type':'application/json','X-Yuma-Token':TOKEN},body:JSON.stringify({names:[...picked],execute})});
+  const d=await r.json();if(!r.ok){toast(d.error||'failed');return null}return d
+ }catch(e){toast('Request failed: '+e.message);return null}
+ finally{if(btn){btn.disabled=false;btn.textContent=oldTxt}}
+}
 function toast(msg){$('mnote').textContent=msg}
 function summary(d){return d.targets?d.targets.map(t=>t.name+': '+t.count+' process(es), '+hb(t.rss)).join('; '):d.closed.map(t=>t.name+': closed '+t.closed+' of '+t.count).join('; ')}
-$('mprev').onclick=async()=>{const d=await freeCall(false);if(d)toast('Would close '+(summary(d)||'nothing')+(d.refused.length?' | refused: '+d.refused.map(x=>x.name+' ('+x.reason+')').join(', '):''))};
-$('mkill').onclick=async()=>{const d=await freeCall(false);if(!d||!d.targets.length){if(d)toast('Nothing to close');return}
- if(!confirm('Close '+summary(d)+'?\nUnsaved work in these apps is lost.'))return;
- const e=await freeCall(true);if(e){picked.clear();toast('Closed '+summary(e))}};
-function connect(){const es=new EventSource('/stream');
- es.onopen=()=>{$('dot').className='dot live';$('conn').textContent='live'};
- es.onmessage=m=>render(JSON.parse(m.data));
- es.onerror=()=>{$('dot').className='dot';$('conn').textContent='disconnected, retrying'}}
+$('mprev').onclick=async()=>{const d=await freeCall(false,$('mprev'));if(d)toast('Would close '+(summary(d)||'nothing')+(d.refused.length?' | refused: '+d.refused.map(x=>x.name+' ('+x.reason+')').join(', '):''))};
+$('mkill').onclick=async()=>{
+ const d=await freeCall(false,$('mkill'));
+ if(!d||!d.targets.length){if(d)toast('Nothing to close');return}
+ $('mconfirm-msg').textContent='Close '+summary(d)+' ('+hb(d.rss)+')? Unsaved work in these apps is lost.';
+ $('mconfirm').hidden=false;$('mconfirm-go').focus();
+};
+$('mconfirm-no').onclick=()=>{$('mconfirm').hidden=true};
+$('mconfirm-go').onclick=async()=>{
+ const e=await freeCall(true,$('mconfirm-go'));
+ $('mconfirm').hidden=true;
+ if(e){picked.clear();toast('Closed '+summary(e))}
+};
+$('pause-btn').onclick=()=>{
+ streamPaused=!streamPaused;
+ $('pause-btn').textContent=streamPaused?'Resume':'Pause';
+ if(!streamPaused&&lastData)render(lastData);
+};
+setInterval(()=>{
+ if(!lastRecvAt)return;
+ const age=Math.round((Date.now()-lastRecvAt)/1000);
+ $('fresh').textContent=streamPaused?' (paused)':' \u00b7 updated '+age+'s ago';
+ if(isLive)$('dot').className='dot '+(age>expectedInterval*2.5?'stale':'live');
+},1000);
+function connect(){es=new EventSource('/stream');
+ es.onopen=()=>{isLive=true;$('dot').className='dot live';$('conn').textContent='live'};
+ es.onmessage=m=>{lastRecvAt=Date.now();const d=JSON.parse(m.data);lastData=d;if(!streamPaused)render(d)};
+ es.onerror=()=>{isLive=false;$('dot').className='dot';$('conn').textContent='disconnected, retrying'}}
+window.addEventListener('beforeunload',()=>{if(es)es.close()});
 connect();
 </script></body></html>
 """

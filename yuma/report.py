@@ -213,13 +213,18 @@ def _line_chart(series: dict[str, list[tuple[float, int]]], w: int = 760, h: int
         x = x0 + (x1 - x0) * i / 3
         g.append(f'<text class="axis" x="{sx(x):.1f}" y="{h - 6}" text-anchor="middle">'
                  f'{datetime.fromtimestamp(x):%m-%d %H:%M}</text>')
-    lines, legend = [], []
+    lines, legend, dots = [], [], []
     for i, (fam, s) in enumerate(series.items()):
         d = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in s)
         lines.append(f'<polyline class="s{i % 8}" fill="none" stroke-width="2" points="{d}"/>')
+        step_pt = max(1, len(s) // 40)
+        for x, y in s[::step_pt]:
+            tip = f"{fam} ({datetime.fromtimestamp(x):%m-%d %H:%M}): {fmt(y)}"
+            dots.append(f'<circle class="pt s{i % 8}" cx="{sx(x):.1f}" cy="{sy(y):.1f}" r="4">'
+                        f'<title>{_e(tip)}</title></circle>')
         legend.append(f'<span><i class="sw s{i % 8}"></i>{_e(fam)}</span>')
     return (f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="size per family over time">{"".join(g)}'
-            f'{"".join(lines)}</svg><div class="legend">{"".join(legend)}</div>')
+            f'{"".join(lines)}{"".join(dots)}</svg><div class="legend">{"".join(legend)}</div>')
 
 
 def _bars(rows: list[tuple[str, float, str]], w: int = 760) -> str:
@@ -232,9 +237,10 @@ def _bars(rows: list[tuple[str, float, str]], w: int = 760) -> str:
     for i, (label, v, text) in enumerate(rows):
         y = i * 26
         bw = max(1.0, (w - lab - 210) * v / top) if v else 0
-        out.append(f'<text class="axis" x="{lab - 8}" y="{y + 16}" text-anchor="end">{_e(label[:38])}</text>'
+        out.append(f'<g><title>{_e(label)}: {_e(text)}</title>'
+                   f'<text class="axis" x="{lab - 8}" y="{y + 16}" text-anchor="end">{_e(label[:38])}</text>'
                    f'<rect class="bar" x="{lab}" y="{y + 3}" width="{bw:.1f}" height="17" rx="2"/>'
-                   f'<text class="axis" x="{lab + bw + 6:.1f}" y="{y + 16}">{_e(text)}</text>')
+                   f'<text class="axis" x="{lab + bw + 6:.1f}" y="{y + 16}">{_e(text)}</text></g>')
     return f'<svg viewBox="0 0 {w} {len(rows) * 26}" role="img">{"".join(out)}</svg>'
 
 
@@ -286,7 +292,7 @@ def _health_section(d: ReportData) -> str:
         eta = (f"free {hb(f.free_bytes)}, trend {hb(f.bytes_per_day)}/day, "
                + (f"full in about {f.days_to_full:.0f} days" if f.days_to_full is not None else "stable"))
     return (f'<div class="score {h.grade}"><b>{h.score}</b><span>{h.grade}</span></div>'
-            f'<table><tr><th>Part</th><th>Now</th><th class="num">Penalty</th></tr>{rows}</table>'
+            + _tbl(f'<tr><th>Part</th><th>Now</th><th class="num">Penalty</th></tr>{rows}')
             + (f'<p class="muted">Disk forecast: {_e(eta)}</p>' if eta else
                '<p class="muted">Disk forecast needs 3+ snapshots over an hour.</p>'))
 
@@ -302,8 +308,9 @@ def _memory_section(d: ReportData) -> str:
     notes = "".join(f"<li>{_e(t)}</li>" for t in m["insights"])
     return (f'<p class="muted">Average RAM used per hour of day, from {m["hours"]} hours of samples '
             f'(highest sample {m["peak_pct"]:.0f}%).</p>{_bars(rows)}'
-            f'<ul>{notes}</ul><table><tr><th>App</th><th class="num">Average</th><th class="num">Peak</th>'
-            f'<th class="num">Busiest hour</th></tr>{apps}</table>')
+            f'<ul>{notes}</ul>'
+            + _tbl(f'<tr><th>App</th><th class="num">Average</th><th class="num">Peak</th>'
+                   f'<th class="num">Busiest hour</th></tr>{apps}'))
 
 
 def _family_section(d: ReportData) -> str:
@@ -320,8 +327,9 @@ def _family_section(d: ReportData) -> str:
         f'<td><span class="tag {trend.get(f.family, "")}">{_e(trend.get(f.family, ""))}</span></td></tr>'
         for f in ranked)
     return (f'<p class="muted">Snapshot of {_e(_ts(cur.ts))}: {hb(cur.total_bytes)} in {cur.total_entries:,} entries.</p>'
-            f'{bars}<table><tr><th>Family</th><th class="num">Entries</th><th class="num">Files</th>'
-            f'<th class="num">Size</th><th>Newest</th><th>Trend</th></tr>{rows}</table>')
+            f'{bars}'
+            + _tbl(f'<tr><th>Family</th><th class="num">Entries</th><th class="num">Files</th>'
+                   f'<th class="num">Size</th><th>Newest</th><th>Trend</th></tr>{rows}'))
 
 
 def _growth_section(d: ReportData) -> str:
@@ -353,7 +361,7 @@ def _flow_section(d: ReportData) -> str:
         body = "".join(
             f'<tr><td>{_e(f)}</td>' + "".join(f'<td class="num">{v.get(x, 0)}</td>' for x in days) + "</tr>"
             for f, v in d.new_per_day.items())
-        rows = f'<h3>New entries per day</h3><table><tr><th>Family</th>{head}</tr>{body}</table>'
+        rows = '<h3>New entries per day</h3>' + _tbl(f'<tr><th>Family</th>{head}</tr>{body}')
     return _flow_chart(d.per_day) + verdict + rows
 
 
@@ -374,6 +382,14 @@ def _age_section(d: ReportData) -> str:
               'and never overstates what is safe.</p>')
 
 
+def _copy_btn(text: str) -> str:
+    return f'<button type="button" class="copy" data-copy="{_e(text)}" title="Copy to clipboard">Copy</button>'
+
+
+def _tbl(inner: str) -> str:
+    return f'<div class="tbl-wrap"><table>{inner}</table></div>'
+
+
 def _locked_section(d: ReportData) -> str:
     out = ""
     if d.orphans:
@@ -381,16 +397,16 @@ def _locked_section(d: ReportData) -> str:
             f'<tr><td>{_e(o["name"])}</td><td class="num">{o["count"]}</td><td class="num">{o["age_h"]:.1f} h</td>'
             f'<td>{_e(", ".join(o["procs"]))}</td></tr>' for o in d.orphans)
         out += ('<h3>Orphan process groups (parent is dead, nothing will clean these up)</h3>'
-                f'<table><tr><th>Entry</th><th class="num">Procs</th><th class="num">Age</th><th>Processes</th></tr>{rows}</table>'
-                '<p>Fix: <code>yuma reap --execute --clean</code></p>')
+                + _tbl(f'<tr><th>Entry</th><th class="num">Procs</th><th class="num">Age</th><th>Processes</th></tr>{rows}')
+                + '<p>Fix: <code>yuma reap --execute --clean</code> ' + _copy_btn("yuma reap --execute --clean") + '</p>')
     else:
         out += '<p class="ok">No orphan process groups.</p>'
     if d.locked:
         rows = "".join(
-            f'<tr><td class="path">{_e(x["path"])}</td><td class="num">{_e(hb(x["size"]))}</td>'
+            f'<tr><td class="path">{_e(x["path"])} {_copy_btn(x["path"])}</td><td class="num">{_e(hb(x["size"]))}</td>'
             f'<td>{_e(", ".join(x["owners"]) or x["reason"])}</td></tr>' for x in d.locked)
         out += ('<h3>Locked files from recent cleans</h3>'
-                f'<table><tr><th>File</th><th class="num">Size</th><th>Held by</th></tr>{rows}</table>')
+                + _tbl(f'<tr><th>File</th><th class="num">Size</th><th>Held by</th></tr>{rows}'))
     else:
         out += '<p class="muted">No locked files recorded in recent cleans.</p>'
     return out
@@ -407,9 +423,9 @@ def _effect_section(d: ReportData) -> str:
         for r in reversed(d.runs[-15:]))
     tot = sum(r["bytes_freed"] or 0 for r in d.runs)
     return (f'<p>{len(d.runs)} run(s), {_e(hb(tot))} freed in total.</p>'
-            f'<table><tr><th>When</th><th>By</th><th>Target</th><th class="num">Freed</th><th class="num">Files</th>'
-            f'<th class="num">Locked</th><th class="num">Time</th><th class="num">Files/s</th></tr>{rows}</table>'
-            f'<h3>Throughput</h3>{_throughput_chart(d.runs)}'
+            + _tbl(f'<tr><th>When</th><th>By</th><th>Target</th><th class="num">Freed</th><th class="num">Files</th>'
+                   f'<th class="num">Locked</th><th class="num">Time</th><th class="num">Files/s</th></tr>{rows}')
+            + f'<h3>Throughput</h3>{_throughput_chart(d.runs)}'
             '<p class="muted">Files per second drifting down while workers stay the same points at antivirus '
             'scanning the temp folder.</p>')
 
@@ -430,8 +446,8 @@ def _quarantine_section(d: ReportData) -> str:
     return (f'<p>{_e(hb(q["bytes"]))} held in {len(q["runs"])} run(s), oldest {_e(_ts(q["oldest"]))}, next auto-purge in '
             f'{max(0, q["next_purge_days"]):.1f} days (keep {d.keep_days}). Runs with a restore: '
             f'{q["runs_with_restore"]} ({d.restore_events} restore command(s) logged).</p>{verdict}'
-            f'<table><tr><th>Run</th><th class="num">Files</th><th class="num">Size</th>'
-            f'<th class="num">Restored</th><th class="num">Days left</th></tr>{rows}</table>')
+            + _tbl(f'<tr><th>Run</th><th class="num">Files</th><th class="num">Size</th>'
+                   f'<th class="num">Restored</th><th class="num">Days left</th></tr>{rows}'))
 
 
 def _excluded_section(d: ReportData) -> str:
@@ -446,7 +462,7 @@ def _excluded_section(d: ReportData) -> str:
     hidden = sum(e.bytes for e in a.excluded)
     skipped = sum(r["skipped_excluded"] or 0 for r in d.runs[-5:])
     return (f'<p>{_e(hb(hidden))} sits in excluded entries that yuma never cleans. If this grows, an exclude is hiding real bloat.</p>'
-            f'<table><tr><th>Entry</th><th>Excluded by</th><th class="num">Size</th><th class="num">Files</th></tr>{rows}</table>'
+            + _tbl(f'<tr><th>Entry</th><th>Excluded by</th><th class="num">Size</th><th class="num">Files</th></tr>{rows}')
             + (f'<p class="muted">Excluded items skipped in the last 5 runs: {skipped:,}.</p>' if skipped else "") + links)
 
 
@@ -462,9 +478,12 @@ def _treemap_section(d: ReportData) -> str:
 
 _TREEMAP_JS = r"""
 (function(){
-const W=760,H=380,svg=document.getElementById('tm'),crumbs=document.getElementById('crumbs');
+const W=760,H=380,NS='http://www.w3.org/2000/svg',svg=document.getElementById('tm'),crumbs=document.getElementById('crumbs');
 const fmt=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GB':n>=1048576?(n/1048576).toFixed(0)+' MB':(n/1024).toFixed(0)+' KB';
 let path=[TREE];
+function svgEl(tag,attrs,text){const e=document.createElementNS(NS,tag);
+ if(attrs)Object.entries(attrs).forEach(([k,v])=>e.setAttribute(k,String(v)));
+ if(text!=null)e.textContent=text;return e;}
 function worst(row,side){const s=row.reduce((a,b)=>a+b,0);return Math.max(side*side*Math.max(...row)/(s*s),s*s/(side*side*Math.min(...row)));}
 function squarify(items,x,y,w,h){const total=items.reduce((a,b)=>a+b.v,0),k=w*h/total,areas=items.map(i=>i.v*k),out=[];let i=0;
  while(i<items.length){const side=Math.min(w,h);let row=[areas[i]],j=i+1;
@@ -474,18 +493,28 @@ function squarify(items,x,y,w,h){const total=items.reduce((a,b)=>a+b.v,0),k=w*h/
   else{const rh=s/w;let cx=x;row.forEach((a,m)=>{const rw=a/rh;out.push({n:items[i+m],x:cx,y:y,w:rw,h:rh});cx+=rw;});y+=rh;h-=rh;}
   i=j;}
  return out;}
-function draw(){const node=path[path.length-1];svg.innerHTML='';
- crumbs.innerHTML=path.map((p,i)=>'<a href="#" data-i="'+i+'">'+p.name+'</a>').join(' / ')+' ('+fmt(node.bytes)+')';
- crumbs.querySelectorAll('a').forEach(a=>a.onclick=e=>{e.preventDefault();path=path.slice(0,+a.dataset.i+1);draw();});
+function draw(){const node=path[path.length-1];svg.replaceChildren();crumbs.replaceChildren();
+ path.forEach((p,i)=>{if(i>0)crumbs.appendChild(document.createTextNode(' / '));
+  const a=document.createElement('a');a.href='#';a.textContent=p.name;
+  a.onclick=e=>{e.preventDefault();path=path.slice(0,i+1);draw();};crumbs.appendChild(a);});
+ crumbs.appendChild(document.createTextNode(' ('+fmt(node.bytes)+')'));
  const kids=(node.children||[]).filter(k=>k.bytes>0).map(k=>({n:k,v:k.bytes})).sort((a,b)=>b.v-a.v);
- if(!kids.length){svg.innerHTML='<text x="10" y="24" class="axis">'+node.name+': '+fmt(node.bytes)+', '+node.files+' files (no further detail)</text>';return;}
- squarify(kids,0,0,W,H).forEach((r,i)=>{const n=r.n.n,g=document.createElementNS('http://www.w3.org/2000/svg','g');
-  const drill=n.children&&n.children.length;
-  g.innerHTML='<rect class="tm s'+(i%8)+'" x="'+(r.x+1)+'" y="'+(r.y+1)+'" width="'+Math.max(0,r.w-2)+'" height="'+Math.max(0,r.h-2)+
-   '" rx="3"'+(drill?' style="cursor:pointer"':'')+'><title>'+n.name+' '+fmt(n.bytes)+' / '+n.files+' files</title></rect>'+
-   (r.w>70&&r.h>30?'<text class="tmt" x="'+(r.x+7)+'" y="'+(r.y+18)+'">'+n.name.slice(0,Math.floor(r.w/7))+'</text><text class="tmt sm" x="'+(r.x+7)+'" y="'+(r.y+33)+'">'+fmt(n.bytes)+'</text>':'');
+ if(!kids.length){svg.appendChild(svgEl('text',{x:10,y:24,'class':'axis'},node.name+': '+fmt(node.bytes)+', '+node.files+' files (no further detail)'));return;}
+ squarify(kids,0,0,W,H).forEach((r,i)=>{const n=r.n.n,g=svgEl('g'),drill=!!(n.children&&n.children.length);
+  const rect=svgEl('rect',{'class':'tm s'+(i%8),x:r.x+1,y:r.y+1,width:Math.max(0,r.w-2),height:Math.max(0,r.h-2),rx:3});
+  if(drill){rect.style.cursor='pointer';g.setAttribute('tabindex','0');g.setAttribute('role','button');
+   g.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();path.push(n);draw();}};}
+  rect.appendChild(svgEl('title',null,n.name+' '+fmt(n.bytes)+' / '+n.files+' files'));g.appendChild(rect);
+  if(r.w>70&&r.h>30){g.appendChild(svgEl('text',{'class':'tmt',x:r.x+7,y:r.y+18},n.name.slice(0,Math.floor(r.w/7))));
+   g.appendChild(svgEl('text',{'class':'tmt sm',x:r.x+7,y:r.y+33},fmt(n.bytes)));}
   if(drill)g.onclick=()=>{path.push(n);draw();};svg.appendChild(g);});}
 draw();})();
+"""
+
+_COPY_JS = r"""
+document.addEventListener('click',e=>{const b=e.target.closest('button.copy');if(!b||!navigator.clipboard)return;
+ navigator.clipboard.writeText(b.dataset.copy||'').then(()=>{const old=b.textContent;b.textContent='Copied';
+  setTimeout(()=>{b.textContent=old},1400)}).catch(()=>{})});
 """
 
 _CSS = """
@@ -498,10 +527,15 @@ main{max-width:860px;margin:0 auto;padding:1rem 16px 3rem}h1{font-size:1.4rem;ma
 h2{font-size:1.1rem;margin:0 0 .6rem}h3{font-size:.95rem;margin:1rem 0 .3rem}
 section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:1rem;margin:1rem 0}
 svg{width:100%;height:auto;display:block}.grid{stroke:var(--line)}.axis{fill:var(--mut);font-size:11px}
+.tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 table{border-collapse:collapse;width:100%;margin:.4rem 0}td,th{border-bottom:1px solid var(--line);padding:.3rem .5rem;text-align:left;vertical-align:top}
+tr:hover td{background:color-mix(in srgb,var(--fg) 4%,transparent)}
 .num{text-align:right;font-variant-numeric:tabular-nums}.muted{color:var(--mut)}.ok{color:var(--ok)}.bad{color:var(--bad)}
 .path{word-break:break-all;font-family:ui-monospace,Consolas,monospace;font-size:12px}code{background:var(--line);padding:0 .3em;border-radius:3px}
+.copy{font:11px/1.2 system-ui,sans-serif;color:var(--mut);background:transparent;border:1px solid var(--line);border-radius:4px;padding:1px 6px;margin-left:6px;cursor:pointer;vertical-align:middle}
+.copy:hover{color:var(--fg);border-color:var(--mut)}:focus-visible{outline:2px solid var(--s0);outline-offset:2px}
 .bar{fill:var(--s0)}.leak{fill:var(--s1);background:var(--s1)}.freed{fill:var(--s2);background:var(--s2)}
+.pt{fill:transparent;stroke:transparent;cursor:crosshair}.pt:hover{fill:var(--fg)}
 .legend{display:flex;flex-wrap:wrap;gap:.3rem 1rem;color:var(--mut);font-size:12px}.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
 polyline.s0,.sw.s0{stroke:var(--s0);background:var(--s0)}polyline.s1,.sw.s1{stroke:var(--s1);background:var(--s1)}
 polyline.s2,.sw.s2{stroke:var(--s2);background:var(--s2)}polyline.s3,.sw.s3{stroke:var(--s3);background:var(--s3)}
@@ -513,6 +547,8 @@ rect.tm.s4{fill:var(--s4)}rect.tm.s5{fill:var(--s5)}rect.tm.s6{fill:var(--s6)}re
 .tag{font-size:11px;padding:0 .4em;border-radius:3px}.tag.fixed{color:var(--ok)}.tag.regressed{color:var(--bad)}.tag.ongoing{color:var(--warn)}
 .score{display:flex;align-items:baseline;gap:.6rem}.score b{font-size:3rem;line-height:1}.score.good b{color:var(--ok)}
 .score.fair b{color:var(--warn)}.score.poor b{color:var(--bad)}.score span{color:var(--mut)}
+@media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
+@media print{body{background:#fff;color:#000}section{break-inside:avoid;border-color:#ccc}.copy{display:none}}
 """
 
 
@@ -537,4 +573,5 @@ def render_report(d: ReportData) -> str:
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>yuma report</title>'
             f'<style>{_CSS}</style></head><body><main><h1>yuma report</h1>'
-            f'<p class="muted">Last {d.days} days, generated {_e(_ts(d.generated))}. {summary}.</p>{body}</main></body></html>')
+            f'<p class="muted">Last {d.days} days, generated {_e(_ts(d.generated))}. {summary}.</p>'
+            f'{body}</main><script>{_COPY_JS}</script></body></html>')

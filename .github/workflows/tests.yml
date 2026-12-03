@@ -10,16 +10,27 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e . pytest
-      - run: python -m pytest tests -q
+      - name: Bytecode compile check
+        run: python -m compileall -q yuma tests
+      - name: Pytest suite
+        run: python -m pytest tests -q
+      - name: Fake-macOS check (Windows)
+        if: runner.os == 'Windows' && matrix.python-version == '3.12'
+        shell: pwsh
+        run: |
+          $env:YUMA_FAKE_MACOS = '1'
+          python -m pytest tests -q
       - name: CLI smoke
         run: |
           python -m yuma --help
           python -m yuma scan --no-record
           python -m yuma status
+          python -m yuma doctor --brief

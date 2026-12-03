@@ -33,20 +33,24 @@ from yuma.snapshot import Snapshot, take_snapshot
 from yuma.store import Store
 
 
+def _tick_delta_ms(now_tick: int, last_tick: int) -> int:
+    """Unsigned 32-bit modular difference between GetTickCount() and LASTINPUTINFO.dwTime.
+    Safe past 24.85 days (signed int32 overflow) and 49.7 days (uint32 wraparound)."""
+    return ((now_tick & 0xFFFFFFFF) - (last_tick & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
 def idle_seconds() -> float:
     """Seconds since the last keyboard/mouse input. 0 when it cannot be read."""
     if sys.platform == "darwin":
         return mac_idle_seconds()
     if sys.platform != "win32":
         return 0.0
+    from yuma._win32 import last_input_ticks
 
-    class LASTINPUTINFO(ctypes.Structure):
-        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
-    info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
-    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+    ticks = last_input_ticks()
+    if ticks is None:
         return 0.0
-    return max(0.0, (ctypes.windll.kernel32.GetTickCount() - info.dwTime) / 1000.0)
+    return _tick_delta_ms(ticks[0], ticks[1]) / 1000.0
 
 
 def parse_hid_idle(text: str) -> float | None:
@@ -239,13 +243,20 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
             notify(title, body)
 
     # 2. alerts, with cooldown so one leak is not announced every 15 minutes
+    new_alerts: list[Alert] = []
+    alert_events: list[dict] = []
     for a in detect(prev, snap, policy):
         if store.recently("alert", a.key, policy.alert_cooldown_hours * 3600, now):
             continue
         rep.alerts.append(a)
-        store.add_event("alert", a.message, key=a.key, family=a.family, dry_run=dry_run,
-                        data={"kind": a.kind, "severity": a.severity}, ts=now)
-        say("yuma: " + a.kind, a.message)
+        new_alerts.append(a)
+        alert_events.append({"kind": "alert", "message": a.message, "key": a.key, "family": a.family,
+                             "dry_run": dry_run, "data": {"kind": a.kind, "severity": a.severity}, "ts": now})
+    store.add_events(alert_events)
+    if len(new_alerts) == 1:
+        say("yuma: " + new_alerts[0].kind, new_alerts[0].message)
+    elif len(new_alerts) > 1:
+        say(f"yuma: {len(new_alerts)} alerts", " | ".join(a.message for a in new_alerts))
 
     # 3. orphan processes holding temp dirs
     procs = procs_fn()
@@ -335,8 +346,10 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
             store.add_event("suggest", msg, key=p.name, family=p.name, ts=now)
             say("yuma: suggestion", msg)
     if rep.actions.bytes_freed:
-        say("yuma: cleaned", f"{rep.actions.bytes_freed // 1024**2} MB quarantined/deleted "
-                             f"({rep.trigger}). Undo: yuma restore {rep.actions.quarantine_run}")
+        qrun = rep.actions.quarantine_run
+        verb = "quarantined" if qrun else "permanently deleted"
+        undo_hint = f". Undo: yuma restore {qrun}" if qrun else ""
+        say("yuma: cleaned", f"{rep.actions.bytes_freed // 1024**2} MB {verb} ({rep.trigger}){undo_hint}")
 
     # 5. Claude Code scratch, package caches, hiberfil.sys: the first two walk folders, so full ticks only
     if snap.full:

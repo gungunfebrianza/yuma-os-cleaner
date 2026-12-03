@@ -10,6 +10,7 @@ import gzip
 import json
 import os
 import shutil
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -18,6 +19,7 @@ from pathlib import Path
 DETAIL_KEEP_DAYS = 30
 MAX_SUMMARY_BYTES = 20 * 1024**2  # audit.jsonl above this rotates to audit.jsonl.1
 TOP_FOLDERS = 5
+MAX_TRACKED_FOLDERS = 2000
 
 
 def _top_folder(path: str) -> str:
@@ -39,37 +41,54 @@ class AuditLogger:
         self._pending: dict[str, dict] = {}  # target -> {"files", "size", "folders": {folder: bytes}}
         self._detail = None
         self._registered = False
+        self._lock = threading.RLock()
         _compact_legacy(self.path, self.runs_dir)
 
+    def __enter__(self) -> "AuditLogger":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.flush()
+
     def log_delete(self, target: str, path: str, size: int) -> None:
-        agg = self._pending.setdefault(target, {"files": 0, "size": 0, "folders": {}})
-        agg["files"] += 1
-        agg["size"] += size
-        folder = _top_folder(path)
-        agg["folders"][folder] = agg["folders"].get(folder, 0) + size
-        if self._detail is None:
-            self.runs_dir.mkdir(parents=True, exist_ok=True)
-            self._detail = gzip.open(self.runs_dir / f"{self.run_id}.jsonl.gz", "at", encoding="utf-8")
-        self._detail.write(json.dumps({"target": target, "path": path, "size": size}) + "\n")
-        if not self._registered:
-            atexit.register(self._flush_at_exit)  # a caller that forgets flush() still gets its summary
-            self._registered = True
+        with self._lock:
+            agg = self._pending.setdefault(target, {"files": 0, "size": 0, "folders": {}})
+            agg["files"] += 1
+            agg["size"] += size
+            folder = _top_folder(path)
+            folders = agg["folders"]
+            folders[folder] = folders.get(folder, 0) + size
+            if len(folders) > MAX_TRACKED_FOLDERS:
+                # Bound memory on huge runs while retaining the heaviest folders accurately.
+                kept = sorted(folders.items(), key=lambda kv: -kv[1])[: MAX_TRACKED_FOLDERS // 4]
+                agg["folders"] = dict(kept)
+            if self._detail is None:
+                self.runs_dir.mkdir(parents=True, exist_ok=True)
+                self._detail = gzip.open(self.runs_dir / f"{self.run_id}.jsonl.gz", "at", encoding="utf-8")
+            self._detail.write(json.dumps({"target": target, "path": path, "size": size}) + "\n")
+            if not self._registered:
+                atexit.register(self._flush_at_exit)  # a caller that forgets flush() still gets its summary
+                self._registered = True
 
     def flush(self) -> None:
         """Write one summary line per target and close the detail file. Safe to call repeatedly."""
-        if self._detail is not None:
-            self._detail.close()
-            self._detail = None
-        if not self._pending:
-            return
-        ts = datetime.now().isoformat(timespec="seconds")
-        with open(self.path, "a", encoding="utf-8") as f:
-            for target, agg in self._pending.items():
-                top = sorted(agg["folders"].items(), key=lambda kv: -kv[1])[:TOP_FOLDERS]
-                f.write(json.dumps({"ts": ts, "target": target, "files": agg["files"], "size": agg["size"],
-                                    "run": self.run_id, "top": [[p, b] for p, b in top]}) + "\n")
-        self._pending.clear()
-        self._rotate()
+        with self._lock:
+            if self._detail is not None:
+                self._detail.close()
+                self._detail = None
+            if self._registered:
+                atexit.unregister(self._flush_at_exit)
+                self._registered = False
+            if not self._pending:
+                return
+            ts = datetime.now().isoformat(timespec="seconds")
+            with open(self.path, "a", encoding="utf-8") as f:
+                for target, agg in self._pending.items():
+                    top = sorted(agg["folders"].items(), key=lambda kv: -kv[1])[:TOP_FOLDERS]
+                    f.write(json.dumps({"ts": ts, "target": target, "files": agg["files"], "size": agg["size"],
+                                        "run": self.run_id, "top": [[p, b] for p, b in top]}) + "\n")
+            self._pending.clear()
+            self._rotate()
 
     def _flush_at_exit(self) -> None:
         try:
@@ -143,9 +162,11 @@ def _compact_legacy(path: Path, runs_dir: Path) -> None:
     archive = runs_dir / f"legacy-{datetime.now():%Y%m%d-%H%M%S}.jsonl.gz"
     with open(path, "rb") as src, gzip.open(archive, "wb") as dst:
         shutil.copyfileobj(src, dst)
-    tmp = path.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        for (_day, target), agg in sorted(days.items()):
-            f.write(json.dumps({"ts": agg["last"], "target": target, "files": agg["files"], "size": agg["size"],
-                                "run": "legacy", "top": []}) + "\n")
-    os.replace(tmp, path)
+    from yuma.fsio import atomic_write_text
+
+    lines = [
+        json.dumps({"ts": agg["last"], "target": target, "files": agg["files"], "size": agg["size"],
+                    "run": "legacy", "top": []})
+        for (_day, target), agg in sorted(days.items())
+    ]
+    atomic_write_text(path, ("\n".join(lines) + "\n") if lines else "")

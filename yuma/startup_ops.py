@@ -9,11 +9,12 @@ Rules every change follows:
 """
 import ctypes
 import json
+import os
 import sys
 import time
 from dataclasses import dataclass
 
-from yuma import bootperf
+from yuma import bootperf, startup as _startup_mod
 from yuma.paths import state_dir
 from yuma.startup import StartupItem, WinBackend, boot_cost, running_stats, scan, set_state
 from yuma.startup_kb import PROFILE_DISABLES
@@ -121,6 +122,12 @@ def load_profiles() -> dict:
         return {}
 
 
+def _write_profiles_atomic(data: dict) -> None:
+    from yuma.fsio import atomic_write_text
+
+    atomic_write_text(_profiles_file(), json.dumps(data, indent=1))
+
+
 def save_profile(name: str, items: list[StartupItem]) -> dict:
     """Remember which items are on and off right now."""
     togglable = [i for i in items if i.can_toggle]
@@ -128,7 +135,7 @@ def save_profile(name: str, items: list[StartupItem]) -> dict:
             "saved": time.time()}
     all_profiles = load_profiles()
     all_profiles[name] = prof
-    _profiles_file().write_text(json.dumps(all_profiles, indent=1), encoding="utf-8")
+    _write_profiles_atomic(all_profiles)
     return prof
 
 
@@ -137,7 +144,7 @@ def delete_profile(name: str) -> bool:
     if name not in profiles:
         return False
     del profiles[name]
-    _profiles_file().write_text(json.dumps(profiles, indent=1), encoding="utf-8")
+    _write_profiles_atomic(profiles)
     return True
 
 
@@ -190,31 +197,21 @@ def visible_window_pids() -> set[int]:
     """PIDs owning a visible, titled top-level window. Empty when it cannot be read."""
     if sys.platform != "win32":
         return set()
-    user32, pids = ctypes.windll.user32, set()
-    proto = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    from yuma._win32 import visible_window_pids as _win_visible
 
-    def cb(hwnd, _):
-        if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
-            pid = ctypes.c_ulong()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            pids.add(pid.value)
-        return True
-
-    try:
-        user32.EnumWindows(proto(cb), 0)
-    except Exception:  # noqa: BLE001
-        return set()
-    return pids
+    return _win_visible()
 
 
 def update_usage(store: Store, items: list[StartupItem], now: float, procs: dict, window_pids: set[int]) -> None:
+    rows = []
     for it in items:
         if not it.can_toggle or not it.target:
             continue
         p = procs.get(it.target.lower())
         running = bool(p)
         window = running and any(pid in window_pids for pid in p["pids"])
-        store.startup_usage_bump(it.key, now, running, window)
+        rows.append((it.key, now, running, window))
+    store.startup_usage_bump_many(rows)
 
 
 def attach_usage(store: Store, items: list[StartupItem], now: float, min_days: float = 7.0) -> None:
@@ -236,8 +233,12 @@ def scan_with_history(store: Store, b=None, *, now: float | None = None, track: 
     """Full scan plus usage tracking. `track=False` leaves the usage table alone (read-only callers)."""
     b = b or WinBackend()
     now = now if now is not None else time.time()
+    try:
+        procs = _startup_mod.running_stats()
+    except Exception:  # noqa: BLE001
+        procs = {}
     items = scan(b, include_system=include_system, yuma_touched=store.startup_touched_services(),
-                 measured=bootperf.measured_by_target(store))
+                 measured=bootperf.measured_by_target(store), procs=procs)
     if track:
         try:
             bootperf.record_boot(store, items)
@@ -245,7 +246,7 @@ def scan_with_history(store: Store, b=None, *, now: float | None = None, track: 
         except Exception:  # noqa: BLE001 - boot history is a bonus signal
             pass
         try:
-            update_usage(store, items, now, running_stats(), visible_window_pids())
+            update_usage(store, items, now, procs, visible_window_pids())
         except Exception:  # noqa: BLE001 - usage is a bonus signal
             pass
     attach_usage(store, items, now, unused_days)

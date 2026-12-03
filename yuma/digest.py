@@ -129,18 +129,33 @@ def _spark(points: list[tuple[float, int]], w: int = 420, h: int = 60) -> str:
 
 def render_html(d: Digest, top: int = 15) -> str:
     rows = "".join(
-        f"<tr><td>{html.escape(o.family)}</td><td>{o.inflow_entries}</td><td>{_hb(o.inflow_bytes)}</td>"
-        f"<td>{o.now_entries}</td><td>{_hb(o.now_bytes)}</td><td>{html.escape(o.trend)}</td></tr>"
+        f'<tr><td>{html.escape(o.family)}</td><td class="num">{o.inflow_entries:,}</td>'
+        f'<td class="num">{_hb(o.inflow_bytes)}</td><td class="num">{o.now_entries:,}</td>'
+        f'<td class="num">{_hb(o.now_bytes)}</td>'
+        f'<td><span class="tag {html.escape(o.trend)}">{html.escape(o.trend)}</span></td></tr>'
         for o in d.offenders[:top])
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-    return f"""<!doctype html><meta charset="utf-8"><title>yuma digest</title>
-<style>body{{font:14px system-ui;margin:2rem auto;max-width:860px;padding:0 1rem}}
-table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #8884;padding:.35rem .5rem;text-align:left}}
-h1{{font-size:1.3rem}}</style>
-<h1>yuma digest, last {d.days} days <small>({stamp})</small></h1>
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>yuma digest</title>
+<style>
+:root{{--bg:#fafaf8;--fg:#1c1c1a;--mut:#6b6b66;--line:#0002;--card:#fff;--ok:#15803d;--bad:#b91c1c;--warn:#b45309;--acc:#2563eb}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#151514;--fg:#e8e8e4;--mut:#9a9a93;--line:#fff3;--card:#1e1e1c;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--acc:#60a5fa}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,Segoe UI,sans-serif}}
+main{{max-width:860px;margin:0 auto;padding:1.5rem 16px 3rem}}
+section{{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:1rem;margin:1rem 0}}
+h1{{font-size:1.35rem;margin:0 0 .3rem}}h2{{font-size:1rem;margin:0 0 .6rem}}.muted{{color:var(--mut)}}
+.tbl-wrap{{overflow-x:auto;-webkit-overflow-scrolling:touch}}
+table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid var(--line);padding:.35rem .5rem;text-align:left}}
+.num{{text-align:right;font-variant-numeric:tabular-nums}}
+.tag.fixed{{color:var(--ok)}}.tag.regressed{{color:var(--bad)}}.tag.ongoing{{color:var(--warn)}}
+svg{{width:100%;height:auto;display:block}}
+@media print{{body{{background:#fff;color:#000}}section{{break-inside:avoid;border-color:#ccc}}}}
+</style></head><body><main>
+<h1>yuma digest, last {d.days} days <small class="muted">({stamp})</small></h1>
 <p>Freed by automatic actions: <b>{_hb(d.freed_bytes)}</b> &middot; orphan groups reaped: <b>{d.reaped_groups}</b>
 &middot; alerts: <b>{d.alerts}</b></p>
-<h2>Temp size</h2>{_spark(d.totals)}
-<h2>Top offenders</h2>
-<table><tr><th>Family</th><th>New entries</th><th>Growth</th><th>Entries now</th><th>Size now</th><th>Trend</th></tr>{rows}</table>
+<section><h2>Temp size</h2>{_spark(d.totals)}</section>
+<section><h2>Top offenders</h2>
+<div class="tbl-wrap"><table><tr><th>Family</th><th class="num">New entries</th><th class="num">Growth</th><th class="num">Entries now</th><th class="num">Size now</th><th>Trend</th></tr>{rows}</table></div></section>
+</main></body></html>
 """

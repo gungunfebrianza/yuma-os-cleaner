@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from yuma.cleaner import DEFAULT_EXCLUDES, Matcher, _walk, _WalkStats, is_reparse_point
+from yuma._win32 import DRIVE_FIXED, drive_type
 from yuma.families import family_of
 from yuma.paths import temp_roots
 
@@ -95,6 +96,15 @@ def _add_sessions(snap: Snapshot, roots: list[str]) -> None:
                                          oldest=s.last_active, newest=s.last_active, sample=s.path)
 
 
+def _effective_workers(roots: list[str], requested: int, jobs: int) -> int:
+    """Avoid turning a full scan into an I/O storm, especially on removable/network volumes."""
+    cap = 8
+    if os.name == "nt":
+        kinds = {drive_type(os.path.splitdrive(os.path.abspath(r))[0] + "\\") for r in roots if r}
+        cap = 4 if kinds and kinds <= {DRIVE_FIXED} else 2
+    return max(1, min(requested, cap, max(1, jobs)))
+
+
 def take_snapshot(roots: list[str] | None = None, full: bool = True, excludes: list[str] | None = None,
                   workers: int = 8, now: float | None = None) -> Snapshot:
     roots = roots if roots is not None else temp_roots()
@@ -109,7 +119,7 @@ def take_snapshot(roots: list[str] | None = None, full: bool = True, excludes: l
     measured: dict[str, tuple[int, int, float, float]] = {}
     if full:
         dirs = [p for p, _n, st in entries if statmod.S_ISDIR(st.st_mode)]
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=_effective_workers(roots, workers, len(dirs))) as pool:
             for path, res in zip(dirs, pool.map(_measure_dir, dirs)):
                 measured[path] = res
 

@@ -3,6 +3,7 @@ import atexit
 import json
 import os
 import struct
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -262,15 +263,66 @@ def test_sandbox_sanitizes_app_name():
 def test_web_and_report_html_safety_and_micro_ux(tmp_path):
     assert "innerHTML" not in serve.LIVE_PAGE
     assert "syncTable" in serve.LIVE_PAGE and "pause-btn" in serve.LIVE_PAGE and "mconfirm" in serve.LIVE_PAGE
+    assert "Freeze display" in serve.LIVE_PAGE and "visibilitychange" in serve.LIVE_PAGE
+    assert "yuma-theme" in serve.LIVE_PAGE and "mselected" in serve.LIVE_PAGE and "revisions" in serve.LIVE_PAGE
     assert "innerHTML" not in startup_page.STARTUP_PAGE
     assert "confirm-bar" in startup_page.STARTUP_PAGE and "toast-undo" in startup_page.STARTUP_PAGE
-    assert "aria-sort" in startup_page.STARTUP_PAGE
+    assert "aria-sort" in startup_page.STARTUP_PAGE and "action-result" in startup_page.STARTUP_PAGE
+    assert "indeterminate" in startup_page.STARTUP_PAGE and "yuma-startup-sort" in startup_page.STARTUP_PAGE
 
     with Store(tmp_path / "r.db") as st:
         data = report.collect_report(st, Policy(), days=7, analysis=None, quarantine_base=tmp_path / "q")
     html_out = report.render_report(data)
     assert "innerHTML" not in html_out
     assert "@media print" in html_out and "prefers-reduced-motion" in html_out
+    assert "section-toggle" in html_out and "Report sections" in html_out and "back-top" in html_out
+
+
+def test_live_state_revisions_adaptive_interval_and_status_cache(tmp_path):
+    entries = {"n": 4}
+
+    def snap(_roots, full=False, now=None):
+        return Snapshot(ts=now or time.time(), full=full, free_bytes=10, disk_bytes=20,
+                        families={"stable": FamilyStat("stable", entries=entries["n"])})
+
+    state = serve.LiveState(Policy(), roots=[str(tmp_path)], interval=10, snapshot_fn=snap,
+                            store_factory=lambda: (_ for _ in ()).throw(AssertionError("status hit the store")))
+    # Keep this focused on quick-snapshot scheduling; each independently scheduled component has
+    # its own tests elsewhere.
+    state._orphans_at = state._mem_at = state._health_at = state._history_at = 10_000
+    for i in range(7):
+        state.sample_once(now=100 + i * 10)
+    status = state.status()
+    assert status["effective_interval"] == 30
+    assert status["revisions"]["temp"] == 7
+    assert status["events"] == [] and status["last_full"] is None
+    entries["n"] += 1
+    state.sample_once(now=200)
+    assert state.status()["effective_interval"] == 10
+
+
+def test_stale_startup_view_returns_immediately_while_refreshing(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+    calls = {"n": 0}
+
+    def scan(_store):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            entered.set()
+            release.wait(2)
+        return []
+
+    state = serve.LiveState(Policy(), startup_fn=scan, store_factory=lambda: Store(tmp_path / "startup.db"))
+    assert state.get_startup() == []
+    state._startup_at = 0
+    started = time.monotonic()
+    assert state.get_startup() == []
+    assert time.monotonic() - started < 0.2 and entered.wait(1)
+    release.set()
+    deadline = time.time() + 2
+    while state._startup_refreshing and time.time() < deadline:
+        time.sleep(0.01)
+    assert calls["n"] == 2 and not state._startup_refreshing
 
 
 # ---- 14. CLI micro-UX: NO_COLOR & expanded --json support ----

@@ -6,6 +6,7 @@ GET/HEAD are served. With `allow_changes` the /startup page can turn startup app
 need a per-run token, a JSON content type and a matching Origin. The default bind is loopback and the Host
 header is checked, so a web page on another origin cannot read the data through DNS rebinding.
 """
+import gzip
 import hmac
 import json
 import secrets
@@ -47,6 +48,9 @@ MEM_PRESSURE_COOLDOWN_S = 3600
 MEM_LEAK_COOLDOWN_S = 6 * 3600
 MEM_COMMIT_PCT = 0.95
 MEM_HOURLY_TOP = 8
+HISTORY_EVERY_S = 30
+ADAPTIVE_AFTER = 6
+ADAPTIVE_MAX_S = 60
 
 
 class LiveState:
@@ -67,6 +71,8 @@ class LiveState:
         self._startup: list | None = None
         self._startup_at = 0.0
         self._startup_lock = threading.Lock()
+        self._startup_scan_lock = threading.Lock()
+        self._startup_refreshing = False
         self._change_lock = threading.Lock()
         self.roots = roots if roots is not None else temp_roots()
         self._snapshot_fn, self._procs_fn, self._store_factory = snapshot_fn, procs_fn, store_factory
@@ -88,6 +94,14 @@ class LiveState:
         self._services: dict = {}
         self._services_at = 0.0
         self._error = ""
+        self._last_full: dict | None = None
+        self._events: list[dict] = []
+        self._history_at = 0.0
+        self._effective_interval = interval
+        self._stable_samples = 0
+        self._sample_fingerprint = None
+        self._revisions = {"temp": 0, "memory": 0, "health": 0, "orphans": 0, "history": 0}
+        self._resample = False
         self.stop = threading.Event()
         self.version = 0  # bumps on every sample, lets streams skip duplicates
         self._status_cache_ver = -1
@@ -104,14 +118,38 @@ class LiveState:
             self._latest, self._sample_ms, self._error = snap, ms, ""
             self._samples.append((snap.ts, snap.total_entries, snap.free_bytes))
             self._fam.append((snap.ts, {f: s.entries for f, s in snap.families.items()}))
-            self.version += 1
-            self._cond.notify_all()
+            self._revisions["temp"] += 1
         if snap.ts - self._orphans_at >= ORPHANS_EVERY_S:
             self._refresh_orphans(snap.ts)
         if snap.ts - self._mem_at >= MEM_EVERY_S:  # before health: the score reads the memory view
             self._refresh_memory(snap.ts)
         if snap.ts - self._health_at >= HEALTH_EVERY_S:
             self._refresh_health(snap)
+        self._refresh_history(snap.ts)
+        self._update_adaptive_interval(snap)
+        # Publish only after every due component has been refreshed.  This prevents an SSE
+        # subscriber from serializing a new temp sample with the previous memory/health view.
+        with self._cond:
+            self.version += 1
+            self._cond.notify_all()
+
+    def _update_adaptive_interval(self, snap: Snapshot) -> None:
+        """Back off quiet quick scans, returning to the requested interval on activity."""
+        fingerprint = (snap.total_entries, tuple(sorted((name, stat.entries) for name, stat in snap.families.items())))
+        if fingerprint == self._sample_fingerprint:
+            self._stable_samples += 1
+        else:
+            self._sample_fingerprint, self._stable_samples = fingerprint, 0
+            self._effective_interval = self.interval
+        if self._stable_samples >= ADAPTIVE_AFTER:
+            self._effective_interval = min(ADAPTIVE_MAX_S, max(self.interval, self.interval * 3))
+
+    def request_sample(self) -> None:
+        """Wake the sampler after an explicit action instead of waiting through a quiet backoff."""
+        with self._cond:
+            self._effective_interval = self.interval
+            self._resample = True
+            self._cond.notify_all()
 
     def _sample_memory(self):
         now = time.time()
@@ -136,6 +174,7 @@ class LiveState:
             self._error = f"memory scan failed: {e}"
         with self._lock:
             self._mem_view, self._mem_at = view, now
+            self._revisions["memory"] += 1
 
     @staticmethod
     def _mem_persist(store: Store, view: dict, now: float) -> None:
@@ -196,6 +235,7 @@ class LiveState:
             self._error = f"orphan scan failed: {e}"
         with self._lock:
             self._orphans, self._orphans_at = rows, now
+            self._revisions["orphans"] += 1
 
     def _refresh_health(self, snap: Snapshot) -> None:
         try:
@@ -215,21 +255,76 @@ class LiveState:
             self._error = f"health failed: {e}"
         with self._lock:
             self._health, self._health_at = value, snap.ts
+            self._revisions["health"] += 1
+
+    def _refresh_history(self, now: float, force: bool = False) -> None:
+        """Cache report/event data outside status(), the SSE serialization hot path."""
+        if not force and now - self._history_at < HISTORY_EVERY_S:
+            return
+        try:
+            store = self._store_factory()
+            try:
+                full = store.last_snapshot(full_only=True)
+                last_full = ({"ts": full.ts, "bytes": full.total_bytes, "files": full.total_files}
+                             if full else None)
+                events = store.events(since=now - 2 * 86400, limit=15)
+            finally:
+                store.close()
+        except Exception as e:  # noqa: BLE001
+            with self._lock:
+                self._error = self._error or f"history unavailable: {e}"
+            return
+        with self._lock:
+            self._last_full, self._events, self._history_at = last_full, events, now
+            self._revisions["history"] += 1
 
     def get_startup(self, refresh: bool = False) -> list | None:
         """Cached startup scan (slow: signatures, boot log). None when startup support is off."""
         if self.startup_fn is None:
             return None
+        now = time.time()
         with self._startup_lock:
-            if refresh or self._startup is None or time.time() - self._startup_at > STARTUP_TTL_S:
+            cached = self._startup
+            stale = cached is None or now - self._startup_at > STARTUP_TTL_S
+            if cached is not None and stale and not refresh and not self._startup_refreshing:
+                self._startup_refreshing = True
+                threading.Thread(target=self._refresh_startup_background, daemon=True).start()
+            if cached is not None and not refresh:
+                return cached
+            self._startup_refreshing = True
+        # Slow enumeration/signature work is serialized but does not hold the cache lock, so
+        # readers can continue using the last good view while it runs.
+        with self._startup_scan_lock:
+            with self._startup_lock:
+                already_refreshed = refresh and self._startup is not None and self._startup_at >= now
+                cache_is_fresh = (not refresh and self._startup is not None
+                                  and time.time() - self._startup_at <= STARTUP_TTL_S)
+                if already_refreshed or cache_is_fresh:
+                    self._startup_refreshing = False
+                    return self._startup
+            try:
                 store = self._store_factory()
                 try:
-                    self._startup = self.startup_fn(store)
+                    items = self.startup_fn(store)
                 finally:
                     store.close()
-                self._startup_at = time.time()
-                self.startup_cost = boot_cost(self._startup)
-            return self._startup
+            finally:
+                with self._startup_lock:
+                    self._startup_refreshing = False
+            with self._startup_lock:
+                self._startup, self._startup_at = items, time.time()
+                self.startup_cost = boot_cost(items)
+                return self._startup
+
+    def _refresh_startup_background(self) -> None:
+        try:
+            self.get_startup(refresh=True)
+        except Exception as e:  # noqa: BLE001
+            with self._lock:
+                self._error = f"startup scan failed: {e}"
+        finally:
+            with self._startup_lock:
+                self._startup_refreshing = False
 
     def _startup_loop(self) -> None:
         """Keeps the cached scan and the health score's startup part fresh, off the sampler thread."""
@@ -250,7 +345,10 @@ class LiveState:
             except Exception as e:  # noqa: BLE001
                 with self._lock:
                     self._error = f"sample failed: {e}"
-            self.stop.wait(self.interval)
+            with self._cond:
+                self._cond.wait_for(lambda: self.stop.is_set() or self._resample,
+                                    timeout=self._effective_interval)
+                self._resample = False
 
     # ---- read side ----
     def status_bytes(self) -> bytes:
@@ -276,9 +374,12 @@ class LiveState:
             snap, samples, fam_hist = self._latest, list(self._samples), list(self._fam)
             orphans, health, err, ms = list(self._orphans), self._health, self._error, self._sample_ms
             memory = self._mem_view
-        out = {"ts": now, "uptime_s": int(now - self.started), "interval": self.interval, "paused": is_paused(),
+            last_full, events, revisions = self._last_full, list(self._events), dict(self._revisions)
+        out = {"ts": now, "uptime_s": int(now - self.started), "interval": self.interval,
+               "effective_interval": self._effective_interval, "revisions": revisions, "paused": is_paused(),
                "roots": self.roots, "sample_ms": ms, "error": err, "health": health, "orphans": orphans,
-               "startup": self.startup_cost, "memory": memory, "temp": None, "families": [], "samples": [{"ts": t, "entries": e, "free": f} for t, e, f in samples]}
+               "startup": self.startup_cost, "memory": memory, "last_full": last_full, "events": events,
+               "temp": None, "families": [], "samples": [{"ts": t, "entries": e, "free": f} for t, e, f in samples]}
         if snap is not None:
             out["temp"] = {"ts": snap.ts, "entries": snap.total_entries, "free_bytes": snap.free_bytes,
                            "disk_bytes": snap.disk_bytes}
@@ -292,24 +393,14 @@ class LiveState:
             fams.sort(key=lambda f: (-abs(f["delta"]), -f["entries"]))
             out["families"] = fams[:TOP_FAMILIES]
             out["window_s"] = int(window)
-        try:
-            store = self._store_factory()
-            try:
-                full = store.last_snapshot(full_only=True)
-                out["last_full"] = ({"ts": full.ts, "bytes": full.total_bytes, "files": full.total_files}
-                                    if full else None)
-                out["events"] = store.events(since=now - 2 * 86400, limit=15)
-            finally:
-                store.close()
-        except Exception as e:  # noqa: BLE001
-            out["last_full"], out["events"] = None, []
-            out["error"] = out["error"] or f"history unavailable: {e}"
         return out
 
 
 # ---- startup API (pure functions over LiveState, so they are testable without HTTP) ----
 def startup_view(state: LiveState, refresh: bool = False) -> dict:
     items = state.get_startup(refresh) or []
+    with state._startup_lock:
+        refreshing, scan_ts = state._startup_refreshing, state._startup_at
     store = state._store_factory()
     try:
         log = [{k: e[k] for k in ("ts", "name", "action", "ok", "dry_run", "undone", "via", "detail")}
@@ -322,6 +413,7 @@ def startup_view(state: LiveState, refresh: bool = False) -> dict:
                  "about": BUILTIN_PROFILES.get(n) or f"saved: {len(custom[n]['enabled'])} on, {len(custom[n]['disabled'])} off"}
                 for n in profile_names()]
     return {"allow_changes": state.allow_changes, "admin": state.backend.is_admin(), "ts": time.time(),
+            "scan_ts": scan_ts, "refreshing": refreshing,
             "cost": boot_cost(items), "items": _items_with_ram(state, items), "suggestions": suggestions(items),
             "profiles": profiles, "log": log, "boot": boot}
 
@@ -363,6 +455,8 @@ def mem_action(state: LiveState, route: str, body: dict) -> tuple[int, dict]:
         finally:
             store.close()
         state._mem_at = 0.0  # resample soon so the page shows the effect
+        state.request_sample()
+        state._refresh_history(time.time(), force=True)
     return 200, {"dry_run": False, "closed": done, "refused": plan["refused"], "rss": plan["rss"]}
 
 
@@ -384,7 +478,10 @@ def startup_action(state: LiveState, route: str, body: dict) -> tuple[int, dict]
         return 404, {"error": "startup support is off"}
     dry = bool(body.get("dry_run"))
     with state._change_lock:
-        items = state.get_startup(refresh=True) or []
+        # The dashboard already has a keyed, cached view.  Avoid a full deep rescan before
+        # every action; the backend still validates/protects the selected item, then one
+        # authoritative scan below refreshes the resulting state.
+        items = state.get_startup(refresh=False) or []
         by_key = {i.key: i for i in items}
         store = state._store_factory()
         try:
@@ -446,8 +543,15 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body: bytes, ctype: str, *, nonce: str | None = None) -> None:
+        compress = (len(body) >= 4096 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                    and ctype != "text/event-stream")
+        if compress:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if compress:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -571,10 +675,10 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command == "HEAD":
             return
         last = -1
-        keepalive_every = max(1.0, self.state.interval / 2)
         last_sent = 0.0
         try:
             while not self.state.stop.is_set():
+                keepalive_every = max(5.0, self.state._effective_interval)
                 ver = self.state.version
                 if ver != last:
                     last = ver
@@ -587,7 +691,8 @@ class _Handler(BaseHTTPRequestHandler):
                     last_sent = time.monotonic()
                 with self.state._cond:
                     if self.state.version == last and not self.state.stop.is_set():
-                        self.state._cond.wait(timeout=min(0.5, keepalive_every))
+                        remaining = max(0.1, keepalive_every - (time.monotonic() - last_sent))
+                        self.state._cond.wait(timeout=remaining)
         except (BrokenPipeError, ConnectionError, OSError):
             return
 
@@ -639,50 +744,53 @@ def make_server(state: LiveState, host: str = "127.0.0.1", port: int = 6666,
 
 LIVE_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="yuma-token" content="__TOKEN__"><meta name="yuma-changes" content="__CHANGES__"><title>yuma live</title><style>
-:root{--bg:#fafaf8;--fg:#1c1c1a;--mut:#6b6b66;--line:#0002;--card:#fff;--ok:#15803d;--bad:#b91c1c;--warn:#b45309;--acc:#2563eb}
-@media (prefers-color-scheme:dark){:root{--bg:#151514;--fg:#e8e8e4;--mut:#9a9a93;--line:#fff3;--card:#1e1e1c;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--acc:#60a5fa}}
+:root{--bg:#fafaf8;--fg:#1c1c1a;--mut:#6b6b66;--line:#0002;--card:#fff;--ok:#15803d;--bad:#b91c1c;--warn:#b45309;--acc:#2563eb;--accfg:#fff}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#151514;--fg:#e8e8e4;--mut:#aaa9a2;--line:#fff3;--card:#1e1e1c;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--acc:#60a5fa;--accfg:#101827}}
+:root[data-theme=dark]{--bg:#151514;--fg:#e8e8e4;--mut:#aaa9a2;--line:#fff3;--card:#1e1e1c;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--acc:#60a5fa;--accfg:#101827}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,Segoe UI,sans-serif}
 main{max-width:980px;margin:0 auto;padding:1rem 16px 3rem}h1{font-size:1.3rem;margin:.6rem 0}h2{font-size:1rem;margin:0 0 .5rem}
-.top{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:.5rem}.muted{color:var(--mut)}
+.top{position:sticky;top:0;z-index:5;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;background:color-mix(in srgb,var(--bg) 94%,transparent);backdrop-filter:blur(8px);padding:.35rem 0}.muted{color:var(--mut)}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--bad);margin-right:6px}.dot.live{background:var(--ok)}.dot.stale{background:var(--warn)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
-section,.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.8rem 1rem;margin:12px 0}.grid .card{margin:0}
+section,.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;margin:12px 0}.grid .card{margin:0}.card.jump{cursor:pointer}.card.jump:hover{border-color:var(--acc)}
 .big{font-size:2rem;line-height:1.1;font-weight:600;font-variant-numeric:tabular-nums}.good{color:var(--ok)}.fair{color:var(--warn)}.poor{color:var(--bad)}
 .tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:.3rem .45rem;text-align:left;vertical-align:top}
 tbody tr:hover td{background:color-mix(in srgb,var(--fg) 4%,transparent)}
 .num{text-align:right;font-variant-numeric:tabular-nums}.up{color:var(--bad)}
 .chart-wrap{position:relative}svg{width:100%;height:64px;display:block}
-polyline{fill:none;stroke:var(--acc);stroke-width:2}
+polyline{fill:none;stroke:var(--acc);stroke-width:2}.threshold{stroke:var(--warn);stroke-width:1;stroke-dasharray:4 4;opacity:.55}.chart-dot{fill:var(--acc);stroke:var(--card);stroke-width:2}.crosshair{stroke:var(--mut);stroke-width:1;opacity:.5}
 .tip{font-size:12px;color:var(--mut);min-height:1.2em;font-variant-numeric:tabular-nums}
 .bad{color:var(--bad)}.warn{color:var(--warn)}
-button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.25rem .55rem;cursor:pointer}
-button:disabled{opacity:.45;cursor:not-allowed}button.pri{border-color:var(--acc);color:var(--acc)}button.danger{border-color:var(--bad);color:var(--bad)}
+button,select{min-height:36px;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:.35rem .7rem;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}button.pri{border-color:var(--acc);background:var(--acc);color:var(--accfg);font-weight:600}button.danger{border-color:var(--bad);background:var(--bad);color:#fff;font-weight:600}
 :focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:.5rem 0}
 .confirm-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:color-mix(in srgb,var(--bad) 8%,var(--card));border:1px solid var(--bad);border-radius:8px;padding:.55rem .8rem;margin:.5rem 0}
 .confirm-bar[hidden]{display:none}
-.banner{border-color:var(--warn);color:var(--warn)}a{color:var(--acc)}
+.banner{border-color:var(--warn);color:var(--warn)}a{color:var(--acc)}.tag{display:inline-block;border:1px solid currentColor;border-radius:999px;padding:.05rem .45rem;font-size:11px;font-weight:600}.tag.bad{color:var(--bad)}.tag.warn{color:var(--warn)}
 .ev{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-word}
+@media(max-width:680px){main{padding-inline:10px}.top{align-items:flex-start}.top .links{width:100%}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}button{min-height:44px}.tbl-wrap{overflow:visible}.tbl-wrap table,.tbl-wrap tbody{display:block}.tbl-wrap thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}.tbl-wrap tr{display:block;border:1px solid var(--line);border-radius:8px;padding:.35rem;margin:.5rem 0}.tbl-wrap td{display:grid;grid-template-columns:7rem minmax(0,1fr);gap:.5rem;border:0;text-align:left;padding:.25rem .4rem;word-break:break-word}.tbl-wrap td::before{content:attr(data-label);color:var(--mut);font-size:12px;font-weight:600}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body><main>
-<div class="top"><h1>yuma live</h1><div class="muted"><span id="dot" class="dot"></span><span id="conn">connecting</span>
+<div class="top"><h1>yuma live</h1><div class="muted links"><span id="dot" class="dot"></span><span id="conn">Connecting</span>
  <span id="fresh"></span>
- &middot; <button id="pause-btn" type="button" style="padding:1px 7px;font-size:12px">Pause</button>
+ &middot; <button id="pause-btn" type="button">Freeze display</button><button id="retry" type="button" hidden>Retry now</button><select id="theme" aria-label="Color theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
  &middot; <a href="/startup">startup apps</a> &middot; <a href="/report">report</a> &middot; <a href="/report?analyze=1">report + treemap</a> &middot; <a href="/api/status">json</a></div></div>
 <div id="banner" class="card banner" role="status" aria-live="polite" hidden></div>
 <div class="grid">
- <div class="card"><div class="muted">Health</div><div id="score" class="big">-</div><div id="grade" class="muted"></div></div>
- <div class="card"><div class="muted">Temp entries</div><div id="entries" class="big">-</div><div id="full" class="muted"></div></div>
- <div class="card"><div class="muted">Disk free</div><div id="free" class="big">-</div><div id="disk" class="muted"></div></div>
- <div class="card"><div class="muted">RAM used</div><div id="ram" class="big">-</div><div id="ramd" class="muted"></div></div>
- <div class="card"><div class="muted">Orphan groups</div><div id="orph" class="big">-</div><div id="samp" class="muted"></div></div>
+ <div class="card jump" data-target="health-sec" tabindex="0" role="link"><div class="muted">Health</div><div id="score" class="big">Loading…</div><div id="grade" class="muted"></div></div>
+ <div class="card jump" data-target="temp-sec" tabindex="0" role="link"><div class="muted">Temp entries</div><div id="entries" class="big">Loading…</div><div id="full" class="muted"></div></div>
+ <div class="card jump" data-target="temp-sec" tabindex="0" role="link"><div class="muted">Disk free</div><div id="free" class="big">Loading…</div><div id="disk" class="muted"></div></div>
+ <div class="card jump" data-target="memory-sec" tabindex="0" role="link"><div class="muted">RAM used</div><div id="ram" class="big">Loading…</div><div id="ramd" class="muted"></div></div>
+ <div class="card jump" data-target="orphan-sec" tabindex="0" role="link"><div class="muted">Orphan groups</div><div id="orph" class="big">Loading…</div><div id="samp" class="muted"></div></div>
 </div>
-<section><h2>Memory: who is eating RAM <span class="muted" id="memsub"></span></h2>
+<section id="memory-sec"><h2>Memory: who is eating RAM <span class="muted" id="memsub"></span></h2>
 <div id="advice" class="muted"></div>
 <div class="chart-wrap"><svg id="s2" viewBox="0 0 600 64" preserveAspectRatio="none"></svg><div id="t2" class="tip"></div></div>
 <div class="tbl-wrap"><table><thead><tr><th></th><th>App</th><th class="num">Procs</th><th class="num">RAM</th><th class="num">Share</th><th class="num">Trend / h</th><th></th></tr></thead><tbody id="mapps"></tbody></table></div>
-<div class="bar" id="mfree" hidden><button id="mprev">Preview closing selected</button><button id="mkill" class="pri">Close selected</button><span class="muted">Closes every process of the app. Unsaved work in it is lost.</span></div>
+<div class="bar" id="mfree" hidden><strong id="mselected">0 selected</strong><button id="mprev" disabled>Preview closing selected</button><button id="mkill" class="danger" disabled>Close selected</button><span class="muted">Closes every process of the app. Unsaved work in it is lost.</span></div>
+<div id="mpreview" class="confirm-bar" role="status" aria-live="polite" hidden></div>
 <div id="mconfirm" class="confirm-bar" role="region" aria-live="polite" hidden>
  <span id="mconfirm-msg" style="flex:1"></span>
  <button id="mconfirm-go" class="danger">Confirm close</button>
@@ -695,18 +803,18 @@ button:disabled{opacity:.45;cursor:not-allowed}button.pri{border-color:var(--acc
 <div class="tbl-wrap"><table><thead><tr><th>Startup app</th><th>Source</th><th class="num">RAM</th></tr></thead><tbody id="mstart"></tbody></table></div>
 <h2 style="margin-top:.8rem">Biggest single processes</h2>
 <div class="tbl-wrap"><table><thead><tr><th>PID</th><th>Name</th><th class="num">RAM</th><th>Hosts</th></tr></thead><tbody id="mprocs"></tbody></table></div></section>
-<section><h2>Temp entries, last hour</h2>
+<section id="temp-sec"><h2>Temp entries, last hour</h2>
 <div class="chart-wrap"><svg id="s1" viewBox="0 0 600 64" preserveAspectRatio="none"></svg><div id="t1" class="tip"></div></div></section>
 <section><h2>Fastest changing families <span class="muted" id="win"></span></h2>
 <div class="tbl-wrap"><table><thead><tr><th>Family</th><th class="num">Entries</th><th class="num">Change</th><th class="num">Per hour</th></tr></thead><tbody id="fams"></tbody></table></div></section>
-<section><h2>Health parts</h2><div class="tbl-wrap"><table><tbody id="parts"></tbody></table></div></section>
-<section><h2>Orphan processes</h2><div id="orphs" class="muted">none</div></section>
+<section id="health-sec"><h2>Health parts</h2><div class="tbl-wrap"><table><tbody id="parts"></tbody></table></div></section>
+<section id="orphan-sec"><h2>Orphan processes</h2><div id="orphs" class="muted">none</div></section>
 <section><h2>Recent events</h2><div id="events" class="ev muted">none</div></section>
 </main><script nonce="__NONCE__">
 const TOKEN="__TOKEN__",CHANGES="__CHANGES__"==="1";
 const $=id=>document.getElementById(id);
 const picked=new Set();
-let es=null,streamPaused=false,lastData=null,lastRecvAt=0,expectedInterval=10,isLive=false;
+let es=null,streamPaused=false,lastData=null,lastRecvAt=0,expectedInterval=10,isLive=false,lastRev={};
 const hb=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?(n/1048576).toFixed(0)+' MB':(n/1024).toFixed(0)+' KB';
 const sgn=n=>(n>0?'+':n<0?'-':'')+hb(Math.abs(n));
 const ago=t=>{const s=Math.max(0,Date.now()/1000-t);return s<90?Math.round(s)+'s ago':s<5400?Math.round(s/60)+'m ago':(s/3600).toFixed(1)+'h ago'};
@@ -727,50 +835,52 @@ function syncTable(tb,rows,keyFn,fillRow){
  ordered.forEach((tr,idx)=>{if(tb.children[idx]!==tr)tb.insertBefore(tr,tb.children[idx]||null)});
 }
 function ensureCells(tr,n){while(tr.children.length<n)tr.appendChild(document.createElement('td'))}
+function labelCells(tr,labels){labels.forEach((label,i)=>{if(tr.children[i])tr.children[i].dataset.label=label})}
+function svgNode(tag,cls){const n=document.createElementNS('http://www.w3.org/2000/svg',tag);if(cls)n.setAttribute('class',cls);return n}
 function drawChart(svg,tipEl,pts,fixed,fmtVal){
- svg.replaceChildren();
- if(pts.length<2){tipEl.textContent='';return}
+ if(pts.length<2){svg.replaceChildren();tipEl.textContent='Waiting for two samples…';return}
  const xs=pts.map(a=>a[0]),ys=pts.map(a=>a[1]),x0=xs[0],x1=xs[xs.length-1];
  const lo=fixed?0:Math.min(...ys),hi=fixed?100:Math.max(...ys);
- const pl=document.createElementNS('http://www.w3.org/2000/svg','polyline');
+ let pl=svg.querySelector('polyline');if(!pl){svg.replaceChildren();
+  if(fixed)[80,90].forEach(v=>{const line=svgNode('line','threshold');line.setAttribute('x1','0');line.setAttribute('x2','600');line.setAttribute('y1',String(58-v/100*52));line.setAttribute('y2',String(58-v/100*52));svg.appendChild(line)});
+  pl=svgNode('polyline');svg.appendChild(pl);const cross=svgNode('line','crosshair');cross.hidden=true;svg.appendChild(cross);
+  const dot=svgNode('circle','chart-dot');dot.setAttribute('r','4');dot.hidden=true;svg.appendChild(dot)}
  pl.setAttribute('points',pts.map(a=>((a[0]-x0)/((x1-x0)||1)*600).toFixed(1)+','+(58-(a[1]-lo)/((hi-lo)||1)*52).toFixed(1)).join(' '));
- svg.appendChild(pl);
  const baseTxt='min '+fmtVal(Math.min(...ys))+' \u00b7 max '+fmtVal(Math.max(...ys));
  tipEl.textContent=baseTxt;
- svg.onmousemove=e=>{const r=svg.getBoundingClientRect();if(!r.width)return;
+ svg.onmousemove=e=>{if(drawChart.raf)cancelAnimationFrame(drawChart.raf);drawChart.raf=requestAnimationFrame(()=>{const r=svg.getBoundingClientRect();if(!r.width)return;
   const frac=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));
   const idx=Math.round(frac*(pts.length-1)),pt=pts[idx];
-  if(pt)tipEl.textContent=new Date(pt[0]*1000).toLocaleTimeString()+': '+fmtVal(pt[1])+'  ('+baseTxt+')'};
- svg.onmouseleave=()=>{tipEl.textContent=baseTxt};
+  if(pt){const x=(pt[0]-x0)/((x1-x0)||1)*600,y=58-(pt[1]-lo)/((hi-lo)||1)*52;
+   const cross=svg.querySelector('.crosshair'),dot=svg.querySelector('.chart-dot');cross.hidden=false;cross.setAttribute('x1',x);cross.setAttribute('x2',x);cross.setAttribute('y1','4');cross.setAttribute('y2','60');dot.hidden=false;dot.setAttribute('cx',x);dot.setAttribute('cy',y);
+   tipEl.textContent=new Date(pt[0]*1000).toLocaleTimeString()+': '+fmtVal(pt[1])+'  ('+baseTxt+')'}})};
+ svg.onmouseleave=()=>{tipEl.textContent=baseTxt;const cross=svg.querySelector('.crosshair'),dot=svg.querySelector('.chart-dot');if(cross)cross.hidden=true;if(dot)dot.hidden=true};
 }
 function render(d){
- lastData=d;expectedInterval=d.interval||10;
+ lastData=d;expectedInterval=d.effective_interval||d.interval||10;
+ const rev=d.revisions||{},changed={temp:lastRev.temp!==rev.temp,memory:lastRev.memory!==rev.memory,health:lastRev.health!==rev.health,orphans:lastRev.orphans!==rev.orphans,history:lastRev.history!==rev.history};lastRev={...rev};
  const t=d.temp;
  $('banner').hidden=!(d.paused||d.error);$('banner').textContent=(d.paused?'PAUSED: automatic actions are off. ':'')+(d.error||'');
- if(d.health){$('score').textContent=d.health.score;$('score').className='big '+d.health.grade;$('grade').textContent=d.health.grade}
- if(t){$('entries').textContent=t.entries.toLocaleString();$('free').textContent=hb(t.free_bytes);$('disk').textContent='of '+hb(t.disk_bytes)}
- $('full').textContent=d.last_full?hb(d.last_full.bytes)+' at last full snapshot ('+ago(d.last_full.ts)+')':'no full snapshot yet';
- $('orph').textContent=d.orphans.length;$('samp').textContent='sampled in '+d.sample_ms+' ms, every '+d.interval+' s';
- $('win').textContent=d.window_s?'(last '+Math.round(d.window_s/60)+' min)':'';
+ if(changed.health&&d.health){$('score').textContent=d.health.score;$('score').className='big '+d.health.grade;$('grade').textContent=d.health.grade;
+  syncTable($('parts'),d.health.parts||[],p=>p.name,(tr,p)=>{ensureCells(tr,3);setCell(tr.children[0],p.name);setCell(tr.children[1],p.detail);setCell(tr.children[2],'-'+p.penalty+' / '+p.max,'num');labelCells(tr,['Part','Detail','Penalty'])})}
+ if(changed.temp&&t){$('entries').textContent=t.entries.toLocaleString();$('free').textContent=hb(t.free_bytes);$('disk').textContent='of '+hb(t.disk_bytes);
+  $('samp').textContent='sampled in '+d.sample_ms+' ms, every '+expectedInterval+' s';$('win').textContent=d.window_s?'(last '+Math.round(d.window_s/60)+' min)':'';
  syncTable($('fams'),d.families,f=>f.family,(tr,f)=>{
   ensureCells(tr,4);
   setCell(tr.children[0],f.family);setCell(tr.children[1],f.entries.toLocaleString(),'num');
   setCell(tr.children[2],(f.delta>0?'+':'')+f.delta,'num'+(f.delta>0?' up':''));
   setCell(tr.children[3],f.per_hour==null?'-':f.per_hour,'num');
+  labelCells(tr,['Family','Entries','Change','Per hour']);
  });
- syncTable($('parts'),d.health?d.health.parts:[],p=>p.name,(tr,p)=>{
-  ensureCells(tr,3);
-  setCell(tr.children[0],p.name);setCell(tr.children[1],p.detail);setCell(tr.children[2],'-'+p.penalty+' / '+p.max,'num');
- });
- const o=$('orphs');o.replaceChildren();if(!d.orphans.length){o.textContent='none'}
- d.orphans.forEach(x=>{const p=document.createElement('div');p.textContent=x.name+': '+x.count+' process(es), '+x.age_h+' h old ('+x.procs.join(', ')+')';o.appendChild(p)});
- const ev=$('events');ev.replaceChildren();if(!d.events.length){ev.textContent='none'}
- d.events.forEach(e=>{const p=document.createElement('div');p.textContent=ago(e.ts)+'  '+e.kind+(e.dry_run?' [dry-run]':'')+'  '+e.message;ev.appendChild(p)});
- renderMem(d.memory);
- drawChart($('s1'),$('t1'),(d.samples||[]).map(a=>[a.ts,a.entries]),false,v=>Math.round(v).toLocaleString()+' entries');
+  drawChart($('s1'),$('t1'),(d.samples||[]).map(a=>[a.ts,a.entries]),false,v=>Math.round(v).toLocaleString()+' entries')}
+ if(changed.orphans){$('orph').textContent=d.orphans.length;const o=$('orphs');o.replaceChildren();if(!d.orphans.length){o.textContent='No orphan process groups.'}
+  d.orphans.forEach(x=>{const p=document.createElement('div');p.textContent=x.name+': '+x.count+' process(es), '+x.age_h+' h old ('+x.procs.join(', ')+')';o.appendChild(p)})}
+ if(changed.history){$('full').textContent=d.last_full?hb(d.last_full.bytes)+' at last full snapshot ('+ago(d.last_full.ts)+')':'No full snapshot yet — run `yuma snapshot`.';
+  const ev=$('events');ev.replaceChildren();if(!d.events.length){ev.textContent='No recent events.'}d.events.forEach(e=>{const p=document.createElement('div');p.textContent=ago(e.ts)+'  '+e.kind+(e.dry_run?' [dry-run]':'')+'  '+e.message;ev.appendChild(p)})}
+ if(changed.memory)renderMem(d.memory);
 }
 function renderMem(m){
- if(!m){$('ram').textContent='-';return}
+ if(!m){$('ram').textContent='Waiting…';return}
  $('ram').textContent=m.percent.toFixed(0)+'%';$('ram').className='big '+(m.percent>=90?'poor':m.percent>=80?'fair':'good');
  $('ramd').textContent=hb(m.used)+' of '+hb(m.total);
  $('memsub').textContent='('+m.proc_count+' processes, page file '+hb(m.swap_used)+' of '+hb(m.swap_total)+(m.commit_limit?', commit '+hb(m.commit_total)+' of '+hb(m.commit_limit):'')+')';
@@ -785,56 +895,65 @@ function renderMem(m){
    if(!cb){cb=document.createElement('input');cb.type='checkbox';c0.appendChild(cb)}
    cb.ariaLabel='Select '+g.name;
    cb.checked=picked.has(g.name);
-   cb.onchange=()=>{cb.checked?picked.add(g.name):picked.delete(g.name)};
+   cb.onchange=()=>{cb.checked?picked.add(g.name):picked.delete(g.name);updateMemorySelection()};
   }else if(cb){cb.remove()}
   setCell(tr.children[1],g.name+(g.system?' (system)':''));
   setCell(tr.children[2],g.count,'num');
   setCell(tr.children[3],hb(g.rss),'num');
   setCell(tr.children[4],g.share+'%','num');
   setCell(tr.children[5],g.per_hour==null?'-':sgn(g.per_hour),'num'+(g.per_hour>52428800?' up':''));
-  setCell(tr.children[6],g.leak?'possible leak':g.spike?'jumped recently':'','bad');
+  const alert=g.leak?'Possible leak':g.spike?'Recent jump':'';setCell(tr.children[6],alert,alert?'tag bad':'');
+  labelCells(tr,['Select','App','Processes','RAM','Share','Trend / h','Status']);
  });
  $('mfree').hidden=!CHANGES;
+ updateMemorySelection();
  const ro=$('mroles');ro.replaceChildren();
  m.groups.filter(g=>g.roles).slice(0,3).forEach(g=>{const p=document.createElement('div');
   p.textContent=g.name+': '+g.roles.map(r=>r.role+' x'+r.count+' ('+hb(r.rss)+')').join(', ');ro.appendChild(p)});
  const ss=m.session;$('msess').textContent=ss&&ss.age_s>=600?'Since '+ago(ss.since)+' (first sample after boot): memory no process owns '+sgn(ss.unowned_delta)+(ss.nonpaged_delta?', kernel non-paged pool '+sgn(ss.nonpaged_delta):''):'';
  syncTable($('mstart'),m.startup,s=>s.key||s.name,(tr,s)=>{
-  ensureCells(tr,3);
+ ensureCells(tr,3);
   setCell(tr.children[0],s.name+(s.count>1?' ('+s.count+' procs)':''));setCell(tr.children[1],s.source);setCell(tr.children[2],hb(s.rss),'num');
+  labelCells(tr,['Startup app','Source','RAM']);
  });
  syncTable($('mprocs'),m.procs,p=>p.pid,(tr,p)=>{
   ensureCells(tr,4);
   setCell(tr.children[0],p.pid,'num');setCell(tr.children[1],p.name);setCell(tr.children[2],hb(p.rss),'num');setCell(tr.children[3],p.services.join(', '),'muted');
+  labelCells(tr,['PID','Name','RAM','Hosts']);
  });
 }
+function updateMemorySelection(){const n=picked.size;$('mselected').textContent=n+' selected';$('mprev').disabled=!n;$('mkill').disabled=!n}
 async function freeCall(execute,btn){
  if(!picked.size){toast('Tick the apps to close first');return null}
  const oldTxt=btn?btn.textContent:'';if(btn){btn.disabled=true;btn.textContent=execute?'Closing...':'Checking...'}
  try{
   const r=await fetch('/api/mem/free',{method:'POST',headers:{'Content-Type':'application/json','X-Yuma-Token':TOKEN},body:JSON.stringify({names:[...picked],execute})});
-  const d=await r.json();if(!r.ok){toast(d.error||'failed');return null}return d
- }catch(e){toast('Request failed: '+e.message);return null}
+  const d=await r.json();if(!r.ok){toast(d.error||'failed',true);return null}return d
+ }catch(e){toast('Request failed: '+e.message,true);return null}
  finally{if(btn){btn.disabled=false;btn.textContent=oldTxt}}
 }
-function toast(msg){$('mnote').textContent=msg}
+function toast(msg,error=false){$('mnote').setAttribute('role',error?'alert':'status');$('mnote').textContent=msg}
 function summary(d){return d.targets?d.targets.map(t=>t.name+': '+t.count+' process(es), '+hb(t.rss)).join('; '):d.closed.map(t=>t.name+': closed '+t.closed+' of '+t.count).join('; ')}
-$('mprev').onclick=async()=>{const d=await freeCall(false,$('mprev'));if(d)toast('Would close '+(summary(d)||'nothing')+(d.refused.length?' | refused: '+d.refused.map(x=>x.name+' ('+x.reason+')').join(', '):''))};
+function renderClosePlan(d){const box=$('mpreview');box.replaceChildren();box.appendChild(document.createTextNode('Preview — frees about '+hb(d.rss)+': '));
+ d.targets.forEach(t=>{const p=document.createElement('div');p.textContent='✓ '+t.name+': '+t.count+' process(es), '+hb(t.rss);box.appendChild(p)});
+ d.refused.forEach(t=>{const p=document.createElement('div');p.className='bad';p.textContent='⚠ '+t.name+': '+t.reason;box.appendChild(p)});box.hidden=false}
+$('mprev').onclick=async()=>{const d=await freeCall(false,$('mprev'));if(d){renderClosePlan(d);toast(d.targets.length?'Preview ready below.':'Nothing can be closed.')}};
 $('mkill').onclick=async()=>{
  const d=await freeCall(false,$('mkill'));
  if(!d||!d.targets.length){if(d)toast('Nothing to close');return}
  $('mconfirm-msg').textContent='Close '+summary(d)+' ('+hb(d.rss)+')? Unsaved work in these apps is lost.';
  $('mconfirm').hidden=false;$('mconfirm-go').focus();
 };
-$('mconfirm-no').onclick=()=>{$('mconfirm').hidden=true};
+function closeMemoryConfirm(){$('mconfirm').hidden=true;$('mkill').focus()}
+$('mconfirm-no').onclick=closeMemoryConfirm;
 $('mconfirm-go').onclick=async()=>{
  const e=await freeCall(true,$('mconfirm-go'));
- $('mconfirm').hidden=true;
- if(e){picked.clear();toast('Closed '+summary(e))}
+ closeMemoryConfirm();
+ if(e){picked.clear();updateMemorySelection();$('mpreview').hidden=true;if(lastData&&lastData.memory)renderMem(lastData.memory);toast('Closed '+summary(e))}
 };
 $('pause-btn').onclick=()=>{
  streamPaused=!streamPaused;
- $('pause-btn').textContent=streamPaused?'Resume':'Pause';
+ $('pause-btn').textContent=streamPaused?'Resume live':'Freeze display';
  if(!streamPaused&&lastData)render(lastData);
 };
 setInterval(()=>{
@@ -843,10 +962,17 @@ setInterval(()=>{
  $('fresh').textContent=streamPaused?' (paused)':' \u00b7 updated '+age+'s ago';
  if(isLive)$('dot').className='dot '+(age>expectedInterval*2.5?'stale':'live');
 },1000);
-function connect(){es=new EventSource('/stream');
- es.onopen=()=>{isLive=true;$('dot').className='dot live';$('conn').textContent='live'};
+function connect(){if(es)es.close();es=new EventSource('/stream');
+ es.onopen=()=>{isLive=true;$('dot').className='dot live';$('conn').textContent='Live';$('retry').hidden=true};
  es.onmessage=m=>{lastRecvAt=Date.now();const d=JSON.parse(m.data);lastData=d;if(!streamPaused)render(d)};
- es.onerror=()=>{isLive=false;$('dot').className='dot';$('conn').textContent='disconnected, retrying'}}
+ es.onerror=()=>{isLive=false;$('dot').className='dot';$('conn').textContent='Disconnected';$('retry').hidden=false}}
+$('retry').onclick=connect;
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(es)es.close();isLive=false}else connect()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('mconfirm').hidden)closeMemoryConfirm()});
+document.querySelectorAll('.card.jump').forEach(c=>{const go=()=>$(c.dataset.target).scrollIntoView({behavior:'smooth',block:'start'});c.onclick=go;c.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}}});
+const savedTheme=localStorage.getItem('yuma-theme')||'system';$('theme').value=savedTheme;
+function setTheme(v){if(v==='system')document.documentElement.removeAttribute('data-theme');else document.documentElement.dataset.theme=v;localStorage.setItem('yuma-theme',v)}
+$('theme').onchange=e=>setTheme(e.target.value);setTheme(savedTheme);
 window.addEventListener('beforeunload',()=>{if(es)es.close()});
 connect();
 </script></body></html>

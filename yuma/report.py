@@ -470,7 +470,7 @@ def _treemap_section(d: ReportData) -> str:
     a = d.analysis
     if a is None or not a.tree.get("children"):
         return '<p class="muted">Not measured (report ran with --no-analyze).</p>'
-    data = json.dumps(a.tree).replace("</", "<\\/")
+    data = json.dumps(a.tree, separators=(",", ":")).replace("</", "<\\/")
     return ('<div id="crumbs" class="muted"></div><svg id="tm" viewBox="0 0 760 380" role="img" aria-label="temp treemap">'
             '</svg><p class="muted">Click a block to drill in, click the path above to go back. Size is bytes on disk.</p>'
             f'<script>const TREE={data};{_TREEMAP_JS}</script>')
@@ -512,20 +512,31 @@ draw();})();
 """
 
 _COPY_JS = r"""
-document.addEventListener('click',e=>{const b=e.target.closest('button.copy');if(!b||!navigator.clipboard)return;
- navigator.clipboard.writeText(b.dataset.copy||'').then(()=>{const old=b.textContent;b.textContent='Copied';
-  setTimeout(()=>{b.textContent=old},1400)}).catch(()=>{})});
+function copied(b){const old=b.textContent;b.textContent='Copied';setTimeout(()=>{b.textContent=old},1400)}
+function fallbackCopy(value,b){const t=document.createElement('textarea');t.value=value;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();
+ try{if(document.execCommand('copy'))copied(b);else throw new Error()}catch(e){b.textContent='Copy failed'}finally{t.remove()}}
+document.addEventListener('click',e=>{const b=e.target.closest('button.copy');if(!b)return;const value=b.dataset.copy||'';
+ if(navigator.clipboard)navigator.clipboard.writeText(value).then(()=>copied(b)).catch(()=>fallbackCopy(value,b));else fallbackCopy(value,b)});
+document.querySelectorAll('button.section-toggle').forEach(b=>b.onclick=()=>{const body=document.getElementById(b.getAttribute('aria-controls'));const open=!body.hidden;body.hidden=open;b.setAttribute('aria-expanded',String(!open));b.textContent=open?'+':'−'});
+document.querySelectorAll('.tbl-wrap table').forEach(table=>{const labels=Array.from(table.querySelectorAll('tr:first-child th')).map(th=>th.textContent.trim());if(!labels.length)return;table.classList.add('mobile-card');
+ Array.from(table.querySelectorAll('tr')).slice(1).forEach(tr=>Array.from(tr.children).forEach((td,i)=>td.dataset.label=labels[i]||''))});
+const theme=document.getElementById('theme'),saved=localStorage.getItem('yuma-theme')||'system';theme.value=saved;
+function setTheme(v){if(v==='system')document.documentElement.removeAttribute('data-theme');else document.documentElement.dataset.theme=v;localStorage.setItem('yuma-theme',v)}theme.onchange=e=>setTheme(e.target.value);setTheme(saved);
+if(location.protocol==='file:')document.getElementById('server-links').hidden=true;
+const back=document.getElementById('back-top');back.onclick=()=>scrollTo({top:0,behavior:'smooth'});addEventListener('scroll',()=>back.hidden=scrollY<500,{passive:true});
 """
 
 _CSS = """
 :root{--bg:#fafaf8;--fg:#1c1c1a;--mut:#6b6b66;--line:#0002;--card:#fff;--ok:#15803d;--bad:#b91c1c;--warn:#b45309;
---s0:#2563eb;--s1:#dc2626;--s2:#16a34a;--s3:#d97706;--s4:#7c3aed;--s5:#0891b2;--s6:#db2777;--s7:#65a30d}
+--s0:#2563eb;--s1:#dc2626;--s2:#16a34a;--s3:#d97706;--s4:#7c3aed;--s5:#0891b2;--s6:#db2777;--s7:#65a30d;--accfg:#fff}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#151514;--fg:#e8e8e4;--mut:#9a9a93;--line:#fff3;--card:#1e1e1c;
 --ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--s0:#60a5fa;--s1:#f87171;--s2:#4ade80;--s3:#fbbf24;--s4:#a78bfa;--s5:#22d3ee;--s6:#f472b6;--s7:#a3e635}}
+:root[data-theme=dark]{--bg:#151514;--fg:#e8e8e4;--mut:#aaa9a2;--line:#fff3;--card:#1e1e1c;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--s0:#60a5fa;--s1:#f87171;--s2:#4ade80;--s3:#fbbf24;--s4:#a78bfa;--s5:#22d3ee;--s6:#f472b6;--s7:#a3e635}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,Segoe UI,sans-serif}
 main{max-width:860px;margin:0 auto;padding:1rem 16px 3rem}h1{font-size:1.4rem;margin:1rem 0 .2rem}
 h2{font-size:1.1rem;margin:0 0 .6rem}h3{font-size:.95rem;margin:1rem 0 .3rem}
 section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:1rem;margin:1rem 0}
+.report-top{position:sticky;top:0;z-index:5;display:flex;align-items:center;justify-content:space-between;gap:12px;background:color-mix(in srgb,var(--bg) 94%,transparent);backdrop-filter:blur(8px);padding:.4rem 0}.toc{display:flex;gap:.35rem .8rem;overflow-x:auto;white-space:nowrap;padding:.5rem 0}.section-head{display:flex;align-items:center;justify-content:space-between}.section-toggle{min-width:36px;min-height:36px;font:inherit;font-size:20px;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:7px;cursor:pointer}.back-top{position:fixed;right:18px;bottom:18px;min-height:40px;background:var(--s0);color:#fff;border:0;border-radius:999px;padding:.45rem .8rem;cursor:pointer}
 svg{width:100%;height:auto;display:block}.grid{stroke:var(--line)}.axis{fill:var(--mut);font-size:11px}
 .tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 table{border-collapse:collapse;width:100%;margin:.4rem 0}td,th{border-bottom:1px solid var(--line);padding:.3rem .5rem;text-align:left;vertical-align:top}
@@ -548,6 +559,7 @@ rect.tm.s4{fill:var(--s4)}rect.tm.s5{fill:var(--s5)}rect.tm.s6{fill:var(--s6)}re
 .score{display:flex;align-items:baseline;gap:.6rem}.score b{font-size:3rem;line-height:1}.score.good b{color:var(--ok)}
 .score.fair b{color:var(--warn)}.score.poor b{color:var(--bad)}.score span{color:var(--mut)}
 @media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
+@media(max-width:680px){main{padding-inline:10px}.report-top{align-items:flex-start}.tbl-wrap{overflow:visible}table.mobile-card,table.mobile-card tbody{display:block}table.mobile-card tr:first-child{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}table.mobile-card tr{display:block;border:1px solid var(--line);border-radius:8px;padding:.35rem;margin:.55rem 0}table.mobile-card td{display:grid;grid-template-columns:8rem minmax(0,1fr);gap:.5rem;border:0;text-align:left;padding:.25rem .4rem;word-break:break-word}table.mobile-card td::before{content:attr(data-label);color:var(--mut);font-size:12px;font-weight:600}}
 @media print{body{background:#fff;color:#000}section{break-inside:avoid;border-color:#ccc}.copy{display:none}}
 """
 
@@ -566,12 +578,25 @@ def render_report(d: ReportData) -> str:
         ("Quarantine health", _quarantine_section(d)),
         ("Excluded and skipped", _excluded_section(d)),
     ]
-    body = "".join(f"<section><h2>{_e(t)}</h2>{c}</section>" for t, c in secs)
+    rendered = []
+    for i, (title, content) in enumerate(secs):
+        sid, bid = f"section-{i}", f"section-body-{i}"
+        empty = any(x in content for x in ("Nothing to show", "No history yet", "Not measured", "Needs at least",
+                                           "No RAM history", "No full snapshot", "No real clean", "Quarantine is empty"))
+        rendered.append(f'<section id="{sid}" class="{"empty" if empty else ""}"><div class="section-head">'
+                        f'<h2>{_e(title)}</h2><button class="section-toggle" aria-controls="{bid}" '
+                        f'aria-expanded="{"false" if empty else "true"}" aria-label="Toggle {_e(title)}">'
+                        f'{"+" if empty else "−"}</button></div><div id="{bid}"{" hidden" if empty else ""}>{content}</div></section>')
+    body = "".join(rendered)
+    toc = '<nav class="toc" aria-label="Report sections">' + "".join(
+        f'<a href="#section-{i}">{_e(title)}</a>' for i, (title, _content) in enumerate(secs)) + '</nav>'
     dg = d.digest
     summary = (f"{len(d.snaps)} snapshots, {_e(hb(dg.freed_bytes))} freed by automatic actions, "
                f"{dg.reaped_groups} orphan group(s) reaped, {dg.alerts} alert(s)")
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>yuma report</title>'
-            f'<style>{_CSS}</style></head><body><main><h1>yuma report</h1>'
+            f'<style>{_CSS}</style></head><body><main><div class="report-top"><h1>yuma report</h1>'
+            f'<div><span id="server-links"><a href="/">live</a> &middot; <a href="/startup">startup</a> &middot; </span>'
+            f'<select id="theme" aria-label="Color theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div></div>{toc}'
             f'<p class="muted">Last {d.days} days, generated {_e(_ts(d.generated))}. {summary}.</p>'
-            f'{body}</main><script>{_COPY_JS}</script></body></html>')
+            f'{body}<button id="back-top" class="back-top" hidden>Back to top</button></main><script>{_COPY_JS}</script></body></html>')

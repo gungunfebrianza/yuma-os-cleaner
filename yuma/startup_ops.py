@@ -7,15 +7,13 @@ Rules every change follows:
   - every change is logged with its before and after state, so `undo` can put it back
   - dry_run decides and logs nothing that changes the machine
 """
-import ctypes
-import os
 import sys
 import time
 from dataclasses import dataclass
 
 from yuma import bootperf, startup as _startup_mod
 from yuma.paths import state_dir
-from yuma.startup import StartupItem, WinBackend, boot_cost, running_stats, scan, set_state
+from yuma.startup import StartupItem, WinBackend, boot_cost, scan, set_state
 from yuma.startup_kb import PROFILE_DISABLES
 from yuma.store import Store
 

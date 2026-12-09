@@ -93,12 +93,25 @@ def _norm(p: str) -> str:
     return os.path.normcase(os.path.normpath(p))
 
 
-def processes() -> list[Proc]:
-    """Every process with its working directory and arguments, as far as they can be read."""
+def processes(base: list | None = None) -> list[Proc]:
+    """Every process with its working directory and arguments, as far as they can be read.
+    base: a procs.list_procs() result from the same moment; its names and arguments are reused
+    and only the working directories are read (one pass over the process table, not two)."""
     import psutil
 
     me = os.getpid()
     out = []
+    if base is not None:
+        for p in base:
+            if p.pid == me:
+                continue
+            try:
+                cwd = psutil.Process(p.pid).cwd()
+            except (psutil.Error, OSError):
+                cwd = ""
+            args = [_norm(a) for a in (p.cmdline or [])[1:] if a and ("\\" in a or "/" in a)]
+            out.append(Proc(p.pid, p.name or "?", _norm(cwd), args))
+        return out
     for p in psutil.process_iter(["pid", "name", "cmdline"]):
         if p.info["pid"] == me:
             continue

@@ -13,7 +13,7 @@ from yuma.digest import build_digest, render_text
 from yuma.families import family_of
 from yuma.forecast import clean_worth_it, forecast_disk
 from yuma.policy import Policy, PolicyError, Rule, _parse, is_paused, pause, resume
-from yuma.procs import ProcInfo, entry_in_arg, find_orphans, held_entries, kill_group, list_procs
+from yuma.procs import ProcInfo, entry_in_arg, find_orphans, kill_group, list_procs
 from yuma.sandbox import MARKER, enforce_quota, run_sandboxed, sweep_stale
 from yuma.snapshot import FamilyStat, Snapshot, take_snapshot
 from yuma.store import Store
@@ -389,7 +389,7 @@ def test_tick_skips_clean_that_is_not_worth_it(tmp_path):
 
 def test_tick_dry_run_logs_but_changes_nothing(tmp_path):
     root, store = tick_env(tmp_path)
-    rep = run_tick(root, store, policy(min_gain_mb=0), idle_fn=lambda: 10_000, dry_run=True)
+    run_tick(root, store, policy(min_gain_mb=0), idle_fn=lambda: 10_000, dry_run=True)
     assert (root / "webscout-a-1" / "old.bin").exists()
     assert any(e["dry_run"] for e in store.events())
 

@@ -17,9 +17,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install -e . pytest
+      - run: python -m pip install -e . pytest pyflakes
       - name: Bytecode compile check
-        run: python -m compileall -q yuma tests
+        run: python -m compileall -q yuma tests bench
+      - name: Lint (pyflakes)
+        run: python -m pyflakes yuma tests bench
       - name: Pytest suite
         run: python -m pytest tests -q
       - name: Fake-macOS check (Windows)
@@ -34,3 +36,6 @@ jobs:
           python -m yuma scan --no-record
           python -m yuma status
           python -m yuma doctor --brief
+      - name: Thread-default benchmark (fails if this OS's default is > 2x the fastest option)
+        if: matrix.python-version == '3.12'
+        run: python bench/bench_io.py --check --factor 2 --dirs 60 --files 400

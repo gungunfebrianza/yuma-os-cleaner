@@ -43,7 +43,7 @@ PROGRESS_EVERY = 1000
 @dataclass
 class CleanPlan:
     """Reusable candidate list collected during a dry-run preview so --execute avoids re-walking.
-    items: (path, size, readonly, st_dev, st_ino, parent_id). The identities let the delete step
+    items: (path, size, readonly, st_dev, st_ino, parent_id, st_ctime_ns). The identities let the delete step
     refuse a file or folder that was swapped (e.g. for a junction) while the prompt waited.
     Past PLAN_MAX_ITEMS the list is dropped (overflow) and --execute walks again: a plan of
     millions of paths would cost gigabytes of memory while the prompt waits."""
@@ -75,6 +75,7 @@ class CleanResult:
     vanished_bytes: int = 0
     error_bytes: int = 0
     quarantined: bool = False
+    rewalked: bool = False  # the preview was too big to keep: --execute walked again (counts may differ)
     duration_s: float = 0.0
     roots: list[str] = field(default_factory=list)
     # biggest files that could not be removed: {"path", "size", "reason"}
@@ -271,7 +272,7 @@ def _walk(root: str, matcher: Matcher, ws: _WalkStats, dirs_out: list | None, th
     """Yield (path, rel_path, lstat) for files under root. Never descends into or yields
     reparse points, so every yielded path is physically inside root. On Windows the stat
     comes from the directory listing itself, so there is no per-file syscall.
-    Visited sub-directories are appended to dirs_out (when provided) as (path, mtime_at_walk).
+    Visited sub-directories are appended to dirs_out (when provided) as (path, mtime_at_walk, id).
     threads > 1 lists directories in parallel (directory listing is I/O bound); file order
     is then unspecified."""
     try:
@@ -301,7 +302,7 @@ def _walk_roots(roots: list[tuple[str, DirId]], matcher: Matcher, ws: _WalkStats
             for path, rel, mtime, sid in subdirs:
                 stack.append((path, rel, sid))
                 if dirs_out is not None:
-                    dirs_out.append((path, mtime))
+                    dirs_out.append((path, mtime, sid))
             yield from files
         return
     yield from _walk_threaded(roots, matcher, ws, dirs_out, threads)
@@ -340,7 +341,7 @@ def _walk_threaded(roots: list[tuple[str, DirId]], matcher: Matcher, ws: _WalkSt
                 with lock:
                     pending[0] += len(subdirs)
                     if dirs_out is not None and subdirs:
-                        dirs_out.extend((path, mtime) for path, _rel, mtime, _sid in subdirs)
+                        dirs_out.extend((path, mtime, sid) for path, _rel, mtime, sid in subdirs)
                 for path, rel, _mtime, sid in subdirs:
                     work.put((path, rel, sid))
                 if files:
@@ -516,6 +517,10 @@ def _remove_one(item, quarantine: Quarantine | None, target_name: str, cutoff: f
     path, size, readonly = item[0], item[1], item[2]
     ident = (item[3], item[4]) if len(item) > 4 and item[4] else None
     parent_id = item[5] if len(item) > 5 else None
+    # st_ctime_ns too: a file system may hand a deleted file's inode number straight to a new file
+    # (ext4 does), and creating a file always sets a new ctime.
+    if ident is not None and len(item) > 6 and os.name != "nt":
+        ident = (*ident, item[6])
     try:
         if os.name == "nt":
             return _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff, in_use)
@@ -544,10 +549,13 @@ def _remove_one_posix(path, size, ident, parent_id, quarantine, target_name, cut
         st_now = os.stat(name, dir_fd=dfd, follow_symlinks=False)
         if is_reparse_point(st_now) or not statmod.S_ISREG(st_now.st_mode):
             return "locked", path, size, "no longer a regular file"
-        if ident is not None and (st_now.st_dev, st_now.st_ino) != ident:
+        if ident is not None and (st_now.st_dev, st_now.st_ino) != ident[:2]:
             return "locked", path, size, "file replaced since the scan"
         if cutoff is not None and st_now.st_mtime > cutoff:
             return "skipped_age", path, size, ""
+        if ident is not None and len(ident) > 2 and st_now.st_ctime_ns != ident[2]:
+            # same inode number, new ctime: recreated under a reused number, or changed (chmod, link)
+            return "locked", path, size, "file replaced or changed since the scan"
         reason = _in_use_reason(in_use, st_now)
         if reason:
             return "locked", path, size, reason
@@ -556,7 +564,7 @@ def _remove_one_posix(path, size, ident, parent_id, quarantine, target_name, cut
         else:
             # No chmod: on POSIX removing a file needs write access to its folder, not to the file,
             # and chmod follows symlinks.
-            os.remove(name, dir_fd=dfd)
+            _delete_file(name, dir_fd=dfd)
         return "ok", path, size, ""
     finally:
         os.close(dfd)
@@ -581,22 +589,51 @@ def _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff,
     if quarantine is not None:
         quarantine.stash(target_name, path, size, st=st_now)
     else:
-        if readonly or not (st_now.st_mode & statmod.S_IWRITE):
-            # A read-only file is not "locked": clear the flag, then remove.
-            os.chmod(path, statmod.S_IWRITE)
-        os.remove(path)
+        # Opened without following links, checked to still be inside `parent`, deleted through that
+        # same handle (read-only flag ignored): no window for a junction swap between check and delete.
+        if _delete_file(path, expect_parent=parent) is False:
+            return "locked", path, size, "moved or replaced by a link since the scan"
     return "ok", path, size, ""
+
+
+def _delete_file(path: str, *, dir_fd: int | None = None, expect_parent: str | None = None):
+    """The one place a file is deleted. POSIX: unlink relative to dir_fd. Windows: delete through a
+    handle that did not follow links, after checking it is still in expect_parent; returns False
+    when it is not. Tests replace this to simulate failures."""
+    if os.name == "nt":
+        from yuma._win32 import delete_file_no_follow
+
+        return delete_file_no_follow(path, expect_parent)
+    os.remove(path, dir_fd=dir_fd)
+    return True
 
 
 def _prune_empty_dirs(dirs: list, cutoff: float) -> int:
     """Remove now-empty directories, deepest first. Only dirs that were already older than
-    the cutoff when walked; os.rmdir refuses non-empty ones, so this cannot delete content."""
+    the cutoff when walked; rmdir refuses non-empty ones, so this cannot delete content. On POSIX
+    each one is removed relative to its parent, held open without following links, and only if
+    it is still the folder the walk saw (an empty folder elsewhere is not ours to remove either)."""
     pruned = 0
-    for path, mtime in sorted(dirs, key=lambda d: d[0].count(os.sep), reverse=True):
+    for d in sorted(dirs, key=lambda d: d[0].count(os.sep), reverse=True):
+        path, mtime = d[0], d[1]
+        did = d[2] if len(d) > 2 else None
         if mtime > cutoff:
             continue
         try:
-            os.rmdir(path)
+            if os.name == "nt" or did is None:
+                if os.path.normcase(os.path.realpath(path)) != os.path.normcase(path):
+                    continue  # it, or a folder above it, became a link
+                os.rmdir(path)
+            else:
+                parent, name = os.path.split(path)
+                dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+                try:
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    if (st.st_dev, st.st_ino) != tuple(did) or not statmod.S_ISDIR(st.st_mode):
+                        continue
+                    os.rmdir(name, dir_fd=dfd)
+                finally:
+                    os.close(dfd)
             pruned += 1
         except OSError:
             pass
@@ -637,6 +674,7 @@ def clean_target(
     recheck_cutoff = cutoff if plan is not None else None
     if plan is not None and plan.overflow:
         plan = None  # too big to keep: walk again, against the cutoff the user saw
+        result.rewalked = True
     matcher = Matcher((DEFAULT_EXCLUDES if target.default_excludes else []) + list(excludes or []))
     owner_uid = os.geteuid() if target.own_only and hasattr(os, "geteuid") else None
     ws = _WalkStats(owner_uid=owner_uid)
@@ -720,7 +758,8 @@ def clean_target(
                         seen_inodes.add(key)
 
                 result.bytes_expected += fsize
-                item = (fpath, fsize, not (st.st_mode & statmod.S_IWRITE), st.st_dev, st.st_ino, parent_id)
+                item = (fpath, fsize, not (st.st_mode & statmod.S_IWRITE), st.st_dev, st.st_ino, parent_id,
+                        st.st_ctime_ns)
                 if dry_run:
                     result.deleted += 1
                     result.bytes_freed += fsize

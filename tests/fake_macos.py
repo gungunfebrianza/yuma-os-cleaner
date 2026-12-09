@@ -15,13 +15,15 @@ import os
 import sys
 
 # Load the stdlib and third-party pieces first, while they still see the real platform.
-import glob, http.server, json, pathlib, plistlib, shutil, sqlite3, subprocess, threading  # noqa: E401,F401
-import urllib.request  # noqa: F401  (imports _scproxy when it thinks it is on a Mac)
-import psutil  # noqa: F401
-import rich.console  # noqa: F401
-if sys.platform == "win32":  # from Linux these do not exist and are not needed
-    import rich._win32_console, rich._windows  # noqa: E401,F401  (rich checks sys.platform when it imports these)
-import typer  # noqa: F401
+import importlib
+
+_PRELOAD = ["glob", "http.server", "json", "pathlib", "plistlib", "shutil", "sqlite3", "subprocess", "threading",
+            "urllib.request",  # imports _scproxy when it thinks it is on a Mac
+            "psutil", "rich.console", "typer"]
+if sys.platform == "win32":  # rich checks sys.platform when it imports these; from Linux they do not exist
+    _PRELOAD += ["rich._win32_console", "rich._windows"]
+for _name in _PRELOAD:
+    importlib.import_module(_name)
 
 
 def require_sandbox() -> None:

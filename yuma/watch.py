@@ -5,7 +5,6 @@ anything (kill, quarantine, delete) are skipped when the PAUSE file exists or dr
 Quarantine/delete rules only run while the user is idle, in an emergency (low disk), at logon,
 or when forced; otherwise they degrade to suggestions.
 """
-import ctypes
 import re
 import subprocess
 import sys
@@ -23,7 +22,7 @@ from yuma.health import Health, compute_health
 from yuma.hibernate import HiberStatus
 from yuma.paths import temp_roots
 from yuma.policy import Policy, is_paused
-from yuma.procs import Orphan, describe, find_orphans, group_cpu, held_entries, kill_group, list_procs
+from yuma.procs import Orphan, find_orphans, group_cpu, held_entries, kill_group, list_procs
 from yuma.quarantine import Quarantine, purge
 from yuma.runlog import record_clean
 from yuma.sandbox import sweep_stale
@@ -118,7 +117,8 @@ class TickReport:
 
 def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str], _caches, *, act_ok: bool,
                   emergency: bool, dry_run: bool, now: float, audit: AuditLogger | None, quarantine_base,
-                  say: Callable[[str, str], None], spent: int, sessions: list | None = None, **_kw) -> None:
+                  say: Callable[[str, str], None], spent: int, sessions: list | None = None,
+                  procs: list | None = None, **_kw) -> None:
     """Idle Claude Code sessions. Same gates as the temp clean (trigger, PAUSE, min gain), the
     per-run cap is shared with it, and the oldest sessions go first."""
     if policy.scratch_mode == "observe":
@@ -129,7 +129,7 @@ def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str
     hours = policy.scratch_emergency_idle_hours if emergency else policy.scratch_age_days * 24
     if sessions is None:  # the full snapshot of this tick already measured them: reuse, do not walk again
         sessions = find_sessions(root)
-    mark_live(sessions, processes())
+    mark_live(sessions, processes(procs))  # reuses this tick's process list, reads only working dirs
     idle, _active = split(sessions, 0, now, min_idle_hours=hours)
     total = sum(s.bytes for s in idle)
     if not idle or (total < policy.min_gain_mb * 1024**2 and not emergency and rep.trigger != "manual"):
@@ -296,14 +296,17 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
 
     # 3. orphan processes holding temp dirs
     procs = procs_fn()
-    rep.orphans = find_orphans(procs, roots, now, policy.reap_grace_minutes * 60)
+    rep.orphans = find_orphans(procs, roots, now, policy.reap_grace_minutes * 60,
+                               reparented=policy.reap_reparented)
     for o in rep.orphans:
         rule = policy.rule_for(o.name)
         if rule is None or rule.reap == "off":
             continue
-        desc = f"{o.name}: {len(o.procs)} orphan process(es), {o.age_s / 3600:.1f}h old"
-        if rule.reap == "suggest" or paused or dry_run:
-            why = "suggest" if rule.reap == "suggest" else ("paused" if paused else "dry-run")
+        desc = (f"{o.name}: {len(o.procs)} orphan process(es), {o.age_s / 3600:.1f}h old"
+                + (" (adopted by the service manager: check before killing)" if o.reparented else ""))
+        if rule.reap == "suggest" or paused or dry_run or o.reparented:
+            why = ("suggest" if rule.reap == "suggest" or o.reparented
+                   else ("paused" if paused else "dry-run"))
             if not store.recently("reap-suggest", o.entry_path, policy.alert_cooldown_hours * 3600, now):
                 store.add_event("reap-suggest", f"{desc} [{why}]", key=o.entry_path, family=o.name,
                                 dry_run=dry_run, ts=now)
@@ -395,7 +398,7 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
             try:
                 step(policy, store, rep, roots, caches, act_ok=may_act, emergency=emergency, user_idle=idle,
                      dry_run=dry_run, now=now, audit=audit, quarantine_base=quarantine_base, say=say, spent=spent,
-                     hiber_fn=hiber_fn, sessions=snap.sessions)
+                     hiber_fn=hiber_fn, sessions=snap.sessions, procs=procs)
             except Exception as e:  # noqa: BLE001 - one broken extra must not stop the tick
                 rep.skipped.append(f"{step.__name__.strip('_')} failed: {e}")
 

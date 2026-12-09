@@ -61,6 +61,10 @@ class Policy:
     # orphan reaper
     reap_grace_minutes: float = 30.0
     reap_max_cpu_percent: float = 10.0
+    # Linux: also report groups whose parent died and that were adopted by init or the session's
+    # `systemd --user` (desktop apps have that parent too, so these are only ever suggested, never
+    # killed automatically)
+    reap_reparented: bool = False
     # Claude Code session scratch in %TEMP%\claude (whole idle sessions, see scratch.py)
     scratch_mode: str = "suggest"  # observe | suggest | quarantine | delete
     scratch_age_days: float = 3.0

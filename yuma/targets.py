@@ -3,7 +3,7 @@
 Targets that mean the same thing on both systems share a name (temp, browser_chrome, logs ...),
 so `--target` and policy files work unchanged on either one.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from yuma.platforms import IS_LINUX, IS_MAC
 
@@ -55,6 +55,12 @@ WINDOWS_TARGETS: dict[str, Target] = {
         name="thumbnails",
         paths=[r"%LOCALAPPDATA%\Microsoft\Windows\Explorer"],
         description="Thumbnail cache (thumbcache_*.db)",
+        default_enabled=False,
+    ),
+    "cuda_cache": Target(
+        name="cuda_cache",
+        paths=[r"%APPDATA%\NVIDIA\ComputeCache"],
+        description="CUDA JIT kernel cache (rebuilt by the driver on the next run)",
         default_enabled=False,
     ),
     "logs": Target(
@@ -139,6 +145,21 @@ LINUX_TARGETS: dict[str, Target] = {
         name="logs",
         paths=["~/.local/state/*/log", "~/.local/state/*/logs"],
         description="Your app log files (journald and /var/log are left to the system)",
+        default_enabled=False,
+    ),
+    # GPU machines (DGX Spark and friends): compiled-kernel caches, rebuilt on demand. The first
+    # run after a clean compiles again (seconds to minutes); files a running job has open or
+    # mapped are in use and stay.
+    "cuda_cache": Target(
+        name="cuda_cache",
+        paths=["~/.nv/ComputeCache"],
+        description="CUDA JIT kernel cache (rebuilt by the driver on the next run)",
+        default_enabled=False,
+    ),
+    "triton_cache": Target(
+        name="triton_cache",
+        paths=["~/.triton/cache"],
+        description="Triton / PyTorch compiled-kernel cache (rebuilt on the next run)",
         default_enabled=False,
     ),
 }

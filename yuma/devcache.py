@@ -27,6 +27,7 @@ class DevCache:
     default_dir: str  # %VAR%, $VAR or ~ path
     env: str | None = None  # environment variable that moves the cache
     note: str = ""
+    report_only: bool = False  # measured and shown, never cleared by yuma (e.g. downloaded models)
 
     def cache_dir(self) -> str:
         if self.env and os.environ.get(self.env):
@@ -59,6 +60,21 @@ CACHES: dict[str, DevCache] = {
     "yarn": DevCache("yarn", "yarn", ["cache", "clean"], _where(r"%LOCALAPPDATA%\Yarn\Cache", "~/Library/Caches/Yarn", _xdg_cache("yarn")),
                      env="YARN_CACHE_FOLDER"),
 }
+# Machine-learning stores: often the biggest folders on a GPU box (a DGX Spark fills with them).
+# Shown so the space is accounted for, never cleared: these are downloads someone chose, not caches
+# a tool rebuilds for free.
+ML_STORES: dict[str, DevCache] = {
+    "huggingface": DevCache("huggingface", "", [],
+                            os.path.join(os.environ.get("HF_HOME") or "~/.cache/huggingface", "hub"),
+                            env="HF_HUB_CACHE",
+                            note="downloaded models: review with `hf cache scan`, remove with `hf cache delete`",
+                            report_only=True),
+    "torch_hub": DevCache("torch_hub", "", [], "~/.cache/torch/hub", env="TORCH_HUB",
+                          note="downloaded PyTorch hub models", report_only=True),
+    "ollama": DevCache("ollama", "", [], "~/.ollama/models", env="OLLAMA_MODELS",
+                       note="Ollama models: remove with `ollama rm <model>`", report_only=True),
+}
+
 if IS_MAC:
     CACHES["brew"] = DevCache("brew", "brew", ["cleanup", "--prune=all", "-s"], "~/Library/Caches/Homebrew",
                               env="HOMEBREW_CACHE", note="old versions and downloads")
@@ -73,7 +89,7 @@ class CacheStatus:
 
     @property
     def clearable(self) -> bool:
-        return self.tool_path is not None and self.bytes > 0
+        return not self.cache.report_only and self.tool_path is not None and self.bytes > 0
 
 
 @dataclass
@@ -101,6 +117,10 @@ def select(only: str | None) -> list[DevCache]:
 
 def _measure_cache(c: DevCache) -> CacheStatus | None:
     path = c.cache_dir()
+    if c.report_only:
+        if not os.path.isdir(path):
+            return None
+        return CacheStatus(c, path, tree_stats(path, deduplicate_hardlinks=True)[0], None)
     tool = shutil.which(c.tool)
     exists = os.path.isdir(path)
     if not (exists or tool):

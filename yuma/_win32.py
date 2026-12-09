@@ -238,3 +238,102 @@ def restart_manager_owners(paths: list[str]) -> list[tuple[int, str]]:
         return []
     finally:
         _rm.RmEndSession(session)
+
+
+# --- delete through a handle that did not follow links -----------------------------------------
+
+_DELETE = 0x00010000
+_FILE_READ_ATTRIBUTES = 0x0080
+_FILE_WRITE_ATTRIBUTES = 0x0100
+_SHARE_ALL = 0x1 | 0x2 | 0x4
+_OPEN_EXISTING = 3
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_FILE_ATTRIBUTE_READONLY = 0x1
+_FILE_ATTRIBUTE_DIRECTORY = 0x10
+_FILE_ATTRIBUTE_NORMAL = 0x80
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_FileBasicInfo = 0
+_FileDispositionInfo = 4
+_FileDispositionInfoEx = 21
+_FILE_DISPOSITION_DELETE = 0x1
+_FILE_DISPOSITION_POSIX_SEMANTICS = 0x2
+_FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE = 0x10
+
+if IS_WIN32:
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [("dwFileAttributes", wintypes.DWORD), ("ftCreationTime", wintypes.FILETIME),
+                    ("ftLastAccessTime", wintypes.FILETIME), ("ftLastWriteTime", wintypes.FILETIME),
+                    ("dwVolumeSerialNumber", wintypes.DWORD), ("nFileSizeHigh", wintypes.DWORD),
+                    ("nFileSizeLow", wintypes.DWORD), ("nNumberOfLinks", wintypes.DWORD),
+                    ("nFileIndexHigh", wintypes.DWORD), ("nFileIndexLow", wintypes.DWORD)]
+
+    class _FILE_BASIC_INFO(ctypes.Structure):
+        _fields_ = [("CreationTime", ctypes.c_longlong), ("LastAccessTime", ctypes.c_longlong),
+                    ("LastWriteTime", ctypes.c_longlong), ("ChangeTime", ctypes.c_longlong),
+                    ("FileAttributes", wintypes.DWORD)]
+
+    _kd = ctypes.WinDLL("kernel32", use_last_error=True)  # own instance: argtypes never clash
+    _kd.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _kd.CreateFileW.restype = wintypes.HANDLE
+    _kd.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kd.CloseHandle.restype = wintypes.BOOL
+    _kd.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    _kd.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    _kd.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    _kd.GetFileInformationByHandle.restype = wintypes.BOOL
+    _kd.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _kd.SetFileInformationByHandle.restype = wintypes.BOOL
+    _INVALID_HANDLE = wintypes.HANDLE(-1).value
+
+
+def _strip_long_prefix(p: str) -> str:
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    return p[4:] if p.startswith("\\\\?\\") else p
+
+
+def delete_file_no_follow(path: str, expect_parent: str | None) -> bool:
+    """Delete one file on Windows without a window for a junction swap: open it without following
+    reparse points, check where the handle really is (GetFinalPathNameByHandle) is still inside
+    expect_parent, then mark that same handle for deletion (read-only flag ignored). Returns False,
+    deleting nothing, when the file moved or is a reparse point. Raises OSError (with winerror)
+    like os.remove otherwise: sharing violation, access denied, not found."""
+    import os
+
+    h = _kd.CreateFileW(path, _DELETE | _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES, _SHARE_ALL, None,
+                        _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS, None)
+    if h in (None, _INVALID_HANDLE):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _kd.GetFileInformationByHandle(h, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if info.dwFileAttributes & (_FILE_ATTRIBUTE_REPARSE_POINT | _FILE_ATTRIBUTE_DIRECTORY):
+            return False
+        if expect_parent is not None:
+            buf = ctypes.create_unicode_buffer(32768)
+            n = _kd.GetFinalPathNameByHandleW(h, buf, len(buf), 0)
+            if not n or n >= len(buf):
+                raise ctypes.WinError(ctypes.get_last_error())
+            real_parent = os.path.dirname(_strip_long_prefix(buf.value))
+            want = os.path.realpath(expect_parent)
+            if os.path.normcase(real_parent) != os.path.normcase(want):
+                return False
+        flags = wintypes.DWORD(_FILE_DISPOSITION_DELETE | _FILE_DISPOSITION_POSIX_SEMANTICS
+                               | _FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
+        if _kd.SetFileInformationByHandle(h, _FileDispositionInfoEx, ctypes.byref(flags), ctypes.sizeof(flags)):
+            return True
+        # Older Windows or a file system without the Ex class (FAT): clear read-only, then the classic call.
+        if info.dwFileAttributes & _FILE_ATTRIBUTE_READONLY:
+            basic = _FILE_BASIC_INFO(0, 0, 0, 0, (info.dwFileAttributes & ~_FILE_ATTRIBUTE_READONLY)
+                                     or _FILE_ATTRIBUTE_NORMAL)
+            if not _kd.SetFileInformationByHandle(h, _FileBasicInfo, ctypes.byref(basic), ctypes.sizeof(basic)):
+                raise ctypes.WinError(ctypes.get_last_error())
+        flag = ctypes.c_ubyte(1)
+        if not _kd.SetFileInformationByHandle(h, _FileDispositionInfo, ctypes.byref(flag), ctypes.sizeof(flag)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return True
+    finally:
+        _kd.CloseHandle(h)

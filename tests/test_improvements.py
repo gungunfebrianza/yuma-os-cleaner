@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
-from yuma import (cleaner, forecast, live, memory, notify, out, quarantine, recent, relocate, report,
+from yuma import (cleaner, forecast, memory, notify, out, quarantine, recent, relocate, report,
                   sandbox, serve, startup, startup_page, watch)
 from yuma.audit import AuditLogger, MAX_TRACKED_FOLDERS
 from yuma.cli import app

@@ -1,6 +1,5 @@
 """Atomic file writes and cross-platform non-blocking single-instance file locks."""
 import os
-import sys
 import tempfile
 from pathlib import Path
 

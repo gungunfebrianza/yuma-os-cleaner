@@ -12,7 +12,7 @@ from datetime import datetime
 from yuma.analyze import Analysis
 from yuma.digest import Digest, build_digest
 from yuma.forecast import Forecast, forecast_disk
-from yuma.health import Health, compute_health, leak_bytes_per_day
+from yuma.health import Health, compute_health
 from yuma.owners import owners_of
 from yuma.policy import Policy
 from yuma.quarantine import quarantine_health

@@ -20,6 +20,7 @@ import struct
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from yuma.cleaner import (FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, disk_size,
@@ -319,22 +320,29 @@ def journal(drive: str, hours: float, depth: int = 3, now: float | None = None) 
             start = nxt
 
         res = Recent(drive, hours, "journal")
-        path_buf = ctypes.create_unicode_buffer(32768)
-        finfo = BY_HANDLE_FILE_INFORMATION()
-        for ref, (t, created, deleted) in changed.items():
+        local = threading.local()
+
+        def lookup(item) -> Hit | None:
+            """One changed file: open it by id, read its path and size. Runs on a pool thread;
+            ctypes releases the GIL around each call, so the handles open in parallel."""
+            ref, (t, created, deleted) = item
             if deleted:
-                continue
+                return None
+            bufs = getattr(local, "bufs", None)
+            if bufs is None:
+                bufs = local.bufs = (ctypes.create_unicode_buffer(32768), BY_HANDLE_FILE_INFORMATION())
+            path_buf, finfo = bufs
             if isinstance(ref, bytes):
                 desc = struct.pack("<II16s", 24, 2, ref)  # ExtendedFileIdType (128-bit)
             else:
                 desc = struct.pack("<IIQ8x", 24, 0, ref)  # FileIdType (64-bit)
             h = k32.OpenFileById(vol, desc, 0x80, 0x1 | 0x2 | 0x4, None, 0)
             if h in (None, invalid):
-                continue
+                return None
             try:
                 n = k32.GetFinalPathNameByHandleW(h, path_buf, len(path_buf), 0)
                 if not n:
-                    continue
+                    return None
                 path = path_buf.value.removeprefix("\\\\?\\")
                 if k32.GetFileInformationByHandle(h, ctypes.byref(finfo)):
                     if finfo.dwFileAttributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE):
@@ -350,8 +358,15 @@ def journal(drive: str, hours: float, depth: int = 3, now: float | None = None) 
                     st = os.stat(path, follow_symlinks=False)
                     fsize = disk_size(path, st)
                 except OSError:
-                    continue
-            res.add(Hit(path, fsize, t, created), depth)
+                    return None
+            return Hit(path, fsize, t, created)
+
+        items = list(changed.items())
+        changed.clear()
+        with ThreadPoolExecutor(max_workers=io_threads(8)) as pool:
+            for hit in pool.map(lookup, items, chunksize=256):
+                if hit is not None:
+                    res.add(hit, depth)
         res.seconds = time.perf_counter() - started
         return res
     finally:

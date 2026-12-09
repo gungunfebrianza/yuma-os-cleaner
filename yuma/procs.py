@@ -28,6 +28,15 @@ class Orphan:
     procs: list[ProcInfo]
     age_s: float
     cpu_percent: float = 0.0
+    reparented: bool = False  # adopted by init / a subreaper: maybe an orphan, maybe a desktop app
+
+
+ADOPTER_NAMES = frozenset({"systemd", "init", "launchd"})
+
+
+def _adopters(procs: list[ProcInfo]) -> set[int]:
+    """pids that adopt orphans: pid 1 and the per-user service managers (subreapers)."""
+    return {p.pid for p in procs if p.pid == 1 or p.name in ADOPTER_NAMES}
 
 
 def list_procs() -> list[ProcInfo]:
@@ -138,9 +147,12 @@ def _descendants(seed: list[ProcInfo], procs: list[ProcInfo]) -> list[ProcInfo]:
 
 
 def find_orphans(procs: list[ProcInfo], roots: list[str], now: float | None = None,
-                 grace_s: float = 0.0) -> list[Orphan]:
+                 grace_s: float = 0.0, reparented: bool = False) -> list[Orphan]:
+    """reparented: also count a group whose roots' parent is pid 1 or a service manager (Linux and
+    macOS hand orphans there, but also start desktop apps there). Those come back marked."""
     now = now if now is not None else time.time()
     by_pid = {p.pid: p for p in procs}
+    adopters = _adopters(procs) if reparented else set()
     orphans = []
     for entry, holders in held_entries(procs, roots).items():
         group = _descendants(holders, procs)
@@ -153,12 +165,16 @@ def find_orphans(procs: list[ProcInfo], roots: list[str], now: float | None = No
             parent = by_pid.get(p.ppid)
             return parent is None or parent.create_time > p.create_time
 
+        adopted = False
         if not all(parent_dead(p) for p in group_roots):
-            continue
+            if not (adopters and all(parent_dead(p) or p.ppid in adopters for p in group_roots)):
+                continue
+            adopted = True
         age = now - min(p.create_time for p in group)
         if age < grace_s:
             continue
-        orphans.append(Orphan(entry_path=entry, name=os.path.basename(entry), procs=group, age_s=age))
+        orphans.append(Orphan(entry_path=entry, name=os.path.basename(entry), procs=group, age_s=age,
+                              reparented=adopted))
     return orphans
 
 

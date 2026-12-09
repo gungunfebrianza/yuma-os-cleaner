@@ -410,7 +410,6 @@ def test_health_has_startup_part_and_penalises_load():
 
 
 def test_tick_alerts_on_new_startup_and_feeds_health(be, store, tmp_path):
-    from yuma.snapshot import Snapshot
     pol = Policy()
     fn = lambda st: su.scan(be, deep=False)  # noqa: E731
     sent = []

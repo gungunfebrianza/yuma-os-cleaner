@@ -108,6 +108,19 @@ def scan_proc(proc_root: str = "/proc", skip_pid: int | None = None,
         except OSError:
             continue  # gone, or not ours
         targets.append(os.path.join(pid_dir, "cwd"))
+        if prefixes is not None:
+            # Memory-mapped files hold no descriptor once mapped: a loaded library, a model or a
+            # database a program keeps in memory from temp. Only under the prefixes (every process
+            # maps dozens of system libraries; those are not ours to look at).
+            for mpath in _mapped_paths(os.path.join(pid_dir, "maps"), prefixes):
+                try:
+                    st = os.stat(mpath)
+                except OSError:
+                    continue
+                if statmod.S_ISREG(st.st_mode):
+                    if name is None:
+                        name = _comm(pid_dir)
+                    index.setdefault((st.st_dev, st.st_ino), set()).add((pid, name))
         for t in targets:
             try:
                 dest = os.readlink(t)
@@ -127,6 +140,24 @@ def scan_proc(proc_root: str = "/proc", skip_pid: int | None = None,
                 name = _comm(pid_dir)
             index.setdefault((st.st_dev, st.st_ino), set()).add((pid, name))
     return index
+
+
+def _mapped_paths(maps_file: str, prefixes: tuple[str, ...]) -> set[str]:
+    """Paths of files mapped into a process (`/proc/<pid>/maps`, 6th column) under prefixes."""
+    out: set[str] = set()
+    try:
+        with open(maps_file, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                i = line.find(" /")
+                if i < 0:
+                    continue
+                path = line[i + 1:].rstrip("\n")
+                if path.endswith(" (deleted)") or not path.startswith(prefixes):
+                    continue
+                out.add(path)
+    except OSError:
+        pass
+    return out
 
 
 def path_prefixes(paths) -> tuple[str, ...]:

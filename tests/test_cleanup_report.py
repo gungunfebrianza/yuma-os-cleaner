@@ -153,15 +153,15 @@ def test_gap_accounts_for_every_byte(root):
 def test_vanished_file_counted_separately(root, monkeypatch):
     gone = _mk(root / "gone.dat", "g" * 7)
     _mk(root / "here.dat", "h" * 3)
-    real_remove = os.remove
+    real_delete = cleaner._delete_file
 
-    def flaky(path, *a, **kw):
-        if os.path.basename(str(path)) == gone.name:  # POSIX removes relative to the folder (dir_fd)
-            real_remove(path)  # someone else deleted it first
+    def flaky(path, **kw):
+        if os.path.basename(str(path)) == gone.name:  # POSIX passes the name relative to dir_fd
+            real_delete(path, **kw)  # someone else deleted it first
             raise FileNotFoundError(path)
-        return real_remove(path, *a, **kw)
+        return real_delete(path, **kw)
 
-    monkeypatch.setattr(cleaner.os, "remove", flaky)
+    monkeypatch.setattr(cleaner, "_delete_file", flaky)
     res = clean_target(_target(), 7, dry_run=False, workers=1)
     assert res.vanished == 1 and res.vanished_bytes == 7
     assert res.deleted == 1 and res.errors == []
@@ -171,10 +171,10 @@ def test_vanished_file_counted_separately(root, monkeypatch):
 def test_other_errors_go_to_errors_with_bytes(root, monkeypatch):
     bad = _mk(root / "bad.dat", "b" * 9)
 
-    def boom(path, *a, **kw):
+    def boom(path, **kw):
         raise OSError(22, "weird failure")
 
-    monkeypatch.setattr(cleaner.os, "remove", boom)
+    monkeypatch.setattr(cleaner, "_delete_file", boom)
     res = clean_target(_target(), 7, dry_run=False, workers=1)
     assert len(res.errors) == 1 and str(bad) in res.errors[0]
     assert res.error_bytes == 9 and res.gap_bytes == 9
@@ -274,7 +274,7 @@ def test_threaded_walk_finds_same_files_as_serial(threaded, root):
         dirs = []
         ws = cleaner._WalkStats()
         files = sorted(p for p, _r, _s in cleaner._walk(str(root), Matcher(["s2"]), ws, dirs, threads))
-        return files, sorted(d for d, _m in dirs), ws.skipped_excluded
+        return files, sorted(d[0] for d in dirs), ws.skipped_excluded
     assert collect(1) == collect(8)
     assert len(collect(8)[0]) > 0
 

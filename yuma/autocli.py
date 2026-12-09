@@ -272,6 +272,9 @@ def register(app: typer.Typer, console: Console) -> None:
         grace: float = typer.Option(-1, "--grace-minutes", help="Only groups older than this (default: policy)"),
         clean: bool = typer.Option(False, "--clean", help="After killing, quarantine the temp entry they held "
                                                           "(undo with `yuma restore`)"),
+        reparented: bool = typer.Option(False, "--include-reparented",
+                                        help="Also groups adopted by init or systemd --user (Linux): maybe "
+                                             "orphans, maybe desktop apps. Listed, and killed only with --execute"),
     ):
         """Find processes that hold temp dirs after their parent died. Kills only with --execute."""
         if execute:
@@ -280,7 +283,8 @@ def register(app: typer.Typer, console: Console) -> None:
         roots = temp_roots()
         grace_s = (pol.reap_grace_minutes if grace < 0 else grace) * 60
         with console.status("Scanning processes for orphan groups..."):
-            orphans = find_orphans(list_procs(), roots, time.time(), grace_s)
+            orphans = find_orphans(list_procs(), roots, time.time(), grace_s,
+                                   reparented=reparented or pol.reap_reparented)
         if not everything:
             orphans = [o for o in orphans if (r := pol.rule_for(o.name)) and r.reap != "off"]
         if not orphans:
@@ -290,7 +294,9 @@ def register(app: typer.Typer, console: Console) -> None:
         rows = [{"name": o.name, "entry": o.entry_path, "count": len(o.procs), "age_h": round(o.age_s / 3600, 2),
                  "pids": [p.pid for p in o.procs]} for o in orphans]
         for o in orphans:
-            console.print(f"[bold]{o.name}[/bold]: {len(o.procs)} process(es), {o.age_s / 3600:.1f}h old")
+            console.print(f"[bold]{o.name}[/bold]: {len(o.procs)} process(es), {o.age_s / 3600:.1f}h old"
+                          + (" [yellow](adopted by the service manager: may be a running app)[/yellow]"
+                             if o.reparented else ""))
             for p in o.procs[:4]:
                 console.print(f"  {describe(p)}")
         if not execute:
@@ -529,7 +535,7 @@ def register(app: typer.Typer, console: Console) -> None:
         commit = (f", commit {view['commit_total'] / gb:.1f} of {view['commit_limit'] / gb:.1f} GB"
                   if view["commit_limit"] else "")
         console.print(f"RAM {view['percent']:.0f}% used: {view['used'] / gb:.1f} of {view['total'] / gb:.1f} GB, "
-                      f"{view['proc_count']} processes, page file {view['swap_used'] / gb:.1f} of "
+                      f"{view['proc_count']} processes, {'page file' if IS_WINDOWS else 'swap'} {view['swap_used'] / gb:.1f} of "
                       f"{view['swap_total'] / gb:.1f} GB{commit}")
         t = Table(title="Apps (all processes of one exe)")
         for c, j in (("App", "left"), ("Procs", "right"), ("RAM", "right"), ("Share", "right"),

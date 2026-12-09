@@ -1,11 +1,9 @@
 """yuma CLI - safe temp cleaner and performance optimizer for Windows, macOS and Linux."""
-import json
 import os
 import shutil
 import sys
 import time
 from datetime import datetime
-from pathlib import Path
 
 import typer
 from rich.console import Console
@@ -22,7 +20,7 @@ from yuma.quarantine import Quarantine, list_runs, purge, restore, run_summary
 from yuma.optimizer import list_services, list_startup_items
 from yuma.runlog import record_clean
 from yuma.store import Store
-from yuma.targets import TARGET_REGISTRY, resolve_targets
+from yuma.targets import resolve_targets
 
 app = typer.Typer(help="yuma - safe temp cleaner and performance optimizer for Windows, macOS and Linux")
 console = Console()
@@ -211,6 +209,9 @@ def clean(
     keep_days: int = typer.Option(14, "--keep-days", help="With --quarantine: purge older quarantine runs"),
     prune: bool = typer.Option(True, "--prune/--no-prune", help="Remove folders left empty after cleaning"),
     workers: int = typer.Option(8, "--workers", min=1, help="Parallel delete threads"),
+    all_users: bool = typer.Option(False, "--all-users",
+                                   help="Linux/macOS, as root: also other users' old files in a shared temp "
+                                        "folder such as /tmp (default: only the files of the user running yuma)"),
 ):
     """Clean target(s). Dry-run unless --execute is passed."""
     if execute:
@@ -221,6 +222,14 @@ def clean(
     except ValueError as e:
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(1)
+    if all_users:
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            console.print("[red]--all-users needs root (sudo) on Linux or macOS: other users' files cannot be "
+                          "removed otherwise.[/red]")
+            raise typer.Exit(1)
+        import dataclasses
+
+        targets = [dataclasses.replace(t, own_only=False) for t in targets]
 
     usable, blocked = _filter_admin(targets, is_admin())
     if blocked:
@@ -322,6 +331,10 @@ def clean(
                 f"Not freed: {_human_size(r.locked_bytes)} locked, {_human_size(r.vanished_bytes)} vanished "
                 f"(deleted by someone else meanwhile), {_human_size(r.error_bytes)} errors.[/dim]"
             )
+        if r.rewalked:
+            console.print(f"[yellow]{r.target}: the preview listed too many files to keep in memory, so this "
+                          f"run scanned again with the same age cutoff; its counts can differ from the "
+                          f"preview.[/yellow]")
         _print_locked(r)
         for err in r.errors[:5]:
             console.print(f"[red]{err}[/red]")
@@ -341,7 +354,7 @@ def clean(
         )
     if dry_run:
         console.print(
-            f"[dim]Dry-run only. Re-run with `--execute --quarantine` (undo-able) or `--execute` to delete.[/dim]"
+            "[dim]Dry-run only. Re-run with `--execute --quarantine` (undo-able) or `--execute` to delete.[/dim]"
         )
     locked = sum(r.skipped_locked for r in results)
     out.done(f"clean: {'would free' if dry_run else label.split()[1]} {_human_size(total_bytes)}"
@@ -527,7 +540,8 @@ def caches_cmd(
         out.fail(str(e))
     with console.status("Measuring caches..."):
         found = devcache.survey(chosen)
-    if not found:
+        stores = devcache.survey(list(devcache.ML_STORES.values())) if not only else []
+    if not found and not stores:
         console.print("No package-manager caches found.")
         out.done("caches: none found", caches=[])
         return
@@ -542,10 +556,13 @@ def caches_cmd(
         if s.cache.note and s.tool_path:
             how += f" [dim]({s.cache.note})[/dim]"
         table.add_row(s.cache.name, s.path, _human_size(s.bytes), how)
+    for s in stores:
+        table.add_row(s.cache.name, s.path, _human_size(s.bytes), f"[dim]not cleared by yuma: {s.cache.note}[/dim]")
     console.print(table)
     todo = [s for s in found if s.clearable]
     total = sum(s.bytes for s in todo)
-    listing = [{"cache": s.cache.name, "path": s.path, "bytes": s.bytes, "clearable": s.clearable} for s in found]
+    listing = [{"cache": s.cache.name, "path": s.path, "bytes": s.bytes, "clearable": s.clearable}
+               for s in found + stores]
     if not todo or not execute:
         if todo:
             console.print(f"[dim]Up to {_human_size(total)}. Re-run with --execute to clear. Packages download "

@@ -1,4 +1,5 @@
 """CLI for disk space beyond the temp clean: status, rescue, stale, builds, recent, relocate, pagefile."""
+import glob
 import os
 import shutil
 import time
@@ -13,10 +14,10 @@ from rich.table import Table
 from yuma import builds as bld
 from yuma import devcache, out, pagefile, recent as rec, relocate as rel, scratch, stale as stl
 from yuma.audit import AuditLogger
-from yuma.cleaner import CleanPlan, CleanResult, clean_target
+from yuma.cleaner import CleanPlan, CleanResult, clean_target, tree_stats
 from yuma.forecast import forecast_disk
 from yuma.live import processes
-from yuma.paths import check_sandbox, temp_roots
+from yuma.paths import check_sandbox, expand_path, temp_roots
 from yuma.platforms import IS_WINDOWS, io_threads, require, system_volume, volume_label, volume_of, volumes
 from yuma.quarantine import Quarantine, purge
 from yuma.runlog import record_clean
@@ -117,8 +118,8 @@ def register(app: typer.Typer, console: Console) -> None:
             with ThreadPoolExecutor(max_workers=min(3, io_threads(3))) as pool:
                 f_folders = pool.submit(stl.find_folders, roots, _excludes(None))
                 f_scratch = pool.submit(gather_scratch, procs, idle_hours)
-                f_caches = pool.submit(devcache.survey, list(devcache.CACHES.values()))
-                folders, (sessions, idle, active), caches = f_folders.result(), f_scratch.result(), f_caches.result()
+                f_caches = pool.submit(devcache.survey, list(devcache.CACHES.values()) + list(devcache.ML_STORES.values()))
+                folders, (sessions, idle, _), caches = f_folders.result(), f_scratch.result(), f_caches.result()
             stale_f, busy_f = stl.split(folders, idle_hours, procs)
             loose = 0
             for root in roots:
@@ -176,6 +177,23 @@ def register(app: typer.Typer, console: Console) -> None:
                      + (" (" + ", ".join(f"{c.cache.name} {_hb(c.bytes)}" for c in
                                          sorted(clearable, key=lambda c: -c.bytes)) + ")" if clearable else ""))
         data["caches"] = {c.cache.name: c.bytes for c in clearable}
+        models = sorted((c for c in caches if c.cache.report_only and c.bytes), key=lambda c: -c.bytes)
+        if models:
+            lines.append(f"models {_hb(sum(c.bytes for c in models))} ("
+                         + ", ".join(f"{c.cache.name} {_hb(c.bytes)}" for c in models) + "), not cleared by yuma")
+            data["models"] = {c.cache.name: c.bytes for c in models}
+        kernels = []
+        for name in ("cuda_cache", "triton_cache"):
+            t = TARGET_REGISTRY.get(name)
+            if t is None:
+                continue
+            size = sum(tree_stats(p)[0] for pat in t.paths for p in glob.glob(expand_path(pat)) if os.path.isdir(p))
+            if size:
+                kernels.append((name, size))
+        if kernels:
+            lines.append("gpu kernel caches " + ", ".join(f"{n} {_hb(b)}" for n, b in kernels)
+                         + " (rebuilt on demand: `yuma clean --target " + ",".join(n for n, _ in kernels) + "`)")
+            data["gpu_kernel_caches"] = dict(kernels)
 
         sysf = pagefile._sys_files(SYSTEM_NAMES)
         if sysf:

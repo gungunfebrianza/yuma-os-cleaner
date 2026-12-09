@@ -31,13 +31,14 @@ One codebase, the same commands and target names on all three. What differs:
 | `temp` target | `%TEMP%`, `%TMP%`, `%WINDIR%\Temp` | `$TMPDIR` (macOS cleans the shared `/private/tmp` itself) | `$TMPDIR`, else `/tmp`; only your own files (other users' are left alone) |
 | Other targets | browser caches, thumbnails, Windows Update, system logs | browser caches, Xcode `DerivedData` (`xcode`), `~/Library/Logs` (`logs`) | browser caches in `~/.cache`, thumbnails, `~/.local/state/*/log(s)` |
 | `caches` | npm, pip, uv, pnpm, yarn | the same, plus Homebrew (`brew cleanup`) | npm, pip, uv, pnpm, yarn (`$XDG_CACHE_HOME` aware) |
+| GPU / ML (off by default) | `cuda_cache` | - | `cuda_cache` (`~/.nv/ComputeCache`), `triton_cache` (`~/.triton/cache`) |
 | yuma's own state | `%LOCALAPPDATA%\yuma` | `~/Library/Application Support/yuma` | `$XDG_DATA_HOME/yuma` (`~/.local/share/yuma`) |
 | `watch --install` | two Task Scheduler jobs | one launchd agent, `~/Library/LaunchAgents/local.yuma.watch.plist` | a systemd user timer, `~/.config/systemd/user/yuma-watch.timer` |
-| "in use" check | Restart Manager | `lsof` | `/proc` (open files and working directories; an open file is never deleted, though Linux would allow it) |
+| "in use" check | Restart Manager | `lsof` | `/proc` (open files, memory-mapped files and working directories; an open file is never deleted, though Linux would allow it) |
 | Idle detection | last input | `ioreg` | GNOME's idle monitor, else `xprintidle`; none on a server (automatic cleaning then waits for a manual, logon or emergency trigger) |
 | Notifications | toast | Notification Center | `notify-send` |
 | Admin | elevated (UAC) | root (`sudo`) | root (`sudo`) |
-| Orphan processes (`reap`) | found when the parent is gone | not reported: macOS hands orphans to launchd, the same parent as apps started from the Dock, so they cannot be told apart safely | rarely reported, for the same reason: orphans are re-parented to init or the session's `systemd --user`, which stay alive |
+| Orphan processes (`reap`) | found when the parent is gone | not reported: macOS hands orphans to launchd, the same parent as apps started from the Dock, so they cannot be told apart safely | rarely reported, for the same reason: orphans are re-parented to init or the session's `systemd --user`. `reap --include-reparented` (or `reap_reparented = true` in the policy) lists those groups too, marked; `watch` only ever suggests them, never kills |
 
 Windows only (hidden from `--help` elsewhere, and they say so if called): `startup`, `optimize`,
 `hibernate`, `pagefile`, `relocate`. `recent` uses the NTFS change journal on Windows and a
@@ -47,7 +48,23 @@ macOS, `/` and the other disk-backed mounts on Linux.
 Threads: folder walks and deletes run in parallel on Windows, where each listing waits on the disk.
 On macOS and Linux they run on one thread: there the walk is bound by Python itself and extra
 threads made it 2-5x slower in measurements. Set `YUMA_IO_THREADS=8` to force parallel walks (say,
-for a temp folder on a slow network share).
+for a temp folder on a slow network share). `bench/bench_io.py` measures this on your machine
+(`--check` fails when the default is over 2x the fastest option, `--cold` drops the file cache
+first, as root); CI runs it on all three systems.
+
+### GPU machines (NVIDIA DGX Spark and similar)
+
+Tested on a DGX Spark (Ubuntu 24.04, aarch64, GB10). `status` and `caches` also show the
+downloaded-model stores (Hugging Face `~/.cache/huggingface/hub` or `$HF_HOME/hub`, PyTorch hub,
+Ollama) so the space is accounted for, but yuma never clears them: use `hf cache delete` or
+`ollama rm`. The compiled-kernel caches are targets you pick by name, rebuilt on the next run:
+
+```bash
+yuma clean --target cuda_cache,triton_cache --min-age-days 30 --execute --quarantine
+```
+
+A kernel a running job has open or mapped is in use and stays. `mem` reports the GB10's unified
+memory as RAM.
 
 ## Running it on Windows (pick the line for your shell)
 
@@ -105,7 +122,8 @@ yuma mem --free chrome.exe      preview closing every process of an app; add --e
 | `--top N` (scan) | show the N biggest subfolders (0 = off) |
 | `--quarantine`, `--keep-days N` | quarantine instead of delete; old runs purged after N days (default 14) |
 | `--prune / --no-prune` | remove folders left empty after cleaning (default on; only folders already older than the age cutoff) |
-| `--workers N` | parallel delete threads (default 8) |
+| `--workers N` | parallel delete threads (default 8; one on macOS/Linux, see Threads) |
+| `--all-users` | Linux/macOS as root: also other users' files in a shared `/tmp` (default: only your own) |
 
 Persistent excludes: one glob per line in `%LOCALAPPDATA%\yuma\exclude.txt` (`#` comments ok).
 `claude` (Claude Code session scratch in `%TEMP%`) is always excluded from `clean`; `yuma scratch` handles it.
@@ -314,8 +332,12 @@ Not included: hooks for "before build/backup". Call `yuma watch --once --now` fr
 - Nothing is deleted unless it is still the file the scan saw, in the folder the scan saw: the
   file's identity is checked, and on macOS/Linux it is removed relative to its folder, held open
   without following links. A folder swapped for a junction or symlink while the prompt waited makes
-  its files "locked", not deleted somewhere else. On Windows the folder chain is checked with
-  realpath right before each delete.
+  its files "locked", not deleted somewhere else; so is a file whose inode number was reused (its
+  ctime is compared too). On Windows each file is opened without following links, its real folder
+  is read from that handle, and the same handle deletes it. Empty folders are pruned the same way:
+  only the folder the scan saw, through its parent held open.
+- A preview too big to keep in memory (over a million files) makes `--execute` scan again with the
+  same cutoff, and the report says so.
 - Quarantine only renames, never copies: a file on another drive goes to `.yuma-quarantine` on
   that drive, or stays put if no folder there is writable. Restore never overwrites and refuses a
   folder that has become a link.

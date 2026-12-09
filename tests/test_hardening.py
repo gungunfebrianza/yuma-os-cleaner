@@ -1,11 +1,10 @@
 """Regression tests for the safety and speed hardening: links swapped in after a scan, literal roots
 that are links, the per-drive quarantine, no-clobber restore, the dashboard's network guard,
 corrupt state files, bounded memory, the shared walk, and Linux support."""
-import json
 import os
 import random
-import string
 import sys
+import string
 import threading
 import time
 from pathlib import Path
@@ -116,7 +115,39 @@ def test_file_replaced_after_the_scan_is_refused(root):
     os.rename(f, root.parent / "kept")  # keep the old inode alive so the file system cannot reuse its number
     f = _mk(root / "a.tmp", "new file, same name, old mtime")
     res = clean_target(_target(), 7, dry_run=False, plan=plan)
-    assert f.exists() and res.locked_top[0]["reason"] == "file replaced since the scan"
+    assert f.exists() and res.locked_top[0]["reason"].startswith("file replaced")
+
+
+@pytest.mark.skipif(not POSIX, reason="inode reuse is a POSIX file-system behaviour")
+def test_reused_inode_number_is_caught_by_ctime(root, monkeypatch):
+    f = _mk(root / "a.tmp", "old")
+    plan = CleanPlan()
+    clean_target(_target(), 7, dry_run=True, collect_plan=plan)
+    time.sleep(0.01)
+    os.chmod(f, 0o600)  # same inode, new ctime: what a recreated file with a reused number looks like
+    res = clean_target(_target(), 7, dry_run=False, plan=plan)
+    assert f.exists() and res.locked_top[0]["reason"] == "file replaced or changed since the scan"
+
+
+@pytest.mark.skipif(not POSIX, reason="dir_fd pruning")
+def test_prune_refuses_a_folder_swapped_after_the_scan(root, tmp_path):
+    _mk(root / "x" / "f.tmp")
+    os.utime(root / "x", (OLD, OLD))
+    plan = CleanPlan()
+    clean_target(_target(), 7, dry_run=True, collect_plan=plan)
+    os.rename(root / "x", tmp_path / "x-away")
+    (root / "x").mkdir()  # an empty stranger with the same name
+    os.utime(root / "x", (OLD, OLD))
+    res = clean_target(_target(), 7, dry_run=False, plan=plan)
+    assert (root / "x").exists() and res.pruned_dirs == 0
+
+
+def test_rewalk_is_flagged(root, monkeypatch):
+    monkeypatch.setattr(cleaner, "PLAN_MAX_ITEMS", 1)
+    _mk(root / "a.tmp"), _mk(root / "b.tmp")
+    plan = CleanPlan()
+    clean_target(_target(), 7, dry_run=True, collect_plan=plan)
+    assert clean_target(_target(), 7, dry_run=False, plan=plan).rewalked
 
 
 @pytest.mark.skipif(not POSIX, reason="POSIX permission model")
@@ -419,3 +450,93 @@ def test_claude_scratch_is_found_and_excluded_under_claude_uid(tmp_path, monkeyp
     monkeypatch.setenv("YUMA_T", str(base))
     clean_target(Target("t", ["$YUMA_T"], ""), 7, dry_run=False)
     assert f.exists()  # a live session's scratch is never part of the temp clean
+
+
+# ---- reparented orphans (opt-in) ----------------------------------------------------------------
+
+def test_reparented_groups_only_when_asked_and_marked():
+    from yuma.procs import ProcInfo, find_orphans
+
+    root = "/home/u/tmp" if os.name != "nt" else r"C:\t"
+    arg = f"--user-data-dir={root}{os.sep}chrome-x"
+    procs = [ProcInfo(1, 0, 0.0, "systemd", []), ProcInfo(900, 1, 10.0, "systemd", ["/lib/systemd/systemd", "--user"]),
+             ProcInfo(1000, 900, 100.0, "chrome", ["chrome", arg])]
+    assert find_orphans(procs, [root], now=5000.0) == []
+    [o] = find_orphans(procs, [root], now=5000.0, reparented=True)
+    assert o.reparented and [p.pid for p in o.procs] == [1000]
+
+
+def test_watch_never_auto_kills_a_reparented_group(tmp_path, monkeypatch):
+    from yuma import watch
+    from yuma.procs import Orphan, ProcInfo
+
+    killed = []
+    monkeypatch.setattr(watch, "kill_group", lambda procs, *a, **k: killed.append(procs))
+    monkeypatch.setattr(watch, "group_cpu", lambda procs, *a, **k: 0.0)
+    o = Orphan("/t/chrome-x", "chrome-x", [ProcInfo(1000, 900, 1.0, "chrome", [])], 9999.0, reparented=True)
+    monkeypatch.setattr(watch, "find_orphans", lambda *a, **k: [o])
+    pol = Policy()
+    monkeypatch.setattr(pol, "rule_for", lambda name: type("R", (), {"reap": "auto", "mode": "observe",
+                                                                      "level": lambda self: 0})())
+    with Store(tmp_path / "w.db") as st:
+        watch.tick(pol, st, roots=[str(tmp_path)], dry_run=False, now=time.time(), procs_fn=lambda: [],
+                   notify=None)
+    assert killed == []
+
+
+@pytest.mark.skipif(not platforms.IS_LINUX, reason="/proc/<pid>/maps")
+def test_linux_memory_mapped_file_is_in_use(root):
+    import mmap
+
+    f = _mk(root / "model.bin", "w" * 4096)
+    with open(f, "r+b") as fh:
+        m = mmap.mmap(fh.fileno(), 0)
+    # descriptor closed: only the mapping keeps the file in use now
+    try:
+        res = clean_target(_target(), 7, dry_run=False, workers=1)
+        assert f.exists() and res.locked_top[0]["reason"].startswith("open by ")
+    finally:
+        m.close()
+
+
+# ---- the in-use guard, end to end with a real process -----------------------------------------
+
+@pytest.mark.parametrize("spelling", ["real", "link"])
+def test_real_process_holding_an_entry_keeps_it(tmp_path, monkeypatch, spelling):
+    """The macOS guard was dead for a release because tests fed it hand-made Windows paths.
+    Here a real child process names the entry the way a browser does (--user-data-dir=...),
+    and the whole chain (process table -> held_entries -> apply_policy) has to keep it."""
+    import subprocess
+
+    from yuma.actions import apply_policy
+    from yuma.policy import Rule
+    from yuma.procs import held_entries, list_procs
+
+    root = tmp_path / "temp"
+    entry = root / "webscout-live-1"
+    f = _mk(entry / "old.bin", "x" * 10)
+    spelled = root
+    if spelling == "link":
+        spelled = tmp_path / "temp-link"
+        if not make_dir_link(spelled, root):
+            pytest.skip("cannot create a directory link here")
+        monkeypatch.setenv("TMPDIR", str(spelled))
+        monkeypatch.setenv("TEMP", str(spelled))
+    arg = f"--user-data-dir={spelled}{os.sep}webscout-live-1"
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", arg])
+    try:
+        deadline = time.time() + 10
+        held = {}
+        while time.time() < deadline:
+            held = held_entries(list_procs(), [os.path.realpath(root)])
+            if held:
+                break
+            time.sleep(0.1)
+        assert held, "the child's argument was not matched to the entry"
+        pol = Policy(rules=[Rule("webscout-*", age_days=1, mode="delete")])
+        rep = apply_policy(pol, [os.path.realpath(root)], None, dry_run=False, held=held)
+        assert f.exists() and rep.proposals[0].status == "held"
+        assert str(child.pid) in rep.proposals[0].detail
+    finally:
+        child.kill()
+        child.wait()

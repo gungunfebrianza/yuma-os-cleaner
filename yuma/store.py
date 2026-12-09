@@ -248,8 +248,8 @@ class Store:
                     self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     self.db.execute("VACUUM")
                 else:
-                    # each step frees one page: fetch them all, or only the first page is returned
-                    self.db.execute("PRAGMA incremental_vacuum").fetchall()
+                    # executescript steps it to the end; execute().fetchall() frees one page on 3.11
+                    self.db.executescript("PRAGMA incremental_vacuum;")
             except sqlite3.DatabaseError:
                 pass
 

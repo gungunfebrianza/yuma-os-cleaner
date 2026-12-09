@@ -47,7 +47,8 @@ macOS, `/` and the other disk-backed mounts on Linux.
 
 Threads: folder walks and deletes run on one thread on all three systems. With the file cache warm
 the work is bound by Python itself, and extra threads made walks 2-5x and deletes 1.2-3x slower in
-measurements on Linux, macOS and Windows. Set `YUMA_IO_THREADS=8` to force parallel walks (say,
+measurements on Linux, macOS and Windows. With the cache cold it holds too (DGX Spark, NVMe, 50k
+files: walk 204 ms on 1 thread vs 600 ms on 8, delete 242 vs 747 ms). Set `YUMA_IO_THREADS=8` to force parallel walks (say,
 for a temp folder on a slow network share or a spinning disk). `bench/bench_io.py` measures this on your machine
 (`--check` fails when the default is over 2x the fastest option, `--cold` drops the file cache
 first, as root); CI runs it on all three systems.

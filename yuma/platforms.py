@@ -28,12 +28,12 @@ MAC_DATA_VOLUME = "/System/Volumes/Data"
 def io_threads(requested: int) -> int:
     """Threads worth using for a directory walk or a pool of folder measurements.
 
-    Windows: as requested. Listing a folder and reading attributes block in the kernel (and
-    release the GIL) long enough that parallel walks are several times faster there.
-    macOS and Linux: 1. Their scandir/lstat answer from the cache in microseconds, so the walk is
-    bound by Python code under the GIL and extra threads only fight over it: measured 2-5x
-    slower with 2-16 threads than with 1 on a 200k-file tree. YUMA_IO_THREADS overrides both
-    (for a parallel request), e.g. for a cold network share where parallel I/O does pay off."""
+    1 on every system. With the file-system cache warm, a listing or a delete answers in
+    microseconds, so the work is bound by Python code under the GIL and extra threads only fight
+    over it. bench/bench_io.py measured 1 thread fastest everywhere: walk 2-5x and delete 1.2-3x
+    faster than 8 threads on Linux (DGX Spark and CI), macOS and Windows CI runners.
+    YUMA_IO_THREADS overrides it (for a parallel request), e.g. for a cold network share or a
+    spinning disk, where parallel I/O can pay off."""
     if requested <= 1:
         return 1  # a caller that asked for a serial walk always gets one
     env = os.environ.get("YUMA_IO_THREADS")
@@ -42,7 +42,7 @@ def io_threads(requested: int) -> int:
             return max(1, int(env))
         except ValueError:
             pass
-    return max(1, int(requested)) if IS_WINDOWS else 1
+    return 1
 
 
 def require(os_name: str, feature: str) -> None:

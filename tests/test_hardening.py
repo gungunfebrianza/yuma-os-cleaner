@@ -384,12 +384,12 @@ def test_matcher_sets_agree_with_globs():
 
 def test_io_threads_policy(monkeypatch):
     monkeypatch.delenv("YUMA_IO_THREADS", raising=False)
-    assert platforms.io_threads(8) == (8 if platforms.IS_WINDOWS else 1)
+    assert platforms.io_threads(8) == 1
     monkeypatch.setenv("YUMA_IO_THREADS", "3")
     assert platforms.io_threads(8) == 3
     assert platforms.io_threads(1) == 1  # serial requests stay serial
     monkeypatch.setenv("YUMA_IO_THREADS", "junk")
-    assert platforms.io_threads(8) == (8 if platforms.IS_WINDOWS else 1)
+    assert platforms.io_threads(8) == 1
 
 
 def test_recent_walk_aggregates_per_worker(tmp_path, monkeypatch):

@@ -45,10 +45,10 @@ Windows only (hidden from `--help` elsewhere, and they say so if called): `start
 folder walk of the data volume elsewhere. `status` lists `/` and the volumes under `/Volumes` on
 macOS, `/` and the other disk-backed mounts on Linux.
 
-Threads: folder walks and deletes run in parallel on Windows, where each listing waits on the disk.
-On macOS and Linux they run on one thread: there the walk is bound by Python itself and extra
-threads made it 2-5x slower in measurements. Set `YUMA_IO_THREADS=8` to force parallel walks (say,
-for a temp folder on a slow network share). `bench/bench_io.py` measures this on your machine
+Threads: folder walks and deletes run on one thread on all three systems. With the file cache warm
+the work is bound by Python itself, and extra threads made walks 2-5x and deletes 1.2-3x slower in
+measurements on Linux, macOS and Windows. Set `YUMA_IO_THREADS=8` to force parallel walks (say,
+for a temp folder on a slow network share or a spinning disk). `bench/bench_io.py` measures this on your machine
 (`--check` fails when the default is over 2x the fastest option, `--cold` drops the file cache
 first, as root); CI runs it on all three systems.
 
@@ -122,7 +122,7 @@ yuma mem --free chrome.exe      preview closing every process of an app; add --e
 | `--top N` (scan) | show the N biggest subfolders (0 = off) |
 | `--quarantine`, `--keep-days N` | quarantine instead of delete; old runs purged after N days (default 14) |
 | `--prune / --no-prune` | remove folders left empty after cleaning (default on; only folders already older than the age cutoff) |
-| `--workers N` | parallel delete threads (default 8; one on macOS/Linux, see Threads) |
+| `--workers N` | parallel delete threads (default 8, but see Threads: one unless `YUMA_IO_THREADS` is set) |
 | `--all-users` | Linux/macOS as root: also other users' files in a shared `/tmp` (default: only your own) |
 
 Persistent excludes: one glob per line in `%LOCALAPPDATA%\yuma\exclude.txt` (`#` comments ok).

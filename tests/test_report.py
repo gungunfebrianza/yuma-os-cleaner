@@ -98,7 +98,7 @@ def test_analyze_skips_junction(tmp_path):
     assert a.total_bytes == 0 and a.links_skipped == 1
 
 
-@pytest.mark.skipif(sys.platform != "win32" and not shutil.which("lsof"), reason="needs lsof")
+@pytest.mark.skipif(sys.platform == "darwin" and not shutil.which("lsof"), reason="needs lsof")
 def test_owners_of_finds_this_process(tmp_path):
     f = tmp_path / "held.txt"
     with open(f, "w") as fh:

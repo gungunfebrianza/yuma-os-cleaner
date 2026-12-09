@@ -12,13 +12,12 @@ moved: the old folders stay where they were until cleaned (`yuma clean`, `yuma c
 first value of every variable changed is saved atomically before mutating the registry, and
 `yuma relocate --undo` puts it back.
 """
-import json
 import os
 import shutil
 from dataclasses import dataclass
 
 from yuma._win32 import DRIVE_FIXED, broadcast_environment, drive_type
-from yuma.fsio import atomic_write_text
+from yuma.fsio import load_json_state, save_json_state
 from yuma.paths import state_dir
 from yuma.platforms import logical_drives
 
@@ -72,14 +71,13 @@ def saved_path():
 
 
 def _saved() -> dict:
-    try:
-        return json.loads(saved_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    """The original values. A corrupt file is an error, not {}: read as empty, the next apply would
+    record the already-relocated values as the originals and the real ones would be lost."""
+    return load_json_state(saved_path())
 
 
 def _save_atomic(data: dict) -> None:
-    atomic_write_text(saved_path(), json.dumps(data, indent=1))
+    save_json_state(saved_path(), data)
 
 
 def drive_of(path: str) -> str:

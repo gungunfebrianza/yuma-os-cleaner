@@ -156,7 +156,7 @@ def test_vanished_file_counted_separately(root, monkeypatch):
     real_remove = os.remove
 
     def flaky(path, *a, **kw):
-        if str(path) == str(gone):
+        if os.path.basename(str(path)) == gone.name:  # POSIX removes relative to the folder (dir_fd)
             real_remove(path)  # someone else deleted it first
             raise FileNotFoundError(path)
         return real_remove(path, *a, **kw)
@@ -182,7 +182,7 @@ def test_other_errors_go_to_errors_with_bytes(root, monkeypatch):
 
 # ---- speed features ---------------------------------------------------------
 
-def test_parallel_matches_serial(root, tmp_path):
+def test_parallel_matches_serial(threaded, root, tmp_path):
     for i in range(50):
         _mk(root / f"d{i % 5}" / f"f{i}.tmp", "x" * (i + 1))
     dry = clean_target(_target(), 7, dry_run=True)
@@ -191,7 +191,7 @@ def test_parallel_matches_serial(root, tmp_path):
     assert not any(p.is_file() for p in root.rglob("*"))
 
 
-def test_chunked_flush_handles_more_files_than_one_chunk(root, monkeypatch):
+def test_chunked_flush_handles_more_files_than_one_chunk(threaded, root, monkeypatch):
     monkeypatch.setattr(cleaner, "CHUNK", 7)
     for i in range(30):
         _mk(root / f"f{i}.tmp")
@@ -256,13 +256,19 @@ def test_yes_flag_skips_prompt_and_nothing_to_clean_exits_quietly(cli_env):
 
 # ---- threaded walk ----------------------------------------------------------
 
+@pytest.fixture
+def threaded(monkeypatch):
+    """Run the threaded walk even where yuma defaults to one thread (macOS, Linux)."""
+    monkeypatch.setenv("YUMA_IO_THREADS", "8")
+
+
 def _tree(root: Path, dirs=12, files=8):
     for d in range(dirs):
         for f in range(files):
             _mk(root / f"d{d}" / f"s{f % 3}" / f"f{f}.tmp", "x" * (d + f + 1))
 
 
-def test_threaded_walk_finds_same_files_as_serial(root):
+def test_threaded_walk_finds_same_files_as_serial(threaded, root):
     _tree(root)
     def collect(threads):
         dirs = []
@@ -273,7 +279,7 @@ def test_threaded_walk_finds_same_files_as_serial(root):
     assert len(collect(8)[0]) > 0
 
 
-def test_threaded_walk_skips_junction(root, tmp_path):
+def test_threaded_walk_skips_junction(threaded, root, tmp_path):
     outside = tmp_path / "outside"
     keep = _mk(outside / "keep.txt")
     if not make_dir_link(root / "lnk", outside):
@@ -283,14 +289,14 @@ def test_threaded_walk_skips_junction(root, tmp_path):
     assert keep.exists() and res.skipped_links == 1
 
 
-def test_threaded_clean_matches_serial_clean(root):
+def test_threaded_clean_matches_serial_clean(threaded, root):
     _tree(root)
     a = clean_target(_target(), 7, dry_run=True, walk_threads=1)
     b = clean_target(_target(), 7, dry_run=True, walk_threads=8)
     assert (a.deleted, a.bytes_freed, a.scanned) == (b.deleted, b.bytes_freed, b.scanned)
 
 
-def test_abandoned_threaded_walk_does_not_hang(root):
+def test_abandoned_threaded_walk_does_not_hang(threaded, root):
     _tree(root, dirs=30, files=30)
     gen = cleaner._walk(str(root), Matcher([]), cleaner._WalkStats(), [], 8)
     next(gen)

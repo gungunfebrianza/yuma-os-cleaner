@@ -195,7 +195,8 @@ def test_clean_worth_it():
 
 # --- orphan processes -----------------------------------------------------------------------
 
-ROOT = r"C:\Users\u\AppData\Local\Temp"
+ROOT = r"C:\Users\u\AppData\Local\Temp" if sys.platform == "win32" else "/home/u/tmp"
+SEP = os.sep
 
 
 def proc(pid, ppid, t, arg=None):
@@ -203,7 +204,7 @@ def proc(pid, ppid, t, arg=None):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows paths, compared case-insensitively")
-def test_entry_in_arg():
+def test_entry_in_arg_windows():
     arg = rf"--user-data-dir={ROOT}\webscout-crv-tab-profile-1"
     assert entry_in_arg(arg, [ROOT]) == (ROOT + r"\webscout-crv-tab-profile-1").lower()
     assert entry_in_arg(rf"--user-data-dir={ROOT}\webscout-x\sub\dir", [ROOT]).endswith(r"\webscout-x")
@@ -211,8 +212,26 @@ def test_entry_in_arg():
     assert entry_in_arg(ROOT, [ROOT]) is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths")
+def test_entry_in_arg_posix_keeps_forward_slashes_and_finds_aliases(tmp_path, monkeypatch):
+    from yuma.procs import held_key
+
+    root = tmp_path / "t"
+    root.mkdir()
+    link = tmp_path / "alias"
+    link.symlink_to(root, target_is_directory=True)
+    monkeypatch.setenv("TMPDIR", str(link))  # children inherit this spelling; yuma lists the resolved one
+    key = held_key(str(root / "chrome-1"))
+    # the bug this guards: keys used to be built with backslashes, so nothing on macOS/Linux ever matched
+    assert "\\" not in key
+    assert entry_in_arg(f"--user-data-dir={root}/chrome-1/Default", [str(root)]) == key
+    # a process that spells the temp folder through a link still holds the real entry
+    assert entry_in_arg(f"--user-data-dir={link}/chrome-1", [str(root)]) == key
+    assert entry_in_arg(f"{tmp_path}/elsewhere/chrome-1", [str(root)]) is None
+
+
 def test_orphan_group_found_with_children_and_dead_parent():
-    arg = rf"--user-data-dir={ROOT}\webscout-p-1"
+    arg = f"--user-data-dir={ROOT}{SEP}webscout-p-1"
     procs = [proc(10, 999, 100.0, arg),  # parent 999 does not exist
              proc(11, 10, 101.0, arg), proc(12, 10, 102.0)]  # child without the path still in group
     [o] = find_orphans(procs, [ROOT], now=5000.0)
@@ -220,7 +239,7 @@ def test_orphan_group_found_with_children_and_dead_parent():
 
 
 def test_not_orphan_when_parent_alive_or_pid_reused_or_young():
-    arg = rf"--user-data-dir={ROOT}\webscout-p-1"
+    arg = f"--user-data-dir={ROOT}{SEP}webscout-p-1"
     alive = [proc(1, 0, 10.0), proc(10, 1, 100.0, arg)]
     assert find_orphans(alive, [ROOT], now=5000.0) == []
     # pid 1 started AFTER its supposed child: it is a reused pid, the real parent is dead

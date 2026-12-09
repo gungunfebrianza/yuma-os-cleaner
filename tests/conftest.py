@@ -22,7 +22,7 @@ if os.environ.get("YUMA_FAKE_MACOS"):
 
     fake_macos.activate()
 
-SYSTEM_TEMP_FREE = {"temp": {"Windows": ["%TEMP%", "%TMP%"], "macOS": ["$TMPDIR"]}}
+SYSTEM_TEMP_FREE = {"temp": {"Windows": ["%TEMP%", "%TMP%"], "macOS": ["$TMPDIR"], "Linux": ["$TMPDIR"]}}
 
 
 @pytest.fixture(autouse=True)
@@ -37,7 +37,8 @@ def _sandbox(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(work / "localappdata"))
     monkeypatch.setenv(paths.SANDBOX_ENV, str(tmp_path_factory.getbasetemp()))
     monkeypatch.setattr(paths, "_system_temp", lambda: None)
-    for registry, os_name in ((targets.WINDOWS_TARGETS, "Windows"), (targets.MAC_TARGETS, "macOS")):
+    for registry, os_name in ((targets.WINDOWS_TARGETS, "Windows"), (targets.MAC_TARGETS, "macOS"),
+                              (targets.LINUX_TARGETS, "Linux")):
         monkeypatch.setitem(registry, "temp", dataclasses.replace(registry["temp"],
                                                                   paths=SYSTEM_TEMP_FREE["temp"][os_name]))
     yield

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from yuma.cleaner import is_reparse_point
 from yuma.live import Proc, folder_stats, users_many
 from yuma.scratch import SESSION_RE, scratch_root
+from yuma.platforms import io_threads
 
 CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 NAMED = {
@@ -80,10 +81,14 @@ def _search(start: str, skip: set[str]) -> list[Build]:
             continue
         for e in entries:
             try:
+                # is_dir() comes free from the listing (d_type / find data); only folders pay for a
+                # stat, needed to spot junctions. Files were one syscall each on macOS and Linux.
+                if not e.is_dir(follow_symlinks=False) or e.name in SKIP:
+                    continue
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if not statmod.S_ISDIR(st.st_mode) or is_reparse_point(st) or e.name in SKIP:
+            if not statmod.S_ISDIR(st.st_mode) or is_reparse_point(st):
                 continue
             if os.path.normcase(e.path) in skip:
                 continue
@@ -110,7 +115,7 @@ def find_builds(roots: list[str], skip_under: list[str] | None = None, workers: 
             if os.path.normcase(d) not in skip and os.path.basename(d) not in SKIP:
                 starts.append(d)
     out: list[Build] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=io_threads(workers)) as pool:
         for found in pool.map(lambda s: _search(s, skip), starts):
             out += found
     return out

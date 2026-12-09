@@ -1,4 +1,5 @@
 """Safe file scanning and deletion for a Target. Dry-run by default."""
+import errno
 import fnmatch
 import glob
 import heapq
@@ -15,7 +16,9 @@ from typing import Callable
 
 from yuma._win32 import compressed_file_size
 from yuma.audit import AuditLogger
-from yuma.paths import check_sandbox
+from yuma.owners import open_file_index, path_prefixes
+from yuma.platforms import IS_LINUX, io_threads
+from yuma.paths import check_sandbox, expand_path
 from yuma.quarantine import Quarantine
 from yuma.targets import Target
 
@@ -27,18 +30,25 @@ FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
 ERROR_ACCESS_DENIED = 5
 ERROR_SHARING_VIOLATION = 32
 
-# Never touched, on top of user excludes. Live app session dirs living in %TEMP%.
-DEFAULT_EXCLUDES = ["claude"]
+# Never touched, on top of user excludes. Live app session dirs living in temp:
+# %TEMP%\claude on Windows, <tmp>/claude-<uid> on macOS and Linux.
+DEFAULT_EXCLUDES = ["claude", "claude-[0-9]*", ".yuma-quarantine"]
 
 LOCKED_KEEP = 20  # biggest locked files remembered per target
+PLAN_MAX_ITEMS = 1_000_000  # a CleanPlan holds at most this many paths (~200 B each) before re-walking
 CHUNK = 2000  # files handled per parallel batch
 PROGRESS_EVERY = 1000
 
 
 @dataclass
 class CleanPlan:
-    """Reusable candidate list collected during a dry-run preview so --execute avoids re-walking."""
-    items: list[tuple[str, int, bool]] = field(default_factory=list)
+    """Reusable candidate list collected during a dry-run preview so --execute avoids re-walking.
+    items: (path, size, readonly, st_dev, st_ino, parent_id). The identities let the delete step
+    refuse a file or folder that was swapped (e.g. for a junction) while the prompt waited.
+    Past PLAN_MAX_ITEMS the list is dropped (overflow) and --execute walks again: a plan of
+    millions of paths would cost gigabytes of memory while the prompt waits."""
+    items: list[tuple] = field(default_factory=list)
+    overflow: bool = False
     dirs: list[tuple[str, float]] = field(default_factory=list)
     roots: list[str] = field(default_factory=list)
     scanned: int = 0
@@ -143,11 +153,15 @@ def tree_stats(root: str, *, deduplicate_hardlinks: bool = False) -> tuple[int, 
     return total, files, newest
 
 
+_GLOB_CHARS = frozenset("*?[")
+
+
 class Matcher:
-    """Exclude globs, compiled once into combined regexes. A pattern without a path separator matches
-    a single file/folder name; one with a separator matches the path relative to the scan root.
-    Case-insensitive. Because the walk prunes excluded folders, matching an entry's own name or
-    relative path is enough."""
+    """Exclude globs, compiled once. A pattern without a path separator matches a single file/folder
+    name; one with a separator matches the path relative to the scan root. Case-insensitive.
+    Plain names (no * ? [) go into sets, so thousands of literal excludes (rescue passes every stale
+    folder and build path) cost one hash lookup, not a regex alternation scan. Because the walk
+    prunes excluded folders, matching an entry's own name or relative path is enough."""
 
     def __init__(self, patterns: list[str]):
         self.names: list[str] = []
@@ -157,16 +171,28 @@ class Matcher:
             if not p:
                 continue
             (self.paths if "\\" in p else self.names).append(p)
-        self._name_re = re.compile("|".join(fnmatch.translate(p) for p in self.names)) if self.names else None
-        self._path_re = re.compile("|".join(fnmatch.translate(p) for p in self.paths)) if self.paths else None
+        name_globs = [p for p in self.names if _GLOB_CHARS.intersection(p)]
+        path_globs = [p for p in self.paths if _GLOB_CHARS.intersection(p)]
+        self._name_set = frozenset(p for p in self.names if not _GLOB_CHARS.intersection(p))
+        self._path_set = frozenset(p for p in self.paths if not _GLOB_CHARS.intersection(p))
+        self._name_re = re.compile("|".join(fnmatch.translate(p) for p in name_globs)) if name_globs else None
+        self._path_re = re.compile("|".join(fnmatch.translate(p) for p in path_globs)) if path_globs else None
+        self.active = bool(self._name_set or self._path_set or self._name_re or self._path_re)
 
     def match(self, rel: str, name: str) -> bool:
-        if self._name_re is None and self._path_re is None:
+        if not self.active:
             return False
-        if self._name_re is not None and self._name_re.match(name.lower()):
+        lname = name.lower()
+        if lname in self._name_set:
             return True
-        if self._path_re is not None and self._path_re.match(rel.lower()):
+        if self._name_re is not None and self._name_re.match(lname):
             return True
+        if self._path_set or self._path_re is not None:
+            lrel = rel.lower()
+            if lrel in self._path_set:
+                return True
+            if self._path_re is not None and self._path_re.match(lrel):
+                return True
         return False
 
 
@@ -179,9 +205,13 @@ def is_excluded(rel_path: str, patterns: list[str]) -> bool:
 
 
 class _WalkStats:
-    def __init__(self):
+    """Counters shared by the walk threads, plus walk-wide settings.
+    owner_uid: when set (POSIX), entries owned by another user are left alone (shared /tmp)."""
+
+    def __init__(self, owner_uid: int | None = None):
         self.skipped_links = 0
         self.skipped_excluded = 0
+        self.owner_uid = owner_uid
         self._lock = threading.Lock()
 
     def add(self, links: int = 0, excluded: int = 0) -> None:
@@ -190,12 +220,23 @@ class _WalkStats:
             self.skipped_excluded += excluded
 
 
-def _scan_dir(current: str, rel_prefix: str, matcher: Matcher, ws: _WalkStats):
-    """List one directory. Returns (files, subdirs): files are (path, rel, lstat),
-    subdirs are (path, rel, mtime). Reparse points and excluded names are dropped."""
+# Identity of a directory: (st_dev, st_ino) on POSIX, None on Windows (scandir does not fill
+# st_ino there; the delete step checks the folder chain with realpath instead).
+DirId = tuple[int, int] | None
+
+
+def _dir_id(st: os.stat_result) -> DirId:
+    return (st.st_dev, st.st_ino) if os.name != "nt" else None
+
+
+def _scan_dir(current: str, rel_prefix: str, matcher: Matcher, ws: _WalkStats, dir_id: DirId = None):
+    """List one directory. Returns (files, subdirs): files are (path, rel, lstat, parent_id),
+    subdirs are (path, rel, mtime, id). Reparse points, excluded names and (with ws.owner_uid)
+    other users' entries are dropped."""
     files, subdirs = [], []
     links = excluded = 0
-    has_rules = matcher._name_re is not None or matcher._path_re is not None
+    has_rules = matcher.active
+    uid = ws.owner_uid
     try:
         it = os.scandir(current)
     except OSError:
@@ -214,10 +255,13 @@ def _scan_dir(current: str, rel_prefix: str, matcher: Matcher, ws: _WalkStats):
             if is_reparse_point(st):
                 links += 1
                 continue
+            if uid is not None and st.st_uid != uid:
+                excluded += 1
+                continue
             if statmod.S_ISDIR(st.st_mode):
-                subdirs.append((entry.path, rel, st.st_mtime))
+                subdirs.append((entry.path, rel, st.st_mtime, _dir_id(st)))
             elif statmod.S_ISREG(st.st_mode):
-                files.append((entry.path, rel, st))
+                files.append((entry.path, rel, st, dir_id))
     if links or excluded:
         ws.add(links, excluded)
     return files, subdirs
@@ -230,28 +274,49 @@ def _walk(root: str, matcher: Matcher, ws: _WalkStats, dirs_out: list | None, th
     Visited sub-directories are appended to dirs_out (when provided) as (path, mtime_at_walk).
     threads > 1 lists directories in parallel (directory listing is I/O bound); file order
     is then unspecified."""
+    try:
+        rid = _dir_id(os.lstat(root))
+    except OSError:
+        return
+    for path, rel, st, _pid in _walk_roots([(root, rid)], matcher, ws, dirs_out, threads):
+        yield path, rel, st
+
+
+def _walk_roots(roots: list[tuple[str, DirId]], matcher: Matcher, ws: _WalkStats, dirs_out: list | None,
+                threads: int = 1):
+    """Yield (path, rel, lstat, parent_id) for every file under every root. One walk for all of
+    them: thousands of small roots (stale folders, sessions) share one thread pool instead of
+    starting and joining one per root."""
+    if not roots:
+        return
+    threads = io_threads(threads)
     if threads <= 1:
-        stack = [(root, "")]
+        stack = [(r, "", rid) for r, rid in reversed(roots)]
         while stack:
-            current, rel_prefix = stack.pop()
-            files, subdirs = _scan_dir(current, rel_prefix, matcher, ws)
-            for path, rel, mtime in subdirs:
-                stack.append((path, rel))
+            current, rel_prefix, did = stack.pop()
+            try:
+                files, subdirs = _scan_dir(current, rel_prefix, matcher, ws, did)
+            except Exception:  # noqa: BLE001 - same as the threaded walk: skip the folder, keep going
+                continue
+            for path, rel, mtime, sid in subdirs:
+                stack.append((path, rel, sid))
                 if dirs_out is not None:
                     dirs_out.append((path, mtime))
             yield from files
         return
-    yield from _walk_threaded(root, matcher, ws, dirs_out, threads)
+    yield from _walk_threaded(roots, matcher, ws, dirs_out, threads)
 
 
-def _walk_threaded(root: str, matcher: Matcher, ws: _WalkStats, dirs_out: list | None, threads: int):
+def _walk_threaded(roots: list[tuple[str, DirId]], matcher: Matcher, ws: _WalkStats, dirs_out: list | None,
+                   threads: int):
     work: queue.Queue = queue.Queue()
-    out: queue.Queue = queue.Queue(maxsize=20000)
+    out: queue.Queue = queue.Queue(maxsize=256)  # one item per listed directory, not per file
     stop = threading.Event()
     done = object()
     lock = threading.Lock()
-    pending = [1]  # directories queued or being listed
-    work.put((root, ""))
+    pending = [len(roots)]  # directories queued or being listed
+    for r, rid in roots:
+        work.put((r, "", rid))
 
     def put_out(item) -> bool:
         while not stop.is_set():
@@ -267,22 +332,27 @@ def _walk_threaded(root: str, matcher: Matcher, ws: _WalkStats, dirs_out: list |
             item = work.get()
             if item is None:
                 return
-            current, rel_prefix = item
-            files, subdirs = _scan_dir(current, rel_prefix, matcher, ws)
-            with lock:
-                pending[0] += len(subdirs)
-                if dirs_out is not None and subdirs:
-                    dirs_out.extend((path, mtime) for path, _rel, mtime in subdirs)
-            for path, rel, _mtime in subdirs:
-                work.put((path, rel))
+            finished = False
             ok = True
-            for f in files:
-                if not put_out(f):
-                    ok = False
-                    break
-            with lock:
-                pending[0] -= 1
-                finished = pending[0] == 0
+            try:
+                current, rel_prefix, did = item
+                files, subdirs = _scan_dir(current, rel_prefix, matcher, ws, did)
+                with lock:
+                    pending[0] += len(subdirs)
+                    if dirs_out is not None and subdirs:
+                        dirs_out.extend((path, mtime) for path, _rel, mtime, _sid in subdirs)
+                for path, rel, _mtime, sid in subdirs:
+                    work.put((path, rel, sid))
+                if files:
+                    ok = put_out(files)
+            except Exception:  # noqa: BLE001 - one bad directory must not end (or hang) the walk
+                pass
+            finally:
+                # Always settle the count, even if listing raised: a lost decrement would leave
+                # the consumer waiting for a directory nobody is listing any more.
+                with lock:
+                    pending[0] -= 1
+                    finished = pending[0] == 0
             if finished or not ok:
                 if finished:
                     put_out(done)
@@ -295,10 +365,15 @@ def _walk_threaded(root: str, matcher: Matcher, ws: _WalkStats, dirs_out: list |
         t.start()
     try:
         while True:
-            item = out.get()
+            try:
+                item = out.get(timeout=0.5)
+            except queue.Empty:
+                if not any(t.is_alive() for t in pool):
+                    break  # every worker died: end the walk instead of waiting forever
+                continue
             if item is done:
                 break
-            yield item
+            yield from item
     finally:
         stop.set()
         for _ in range(threads):
@@ -307,37 +382,88 @@ def _walk_threaded(root: str, matcher: Matcher, ws: _WalkStats, dirs_out: list |
             t.join(timeout=0.5)
 
 
-def _iter_files(pattern: str, matcher: Matcher, ws: _WalkStats, roots_out: list[str], dirs_out: list | None,
-                threads: int = 1, literal: bool = False):
+def _follows_root_link(pattern: str) -> bool:
+    """A root that is itself a link is followed only when the pattern is a bare variable such as
+    %TEMP% or $TMPDIR: users move their temp folder with a junction on purpose. A literal entry
+    or a glob match that is a link is skipped: following it could clean any folder it points at."""
+    p = pattern.strip()
+    if _GLOB_CHARS.intersection(p):
+        return False
+    if p.startswith("%") and p.endswith("%") and p.count("%") == 2:
+        return True
+    if p.startswith("$") and "/" not in p and "\\" not in p:
+        return True
+    return False
+
+
+def _resolve_roots(pattern: str, matcher: Matcher, ws: _WalkStats, roots_out: list[str], seen_roots: set[str],
+                   literal: bool):
+    """Directory roots (path, id) and loose files (path, rel, lstat, parent_id) a pattern names."""
     if literal:
         matches = [pattern] if os.path.lexists(pattern) else []
     else:
-        matches = glob.glob(os.path.expanduser(os.path.expandvars(pattern)))
-    seen_roots = {os.path.normcase(r) for r in roots_out}
+        matches = glob.glob(expand_path(pattern))
+    dir_roots, loose = [], []
     for matched in matches:
         check_sandbox(matched)
         try:
             st = os.lstat(matched)
         except OSError:
             continue
-        if statmod.S_ISDIR(st.st_mode) or is_reparse_point(st):
-            # A root that is itself a junction is resolved once, so the user sees where it points.
+        if is_reparse_point(st):
+            if literal or not _follows_root_link(pattern):
+                ws.add(links=1)
+                continue
+            # A temp variable that points through a junction is resolved once, so the user sees where it points.
             root = os.path.realpath(matched)
             if not os.path.isdir(root):
                 continue
             check_sandbox(root)  # a junction root resolves elsewhere: check where it lands
-            key = os.path.normcase(root)
-            if key in seen_roots:
-                continue  # %TEMP% and %TMP% usually point at the same folder: walk it once
-            seen_roots.add(key)
-            roots_out.append(root)
-            yield from _walk(root, matcher, ws, dirs_out, threads)
+            try:
+                st = os.lstat(root)
+            except OSError:
+                continue
+        elif statmod.S_ISDIR(st.st_mode):
+            root = os.path.realpath(matched)
+            check_sandbox(root)
         elif statmod.S_ISREG(st.st_mode):
             rel = os.path.basename(matched)
             if matcher.match(rel, rel):
-                ws.skipped_excluded += 1
+                ws.add(excluded=1)
                 continue
-            yield matched, rel, st
+            if ws.owner_uid is not None and st.st_uid != ws.owner_uid:
+                ws.add(excluded=1)
+                continue
+            try:
+                pid = _dir_id(os.lstat(os.path.dirname(matched) or "."))
+            except OSError:
+                continue
+            loose.append((matched, rel, st, pid))
+            continue
+        else:
+            continue
+        key = os.path.normcase(root)
+        if key in seen_roots:
+            continue  # %TEMP% and %TMP% usually point at the same folder: walk it once
+        seen_roots.add(key)
+        roots_out.append(root)
+        dir_roots.append((root, _dir_id(st)))
+    return dir_roots, loose
+
+
+def _iter_files(patterns: list[str] | str, matcher: Matcher, ws: _WalkStats, roots_out: list[str],
+                dirs_out: list | None, threads: int = 1, literal: bool = False):
+    """Yield (path, rel, lstat, parent_id) for every file the patterns name, in one walk."""
+    if isinstance(patterns, str):
+        patterns = [patterns]
+    seen_roots = {os.path.normcase(r) for r in roots_out}
+    dir_roots: list[tuple[str, DirId]] = []
+    for pattern in patterns:
+        roots, loose = _resolve_roots(pattern, matcher, ws, roots_out, seen_roots, literal)
+        yield from loose
+        dir_roots.extend(roots)
+    # Many tiny roots gain nothing from threads; one or a few big ones do.
+    yield from _walk_roots(dir_roots, matcher, ws, dirs_out, threads)
 
 
 def _record_breakdown(result: CleanResult, rel: str, size: int, mtime: float) -> None:
@@ -370,31 +496,96 @@ def _note_locked(result: CleanResult, path: str, size: int, reason: str) -> None
         heapq.heappushpop(heap, item)
 
 
-def _remove_one(item, quarantine: Quarantine | None, target_name: str, cutoff: float | None = None):
-    """Runs in a worker thread. Returns (status, path, size, detail)."""
-    path, size, readonly = item
+def _in_use_reason(in_use: dict | None, st: os.stat_result) -> str | None:
+    if not in_use:
+        return None
+    owners = in_use.get((st.st_dev, st.st_ino))
+    if not owners:
+        return None
+    names = ", ".join(f"{n}({pid})" for pid, n in sorted(owners)[:3])
+    return f"open by {names}"
+
+
+def _remove_one(item, quarantine: Quarantine | None, target_name: str, cutoff: float | None = None,
+                in_use: dict | None = None):
+    """Runs in a worker thread. Returns (status, path, size, detail).
+    item: (path, size, readonly) or (path, size, readonly, st_dev, st_ino, parent_id) from a walk.
+    Nothing is removed unless the file is still the one the walk saw, in the folder the walk saw:
+    a folder swapped for a junction or symlink after the scan (while a prompt waited, say) would
+    otherwise redirect the delete into wherever the link points."""
+    path, size, readonly = item[0], item[1], item[2]
+    ident = (item[3], item[4]) if len(item) > 4 and item[4] else None
+    parent_id = item[5] if len(item) > 5 else None
     try:
-        # Close TOCTOU window: never chmod/delete a symlink/reparse point swapped in after scan,
-        # nor a file modified after the cutoff while waiting on user confirmation.
-        st_now = os.lstat(path)
-        if is_reparse_point(st_now):
-            return "locked", path, size, "reparse point skipped"
-        if cutoff is not None and st_now.st_mtime > cutoff:
-            return "skipped_age", path, size, ""
-        if quarantine is not None:
-            quarantine.stash(target_name, path, size)
-        else:
-            if readonly or not (st_now.st_mode & statmod.S_IWRITE):
-                # A read-only file is not "locked": clear the flag, then remove.
-                os.chmod(path, statmod.S_IWRITE)
-            os.remove(path)
-        return "ok", path, size, ""
+        if os.name == "nt":
+            return _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff, in_use)
+        return _remove_one_posix(path, size, ident, parent_id, quarantine, target_name, cutoff, in_use)
     except FileNotFoundError:
         return "vanished", path, size, ""
     except PermissionError as e:
         return "locked", path, size, _lock_reason(e)
     except (OSError, shutil.Error) as e:
+        if getattr(e, "errno", None) in (errno.ELOOP, errno.ENOTDIR):
+            # O_NOFOLLOW | O_DIRECTORY on a folder that is now a symlink: ELOOP (macOS) or ENOTDIR (Linux)
+            return "locked", path, size, "folder replaced by a link since the scan"
         return "error", path, size, f"{path}: {e}"
+
+
+def _remove_one_posix(path, size, ident, parent_id, quarantine, target_name, cutoff, in_use):
+    parent, name = os.path.split(path)
+    # O_NOFOLLOW: a parent that became a symlink fails with ELOOP. The identity check below catches
+    # a swap further up the chain: the folder we hold open must be the very one the walk listed.
+    dfd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if parent_id is not None:
+            pst = os.fstat(dfd)
+            if (pst.st_dev, pst.st_ino) != tuple(parent_id):
+                return "locked", path, size, "folder changed since the scan"
+        st_now = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if is_reparse_point(st_now) or not statmod.S_ISREG(st_now.st_mode):
+            return "locked", path, size, "no longer a regular file"
+        if ident is not None and (st_now.st_dev, st_now.st_ino) != ident:
+            return "locked", path, size, "file replaced since the scan"
+        if cutoff is not None and st_now.st_mtime > cutoff:
+            return "skipped_age", path, size, ""
+        reason = _in_use_reason(in_use, st_now)
+        if reason:
+            return "locked", path, size, reason
+        if quarantine is not None:
+            quarantine.stash(target_name, path, size, dir_fd=dfd, st=st_now)
+        else:
+            # No chmod: on POSIX removing a file needs write access to its folder, not to the file,
+            # and chmod follows symlinks.
+            os.remove(name, dir_fd=dfd)
+        return "ok", path, size, ""
+    finally:
+        os.close(dfd)
+
+
+def _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff, in_use):
+    st_now = os.lstat(path)
+    if is_reparse_point(st_now):
+        return "locked", path, size, "reparse point skipped"
+    if ident is not None and st_now.st_ino and (st_now.st_dev, st_now.st_ino) != ident:
+        return "locked", path, size, "file replaced since the scan"
+    parent = os.path.dirname(path)
+    # Every folder from the root down was a real folder when walked; if one is now a junction,
+    # realpath no longer equals the path the walk produced.
+    if os.path.normcase(os.path.realpath(parent)) != os.path.normcase(parent):
+        return "locked", path, size, "folder replaced by a junction since the scan"
+    if cutoff is not None and st_now.st_mtime > cutoff:
+        return "skipped_age", path, size, ""
+    reason = _in_use_reason(in_use, st_now)
+    if reason:
+        return "locked", path, size, reason
+    if quarantine is not None:
+        quarantine.stash(target_name, path, size, st=st_now)
+    else:
+        if readonly or not (st_now.st_mode & statmod.S_IWRITE):
+            # A read-only file is not "locked": clear the flag, then remove.
+            os.chmod(path, statmod.S_IWRITE)
+        os.remove(path)
+    return "ok", path, size, ""
 
 
 def _prune_empty_dirs(dirs: list, cutoff: float) -> int:
@@ -410,6 +601,20 @@ def _prune_empty_dirs(dirs: list, cutoff: float) -> int:
         except OSError:
             pass
     return pruned
+
+
+def _scan_prefixes(target: Target) -> list[str]:
+    """Folders every file of this clean lies under: the fixed part (before any glob) of each
+    target path. Only open files under these are looked up in /proc (path_prefixes adds the
+    resolved spelling, which is how /proc reports them)."""
+    out = []
+    for pattern in target.paths:
+        p = pattern if target.literal else expand_path(pattern)
+        cut = min((p.find(c) for c in "*?[" if c in p), default=-1)
+        if cut >= 0:
+            p = os.path.dirname(p[:cut])
+        out.append(p)
+    return out
 
 
 def clean_target(
@@ -429,21 +634,28 @@ def clean_target(
     result = CleanResult(target=target.name, quarantined=quarantine is not None)
     started = time.perf_counter()
     cutoff = plan.cutoff if plan is not None else (time.time() - min_age_days * 86400)
+    recheck_cutoff = cutoff if plan is not None else None
+    if plan is not None and plan.overflow:
+        plan = None  # too big to keep: walk again, against the cutoff the user saw
     matcher = Matcher((DEFAULT_EXCLUDES if target.default_excludes else []) + list(excludes or []))
-    ws = _WalkStats()
+    owner_uid = os.geteuid() if target.own_only and hasattr(os, "geteuid") else None
+    ws = _WalkStats(owner_uid=owner_uid)
     need_dirs = (prune_empty and not dry_run) or (collect_plan is not None and prune_empty)
     dirs: list | None = [] if need_dirs else None
 
+    workers = io_threads(workers)  # parallel deletes pay off on Windows only (see platforms.io_threads)
     pool = ThreadPoolExecutor(max_workers=workers) if (not dry_run and workers > 1) else None
     chunk: list = []
-
-    recheck_cutoff = cutoff if plan is not None else None
+    # Linux lets a program's open file be deleted under it; yuma treats it as in use instead.
+    in_use = (open_file_index(prefixes=path_prefixes(_scan_prefixes(target)))
+              if (not dry_run and IS_LINUX) else None)
 
     def flush():
         if not chunk:
             return
-        outcomes = pool.map(lambda it: _remove_one(it, quarantine, target.name, recheck_cutoff), chunk) if pool else (
-            _remove_one(it, quarantine, target.name, recheck_cutoff) for it in chunk
+        outcomes = pool.map(lambda it: _remove_one(it, quarantine, target.name, recheck_cutoff, in_use),
+                            chunk) if pool else (
+            _remove_one(it, quarantine, target.name, recheck_cutoff, in_use) for it in chunk
         )
         for status, path, size, detail in outcomes:
             if status == "ok":
@@ -488,37 +700,43 @@ def clean_target(
             flush()
         else:
             seen_inodes: set[tuple[int, int]] = set()
-            for pattern in target.paths:
-                for fpath, rel, st in _iter_files(pattern, matcher, ws, result.roots, dirs, walk_threads, target.literal):
-                    result.scanned += 1
-                    if progress and result.scanned % PROGRESS_EVERY == 0:
-                        progress(result)
+            plan_items = collect_plan.items if collect_plan is not None else None
+            for fpath, rel, st, parent_id in _iter_files(target.paths, matcher, ws, result.roots, dirs,
+                                                         walk_threads, target.literal):
+                result.scanned += 1
+                if progress and result.scanned % PROGRESS_EVERY == 0:
+                    progress(result)
 
-                    if st.st_mtime > cutoff:
-                        result.skipped_age += 1
-                        continue
+                if st.st_mtime > cutoff:
+                    result.skipped_age += 1
+                    continue
 
-                    fsize = disk_size(fpath, st)
-                    if st.st_nlink > 1 and st.st_ino:
-                        key = (st.st_dev, st.st_ino)
-                        if key in seen_inodes:
-                            fsize = 0
+                fsize = disk_size(fpath, st)
+                if st.st_nlink > 1 and st.st_ino:
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_inodes:
+                        fsize = 0
+                    else:
+                        seen_inodes.add(key)
+
+                result.bytes_expected += fsize
+                item = (fpath, fsize, not (st.st_mode & statmod.S_IWRITE), st.st_dev, st.st_ino, parent_id)
+                if dry_run:
+                    result.deleted += 1
+                    result.bytes_freed += fsize
+                    _record_breakdown(result, rel, fsize, st.st_mtime)
+                    if plan_items is not None:
+                        if len(plan_items) < PLAN_MAX_ITEMS:
+                            plan_items.append(item)
                         else:
-                            seen_inodes.add(key)
+                            collect_plan.overflow = True
+                            plan_items.clear()
+                            plan_items = None
+                    continue
 
-                    result.bytes_expected += fsize
-                    readonly = not (st.st_mode & statmod.S_IWRITE)
-                    if dry_run:
-                        result.deleted += 1
-                        result.bytes_freed += fsize
-                        _record_breakdown(result, rel, fsize, st.st_mtime)
-                        if collect_plan is not None:
-                            collect_plan.items.append((fpath, fsize, readonly))
-                        continue
-
-                    chunk.append((fpath, fsize, readonly))
-                    if len(chunk) >= CHUNK:
-                        flush()
+                chunk.append(item)
+                if len(chunk) >= CHUNK:
+                    flush()
             flush()
     finally:
         if pool:

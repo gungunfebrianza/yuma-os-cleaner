@@ -241,7 +241,7 @@ class LiveState:
         try:
             store = self._store_factory()
             try:
-                hist = store.snapshots(since=snap.ts - 14 * 86400)
+                hist = store.snapshots(since=snap.ts - 3 * 86400, totals_only=True)
                 runs = store.runs(since=snap.ts - 14 * 86400)
             finally:
                 store.close()
@@ -336,6 +336,25 @@ class LiveState:
                     self._error = f"startup scan failed: {e}"
             self.stop.wait(STARTUP_EVERY_S)
 
+    PRUNE_EVERY_S = 86400.0
+
+    def _maybe_prune(self) -> None:
+        """serve writes history on every sample; without `yuma watch` nothing else would ever
+        trim it. Once a day, same retention as watch."""
+        now = time.monotonic()
+        if now - getattr(self, "_pruned_at", -self.PRUNE_EVERY_S) < self.PRUNE_EVERY_S:
+            return
+        self._pruned_at = now
+        try:
+            store = self._store_factory()
+            try:
+                store.prune()
+            finally:
+                store.close()
+        except Exception as e:  # noqa: BLE001 - housekeeping must never stop the sampler
+            with self._lock:
+                self._error = f"history prune failed: {e}"
+
     def run(self) -> None:
         if self.startup_fn is not None:
             threading.Thread(target=self._startup_loop, daemon=True).start()
@@ -345,6 +364,7 @@ class LiveState:
             except Exception as e:  # noqa: BLE001
                 with self._lock:
                     self._error = f"sample failed: {e}"
+            self._maybe_prune()
             with self._cond:
                 self._cond.wait_for(lambda: self.stop.is_set() or self._resample,
                                     timeout=self._effective_interval)
@@ -565,7 +585,14 @@ class _Handler(BaseHTTPRequestHandler):
     def _host_ok(self) -> bool:
         host = (self.headers.get("Host") or "").lower()
         name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-        return name.strip("[]") in self.allowed_hosts or host in self.allowed_hosts
+        name = name.strip("[]")
+        if not (name in self.allowed_hosts or host in self.allowed_hosts):
+            return False
+        # A loopback Host name is only believable from a loopback client: from the LAN it is a
+        # forged header (or DNS rebinding), and the page it unlocks embeds the write token.
+        if name in _LOOPBACK_NAMES and not is_loopback(self.client_address[0]):
+            return False
+        return True
 
     def do_GET(self) -> None:  # noqa: N802
         if not self._host_ok():
@@ -730,10 +757,33 @@ class _Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+_LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_loopback(host: str) -> bool:
+    """True for localhost and loopback addresses (127.0.0.0/8, ::1, ::ffff:127.x)."""
+    import ipaddress
+
+    h = (host or "").strip("[]").lower()
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
 def make_server(state: LiveState, host: str = "127.0.0.1", port: int = 6666,
                 extra_hosts: list[str] | None = None) -> ThreadingHTTPServer:
-    """Writes are allowed only when state.allow_changes is set."""
-    """extra_hosts: Host header names accepted besides loopback (needed when bound beyond loopback)."""
+    """Writes are allowed only when state.allow_changes is set, and only on a loopback address:
+    there is no login, so anyone who can reach the port could close apps or change startup.
+    extra_hosts: Host header names accepted besides loopback (needed when bound beyond loopback)."""
+    if state.allow_changes and not is_loopback(host):
+        raise ValueError(f"--allow-changes needs a loopback address (127.0.0.1, ::1), not {host}: "
+                         f"there is no login, so anyone on the network could close apps or change startup")
     allowed = {"localhost", "127.0.0.1", "::1", host.lower(), *(h.lower() for h in extra_hosts or [])}
     handler = type("YumaHandler", (_Handler,), {"state": state, "allowed_hosts": allowed})
     srv = _Server((host, port), handler)

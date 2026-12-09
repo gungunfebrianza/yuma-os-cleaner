@@ -1,12 +1,11 @@
 """Who makes a family? Facts from disk (creation times, rate) and from live processes."""
-import os
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from yuma.families import family_of
-from yuma.procs import ProcInfo, describe, held_entries, find_orphans
+from yuma.procs import ProcInfo, describe, find_orphans, held_entries, held_key
 from yuma.snapshot import list_entries
 
 MAX_ENTRIES = 20000
@@ -34,7 +33,7 @@ def attribute(family: str, roots: list[str], procs: list[ProcInfo], now: float |
             break
         if family_of(name) != family:
             continue
-        names[os.path.normcase(path)] = name
+        names[held_key(path)] = name
         created.append(st.st_ctime)  # creation time on Windows
         if len(att.examples) < 3:
             att.examples.append(name)

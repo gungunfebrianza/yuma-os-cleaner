@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from yuma.cleaner import DEFAULT_EXCLUDES, Matcher, _walk, _WalkStats, is_reparse_point
 from yuma.families import family_of
+from yuma.platforms import io_threads
 
 DAY = 86400
 # (label, lower bound in days, upper bound in days); the last bucket is open ended
@@ -128,7 +129,7 @@ def analyze(roots: list[str], excludes: list[str] | None = None, workers: int = 
                     jobs.append(args)
 
     fam_nodes: dict[str, list[tuple[str, int, int, dict]]] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=io_threads(workers)) as pool:
         for path, name, is_dir, files, size, bf, bb, children, links in pool.map(_measure_entry, jobs):
             out.links_skipped += links
             if path in hidden:

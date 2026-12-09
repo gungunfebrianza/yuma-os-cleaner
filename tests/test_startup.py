@@ -552,3 +552,23 @@ def test_live_status_carries_startup_cost_into_health(api, tmp_path):
     state, srv = api()
     state.get_startup(refresh=True)
     assert state.startup_cost and state.status()["startup"]["enabled"] >= 4
+
+
+def test_toggle_writes_its_undo_record_before_the_change(be, store, monkeypatch):
+    """A crash between the change and its log row used to leave a change nothing could undo."""
+    import yuma.startup_ops as ops
+
+    it = by_key(su.scan(be, deep=False))["run|user|onedrive"]
+    seen = []
+
+    def failing_set_state(*_a, **_kw):
+        seen.extend(e for e in store.startup_log(limit=5) if e["detail"] == "pending")
+        raise RuntimeError("backend died")
+
+    monkeypatch.setattr(ops, "set_state", failing_set_state)
+    res = toggle(store, be, it, False)
+    assert len(seen) == 1 and seen[0]["key"] == it.key  # the record existed while the change ran
+    assert not res.ok
+    row = store.startup_log(limit=1)[0]
+    assert row["ok"] == 0 and row["detail"] == "backend died"
+    assert not store.startup_log(undoable_only=True)

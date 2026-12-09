@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 from yuma.cleaner import tree_stats
 from yuma.paths import check_sandbox
-from yuma.platforms import IS_MAC, IS_WINDOWS
+from yuma.platforms import IS_LINUX, IS_MAC, IS_WINDOWS, io_threads
 
 CLEAR_TIMEOUT_S = 3600  # pnpm store prune can take many minutes on a big store
 _NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
@@ -34,20 +34,29 @@ class DevCache:
         return os.path.expanduser(os.path.expandvars(self.default_dir))
 
 
-def _where(windows: str, mac: str) -> str:
+def _where(windows: str, mac: str, linux: str | None = None) -> str:
+    if IS_LINUX:
+        return linux or mac
     return mac if IS_MAC else windows
+
+
+def _xdg_cache(sub: str) -> str:
+    """$XDG_CACHE_HOME/<sub>, ~/.cache/<sub> when unset (Linux)."""
+    base = os.environ.get("XDG_CACHE_HOME")
+    return os.path.join(base, sub) if base and os.path.isabs(base) else "~/.cache/" + sub
 
 
 CACHES: dict[str, DevCache] = {
     "npm": DevCache("npm", "npm", ["cache", "clean", "--force"], _where(r"%LOCALAPPDATA%\npm-cache", "~/.npm"),
                     env="npm_config_cache", note="_npx and _logs are kept"),
-    "pip": DevCache("pip", "pip", ["cache", "purge"], _where(r"%LOCALAPPDATA%\pip\cache", "~/Library/Caches/pip"),
+    "pip": DevCache("pip", "pip", ["cache", "purge"], _where(r"%LOCALAPPDATA%\pip\cache", "~/Library/Caches/pip", _xdg_cache("pip")),
                     env="PIP_CACHE_DIR"),
-    "uv": DevCache("uv", "uv", ["cache", "clean"], _where(r"%LOCALAPPDATA%\uv\cache", "~/.cache/uv"),
+    "uv": DevCache("uv", "uv", ["cache", "clean"], _where(r"%LOCALAPPDATA%\uv\cache", "~/.cache/uv", _xdg_cache("uv")),
                    env="UV_CACHE_DIR"),
-    "pnpm": DevCache("pnpm", "pnpm", ["store", "prune"], _where(r"%LOCALAPPDATA%\pnpm\store", "~/Library/pnpm/store"),
+    "pnpm": DevCache("pnpm", "pnpm", ["store", "prune"], _where(r"%LOCALAPPDATA%\pnpm\store", "~/Library/pnpm/store",
+                                                     "~/.local/share/pnpm/store"),
                      note="only packages no project links to"),
-    "yarn": DevCache("yarn", "yarn", ["cache", "clean"], _where(r"%LOCALAPPDATA%\Yarn\Cache", "~/Library/Caches/Yarn"),
+    "yarn": DevCache("yarn", "yarn", ["cache", "clean"], _where(r"%LOCALAPPDATA%\Yarn\Cache", "~/Library/Caches/Yarn", _xdg_cache("yarn")),
                      env="YARN_CACHE_FOLDER"),
 }
 if IS_MAC:
@@ -107,7 +116,7 @@ def survey(caches: list[DevCache]) -> list[CacheStatus]:
     if len(caches) == 1:
         res = _measure_cache(caches[0])
         return [res] if res is not None else []
-    with ThreadPoolExecutor(max_workers=min(len(caches), 6)) as pool:
+    with ThreadPoolExecutor(max_workers=min(len(caches), io_threads(6))) as pool:
         return [r for r in pool.map(_measure_cache, caches) if r is not None]
 
 

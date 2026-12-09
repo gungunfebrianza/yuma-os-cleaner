@@ -130,3 +130,46 @@ class ProcessLock:
 
     def __exit__(self, *_exc) -> None:
         self.release()
+
+
+class CorruptStateError(RuntimeError):
+    """A state file yuma depends on (e.g. the original values `relocate --undo` restores) does not
+    parse, and neither does its backup. Reading it as empty would make the next write forget what
+    it held, so yuma stops instead."""
+
+
+def load_json_state(path: Path | str, default=None):
+    """Parsed JSON at path. Missing file: `default` (a fresh {} when None). Unreadable or corrupt:
+    its .bak copy (written by save_json_state) if that parses, else CorruptStateError."""
+    import json
+
+    target = Path(path)
+    try:
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {} if default is None else default
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    bak = target.with_name(target.name + ".bak")
+    try:
+        return json.loads(bak.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise CorruptStateError(f"{target} is corrupt and has no usable backup; fix or move it away "
+                                f"(yuma will not overwrite it)") from None
+
+
+def save_json_state(path: Path | str, data) -> None:
+    """Atomic write; the previous version, if it parses, is kept as <name>.bak first."""
+    import json
+
+    target = Path(path)
+    try:
+        old = target.read_text(encoding="utf-8")
+        json.loads(old)
+    except (OSError, ValueError):
+        old = None
+    if old is not None:
+        atomic_write_text(target.with_name(target.name + ".bak"), old)
+    atomic_write_text(target, json.dumps(data, indent=1))

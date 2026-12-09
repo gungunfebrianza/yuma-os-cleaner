@@ -98,7 +98,7 @@ def test_quarantine_unique_ids_traversal_guard_and_failed_move(tmp_path, monkeyp
         quarantine.Quarantine(base, run_id="bad/id")
 
     src = _mk(tmp_path / "src" / "locked.bin", b"12345")
-    monkeypatch.setattr(quarantine.shutil, "move", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked")))
+    monkeypatch.setattr(quarantine.os, "rename", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked")))
     with q1:
         with pytest.raises(PermissionError):
             q1.stash("temp", str(src), 5)

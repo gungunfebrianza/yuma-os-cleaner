@@ -1,4 +1,4 @@
-"""Run yuma as if on macOS, from a Windows machine: a smoke test for import-time and dispatch
+"""Run yuma as if on macOS, from a Windows or Linux machine: a smoke test for import-time and dispatch
 problems (a top-level `import winreg`, a sys.platform check in the wrong place). It cannot test
 macOS behaviour itself; CI on a Mac does that.
 
@@ -19,7 +19,8 @@ import glob, http.server, json, pathlib, plistlib, shutil, sqlite3, subprocess, 
 import urllib.request  # noqa: F401  (imports _scproxy when it thinks it is on a Mac)
 import psutil  # noqa: F401
 import rich.console  # noqa: F401
-import rich._win32_console, rich._windows  # noqa: E401,F401  (rich checks sys.platform when it imports these)
+if sys.platform == "win32":  # from Linux these do not exist and are not needed
+    import rich._win32_console, rich._windows  # noqa: E401,F401  (rich checks sys.platform when it imports these)
 import typer  # noqa: F401
 
 
@@ -41,8 +42,9 @@ def activate() -> None:
         sys.modules[name] = None  # import raises ImportError, as on a Mac
     if hasattr(ctypes, "windll"):
         del ctypes.windll
-    os.geteuid = lambda: 501  # not root: yuma.admin.is_admin() is False
-    os.getuid = lambda: 0  # matches st_uid of every file on Windows (pytest's tmp_path checks it)
+    if not hasattr(os, "getuid"):  # Windows: no uid at all. Linux keeps its real ones.
+        os.geteuid = lambda: 501  # not root: yuma.admin.is_admin() is False
+        os.getuid = lambda: 0  # matches st_uid of every file on Windows (pytest's tmp_path checks it)
 
 
 if __name__ == "__main__":

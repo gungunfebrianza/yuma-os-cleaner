@@ -23,7 +23,12 @@ def make_dir_link(link, target) -> bool:
 def held(*paths):
     """Files that cannot be deleted while inside the block. Windows: kept open (Python opens without
     FILE_SHARE_DELETE). macOS: an open file can still be deleted there, so the user-immutable flag
-    (chflags uchg), which is how files really end up undeletable on a Mac."""
+    (chflags uchg), which is how files really end up undeletable on a Mac. Linux: kept open; yuma
+    finds the open file in /proc and leaves it."""
+    if sys.platform == "darwin" and not hasattr(os, "chflags"):
+        import pytest  # a fake Mac (tests/fake_macos.py) on Linux: neither way to lock a file applies
+
+        pytest.skip("cannot hold a file on a simulated Mac")
     if hasattr(os, "chflags"):
         for p in paths:
             os.chflags(p, stat.UF_IMMUTABLE)

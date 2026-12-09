@@ -15,6 +15,7 @@ from yuma.families import family_of
 from yuma.live import Proc, folder_stats, users_many
 from yuma.snapshot import list_entries
 from yuma.targets import Target
+from yuma.platforms import io_threads
 
 
 @dataclass
@@ -33,7 +34,7 @@ def find_folders(roots: list[str], excludes: list[str] | None = None, workers: i
     """Every top-level folder in the temp roots, measured. Claude Code scratch is excluded
     (`claude`, see scratch.py), as are reparse points."""
     dirs = [(p, n) for p, n, st in list_entries(roots, excludes) if statmod.S_ISDIR(st.st_mode)]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=io_threads(workers)) as pool:
         stats = list(pool.map(lambda d: folder_stats(d[0], depth=1, keep_newest=16), dirs))
     return [Folder(p, n, family_of(n), fs.bytes, fs.files, fs.newest, fs.newest_files)
             for (p, n), fs in zip(dirs, stats)]

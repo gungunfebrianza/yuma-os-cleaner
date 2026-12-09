@@ -1,6 +1,6 @@
 # yuma for agents
 
-Run from the repo: `.venv/Scripts/yuma.exe` (Git Bash) or `.venv\Scripts\yuma.exe` (PowerShell).
+Run from the repo: `.venv/Scripts/yuma.exe` (Git Bash), `.venv\Scripts\yuma.exe` (PowerShell), or `.venv/bin/yuma` (macOS, Linux).
 Add `--brief` for one line, `--json` for one object. Destructive commands need `--execute --yes`; without
 `--yes` they exit 2 at once.
 

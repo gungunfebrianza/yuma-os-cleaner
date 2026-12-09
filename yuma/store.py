@@ -104,12 +104,31 @@ class Store:
             self.db.commit()
             return sid
 
-    def snapshots(self, since: float | None = None, full_only: bool = False) -> list[Snapshot]:
+    TOTAL_FAMILY = "(total)"
+
+    def snapshots(self, since: float | None = None, full_only: bool = False, *, last_n: int | None = None,
+                  totals_only: bool = False) -> list[Snapshot]:
+        """Snapshots from `since` on, oldest first. last_n: also reach back far enough to include the
+        newest n (leak detection wants 6 h of history and a 20-snapshot baseline, whichever is longer).
+        totals_only: one synthetic family per snapshot holding the sums (SQL GROUP BY), for callers that
+        only need total_bytes / total_files / total_entries / free space: health, forecast. Builds a
+        handful of objects per snapshot instead of one per family."""
+        since = since or 0
+        if last_n:
+            with self._lock:
+                row = self.db.execute("SELECT ts FROM snapshots" + (" WHERE full = 1" if full_only else "")
+                                      + " ORDER BY ts DESC, id DESC LIMIT 1 OFFSET ?", (last_n - 1,)).fetchone()
+            if row is not None:
+                since = min(since, row[0])
+            else:
+                since = 0
+        if totals_only:
+            return self._snapshot_totals(since, full_only)
         q = "SELECT id, ts, full, free_bytes, disk_bytes FROM snapshots WHERE ts >= ?"
         if full_only:
             q += " AND full = 1"
         with self._lock:
-            rows = self.db.execute(q + " ORDER BY ts, id", (since or 0,)).fetchall()
+            rows = self.db.execute(q + " ORDER BY ts, id", (since,)).fetchall()
             if not rows:
                 return []
             by_id: dict[int, Snapshot] = {}
@@ -127,6 +146,24 @@ class Store:
                         f"FROM family_stats WHERE snapshot_id IN ({ph})", chunk):
                     by_id[sid].families[fam] = FamilyStat(fam, entries, files, nbytes, oldest, newest, sample)
             return out
+
+    def _snapshot_totals(self, since: float, full_only: bool) -> list[Snapshot]:
+        q = ("SELECT s.ts, s.full, s.free_bytes, s.disk_bytes, COALESCE(SUM(f.entries),0), "
+             "COALESCE(SUM(f.files),0), COALESCE(SUM(f.bytes),0), MIN(f.oldest), MAX(f.newest) "
+             "FROM snapshots s LEFT JOIN family_stats f ON f.snapshot_id = s.id WHERE s.ts >= ?")
+        if full_only:
+            q += " AND s.full = 1"
+        q += " GROUP BY s.id ORDER BY s.ts, s.id"
+        with self._lock:
+            rows = self.db.execute(q, (since,)).fetchall()
+        out = []
+        for ts, full, free, disk, entries, files, nbytes, oldest, newest in rows:
+            snap = Snapshot(ts=ts, full=bool(full), free_bytes=free or 0, disk_bytes=disk or 0)
+            if entries or files or nbytes:
+                snap.families[self.TOTAL_FAMILY] = FamilyStat(self.TOTAL_FAMILY, entries, files, nbytes,
+                                                              oldest or 0.0, newest or 0.0, "")
+            out.append(snap)
+        return out
 
     def last_snapshot(self, full_only: bool = False) -> Snapshot | None:
         q = "SELECT id, ts, full, free_bytes, disk_bytes FROM snapshots"
@@ -269,6 +306,13 @@ class Store:
             d["after"] = json.loads(d["after"]) if d["after"] else None
             out.append(d)
         return out
+
+    def startup_log_settle(self, log_id: int, *, ok: bool, after: dict | None, detail: str = "") -> None:
+        """Finish a write-ahead startup_log row once the change succeeded or failed."""
+        with self._lock:
+            self.db.execute("UPDATE startup_log SET ok=?, after=?, detail=? WHERE id=?",
+                            (int(ok), json.dumps(after), detail, log_id))
+            self.db.commit()
 
     def startup_log_mark_undone(self, log_id: int) -> None:
         with self._lock:

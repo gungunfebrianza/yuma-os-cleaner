@@ -16,7 +16,7 @@ from typing import Callable
 from yuma.actions import ActionReport, apply_policy
 from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
-from yuma.detect import Alert, detect
+from yuma.detect import BASELINE_SNAPSHOTS, Alert, detect
 from yuma.devcache import DevCache, clear, survey
 from yuma.forecast import clean_worth_it
 from yuma.health import Health, compute_health
@@ -43,6 +43,8 @@ def idle_seconds() -> float:
     """Seconds since the last keyboard/mouse input. 0 when it cannot be read."""
     if sys.platform == "darwin":
         return mac_idle_seconds()
+    if sys.platform.startswith("linux"):
+        return linux_idle_seconds()
     if sys.platform != "win32":
         return 0.0
     from yuma._win32 import last_input_ticks
@@ -68,6 +70,38 @@ def mac_idle_seconds() -> float:
     return parse_hid_idle(r.stdout) or 0.0
 
 
+def parse_gdbus_uint(text: str) -> int | None:
+    """`(uint64 672586,)` from gdbus call output."""
+    m = re.search(r"uint\d+\s+(\d+)", text)
+    return int(m.group(1)) if m else None
+
+
+def _run_quiet(args: list[str], timeout: float = 5) -> str | None:
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def linux_idle_seconds() -> float:
+    """GNOME (X11 or Wayland) through Mutter's IdleMonitor, else xprintidle on X11. 0 when there
+    is no desktop session to ask (a server, or a timer started before login): never idle, so
+    automatic cleaning waits for a manual, logon or emergency trigger."""
+    out = _run_quiet(["gdbus", "call", "--session", "--dest", "org.gnome.Mutter.IdleMonitor",
+                      "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
+                      "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"])
+    ms = parse_gdbus_uint(out) if out else None
+    if ms is None:
+        out = _run_quiet(["xprintidle"])
+        try:
+            ms = int(out.strip()) if out else None
+        except ValueError:
+            ms = None
+    return ms / 1000.0 if ms is not None else 0.0
+
+
 @dataclass
 class TickReport:
     snapshot: Snapshot
@@ -84,7 +118,7 @@ class TickReport:
 
 def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str], _caches, *, act_ok: bool,
                   emergency: bool, dry_run: bool, now: float, audit: AuditLogger | None, quarantine_base,
-                  say: Callable[[str, str], None], spent: int, **_kw) -> None:
+                  say: Callable[[str, str], None], spent: int, sessions: list | None = None, **_kw) -> None:
     """Idle Claude Code sessions. Same gates as the temp clean (trigger, PAUSE, min gain), the
     per-run cap is shared with it, and the oldest sessions go first."""
     if policy.scratch_mode == "observe":
@@ -93,7 +127,8 @@ def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str
     if root is None:
         return
     hours = policy.scratch_emergency_idle_hours if emergency else policy.scratch_age_days * 24
-    sessions = find_sessions(root)
+    if sessions is None:  # the full snapshot of this tick already measured them: reuse, do not walk again
+        sessions = find_sessions(root)
     mark_live(sessions, processes())
     idle, _active = split(sessions, 0, now, min_idle_hours=hours)
     total = sum(s.bytes for s in idle)
@@ -233,7 +268,8 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
     # 1. snapshot: full when the last full one is old enough
     last_full = store.last_snapshot(full_only=True)
     full = force or last_full is None or now - last_full.ts >= policy.full_every_minutes * 60
-    prev = store.snapshots(since=now - 7 * 86400)
+    # detect() reads the last 6 h and a 20-snapshot baseline: load exactly that, not a week
+    prev = store.snapshots(since=now - 6 * 3600 - 600, last_n=BASELINE_SNAPSHOTS)
     snap = take_snapshot(roots, full=full, now=now)
     store.add_snapshot(snap)
     rep = TickReport(snapshot=snap)
@@ -299,7 +335,8 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
             rep.skipped.append(f"startup scan failed: {e}")
 
     # health score: one number, alert when it drops under the policy floor
-    rep.health = compute_health(policy, prev + [snap], len(rep.orphans), store.runs(since=now - 14 * 86400), now,
+    rep.health = compute_health(policy, store.snapshots(since=now - 3 * 86400, totals_only=True),
+                                len(rep.orphans), store.runs(since=now - 14 * 86400), now,
                                 startup=cost)
     if rep.health.score < policy.health_min_score and \
             not store.recently("alert", "health", policy.alert_cooldown_hours * 3600, now):
@@ -358,7 +395,7 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: f
             try:
                 step(policy, store, rep, roots, caches, act_ok=may_act, emergency=emergency, user_idle=idle,
                      dry_run=dry_run, now=now, audit=audit, quarantine_base=quarantine_base, say=say, spent=spent,
-                     hiber_fn=hiber_fn)
+                     hiber_fn=hiber_fn, sessions=snap.sessions)
             except Exception as e:  # noqa: BLE001 - one broken extra must not stop the tick
                 rep.skipped.append(f"{step.__name__.strip('_')} failed: {e}")
 

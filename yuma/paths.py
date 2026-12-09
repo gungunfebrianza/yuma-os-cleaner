@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 
-from yuma.platforms import IS_WINDOWS
+from yuma.platforms import IS_LINUX, IS_WINDOWS
 
 SANDBOX_ENV = "YUMA_TEST_SANDBOX"
 
@@ -27,11 +27,15 @@ def check_sandbox(path: str) -> None:
 
 def app_dir() -> Path:
     """yuma's own folder: %LOCALAPPDATA%\\yuma on Windows, ~/Library/Application Support/yuma
-    on macOS. Not created here. LOCALAPPDATA, when set, wins on macOS too (macOS never sets it,
-    so it only moves yuma's state when someone asks, e.g. the tests)."""
+    on macOS, $XDG_DATA_HOME/yuma (~/.local/share/yuma) on Linux. Not created here.
+    LOCALAPPDATA, when set, wins everywhere (only Windows sets it, so elsewhere it only moves
+    yuma's state when someone asks, e.g. the tests)."""
     local = os.environ.get("LOCALAPPDATA")
     if IS_WINDOWS or local:
         return Path(local or ".") / "yuma"
+    if IS_LINUX:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        return (Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".local" / "share") / "yuma"
     return Path.home() / "Library" / "Application Support" / "yuma"
 
 
@@ -49,9 +53,24 @@ def _system_temp() -> str | None:
     return None
 
 
+def linux_tmpdir() -> str:
+    """$TMPDIR, else /tmp: the temp folder every Linux program falls back to."""
+    return os.environ.get("TMPDIR") or "/tmp"
+
+
+def expand_path(pattern: str) -> str:
+    """%VAR% / $VAR / ~ expansion for target paths. On Linux an unset $TMPDIR means /tmp,
+    as for every other program there."""
+    if IS_LINUX and "$TMPDIR" in pattern and not os.environ.get("TMPDIR"):
+        pattern = pattern.replace("${TMPDIR}", "/tmp").replace("$TMPDIR", "/tmp")
+    return os.path.expanduser(os.path.expandvars(pattern))
+
+
 def _temp_candidates() -> list[str | None]:
     if IS_WINDOWS:
         return [os.environ.get("TEMP"), os.environ.get("TMP"), _system_temp()]
+    if IS_LINUX:
+        return [linux_tmpdir()]
     return [os.environ.get("TMPDIR")]  # per-user, under /var/folders
 
 

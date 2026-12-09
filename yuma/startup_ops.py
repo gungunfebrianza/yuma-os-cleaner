@@ -8,7 +8,6 @@ Rules every change follows:
   - dry_run decides and logs nothing that changes the machine
 """
 import ctypes
-import json
 import os
 import sys
 import time
@@ -76,14 +75,16 @@ def toggle(store: Store, b, item: StartupItem, enabled: bool, *, dry_run: bool =
         prev = next((e for e in store.startup_log(limit=200) if e["key"] == item.key and e["ok"] and not e["dry_run"]
                      and e["before"] and e["before"].get("start") in (2, 3)), None)
         restore = prev["before"] if prev else None
+    # Write-ahead: the undo record exists before the change does. A crash between the two leaves a
+    # record of a change that may or may not have happened; undoing it restores `before` either way.
+    lid = store.startup_log_add(key=item.key, name=item.name, source=item.source, action=action, before=before,
+                                after=after, ok=True, via=via, detail="pending")
     try:
         set_state(b, item, enabled, restore=restore)
     except Exception as e:  # noqa: BLE001 - report any backend failure, never crash the caller
-        lid = store.startup_log_add(key=item.key, name=item.name, source=item.source, action=action, before=before,
-                                    after=None, ok=False, via=via, detail=str(e)[:300])
+        store.startup_log_settle(lid, ok=False, after=None, detail=str(e)[:300])
         return mk(False, "error", f"{item.name}: {e}", lid)
-    lid = store.startup_log_add(key=item.key, name=item.name, source=item.source, action=action, before=before,
-                                after=after, ok=True, via=via)
+    store.startup_log_settle(lid, ok=True, after=after, detail="")
     store.add_event("startup", f"{action} {item.name} ({item.source}, via {via})", key=item.key,
                     data={"source": item.source, "enabled": enabled})
     return mk(True, "changed", f"{verb}d {item.name}", lid)
@@ -116,16 +117,16 @@ def _profiles_file():
 
 
 def load_profiles() -> dict:
-    try:
-        return json.loads(_profiles_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    """Saved profiles. A corrupt file is an error, not {}: the next save would wipe every profile."""
+    from yuma.fsio import load_json_state
+
+    return load_json_state(_profiles_file())
 
 
 def _write_profiles_atomic(data: dict) -> None:
-    from yuma.fsio import atomic_write_text
+    from yuma.fsio import save_json_state
 
-    atomic_write_text(_profiles_file(), json.dumps(data, indent=1))
+    save_json_state(_profiles_file(), data)
 
 
 def save_profile(name: str, items: list[StartupItem]) -> dict:

@@ -1,6 +1,4 @@
 """Read-only perf audit: startup items + services (Windows). Mutations are opt-in and confirmed."""
-import psutil
-
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -41,6 +39,8 @@ def disable_startup_item(name: str, hive_name: str) -> bool:
 
 
 def list_services() -> list[dict]:
+    import psutil  # imported here: psutil costs ~5 ms, and only `optimize` needs it
+
     services = []
     for svc in psutil.win_service_iter():
         try:

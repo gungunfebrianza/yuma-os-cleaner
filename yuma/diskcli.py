@@ -13,11 +13,11 @@ from rich.table import Table
 from yuma import builds as bld
 from yuma import devcache, out, pagefile, recent as rec, relocate as rel, scratch, stale as stl
 from yuma.audit import AuditLogger
-from yuma.cleaner import CleanResult, clean_target
+from yuma.cleaner import CleanPlan, CleanResult, clean_target
 from yuma.forecast import forecast_disk
 from yuma.live import processes
 from yuma.paths import check_sandbox, temp_roots
-from yuma.platforms import IS_WINDOWS, require, system_volume, volume_label, volume_of, volumes
+from yuma.platforms import IS_WINDOWS, io_threads, require, system_volume, volume_label, volume_of, volumes
 from yuma.quarantine import Quarantine, purge
 from yuma.runlog import record_clean
 from yuma.store import Store
@@ -114,7 +114,7 @@ def register(app: typer.Typer, console: Console) -> None:
         roots = temp_roots()
         with console.status("Measuring temp, Claude Code sessions and caches..."):
             procs = processes()
-            with ThreadPoolExecutor(max_workers=3) as pool:
+            with ThreadPoolExecutor(max_workers=min(3, io_threads(3))) as pool:
                 f_folders = pool.submit(stl.find_folders, roots, _excludes(None))
                 f_scratch = pool.submit(gather_scratch, procs, idle_hours)
                 f_caches = pool.submit(devcache.survey, list(devcache.CACHES.values()))
@@ -466,9 +466,15 @@ def register(app: typer.Typer, console: Console) -> None:
         excludes = _excludes(exclude)
         with console.status("Planning: temp folders, Claude Code sessions, build output, caches..."):
             procs = processes()
-            folders = stl.find_folders(roots, excludes)
+            # stale folders, sessions and caches are independent walks: run them side by side
+            with ThreadPoolExecutor(max_workers=min(3, io_threads(3))) as pool:
+                f_folders = pool.submit(stl.find_folders, roots, excludes)
+                f_scratch = pool.submit(gather_scratch, procs, idle_hours)
+                f_caches = pool.submit(devcache.survey, list(devcache.CACHES.values()))
+                folders = f_folders.result()
+                sessions, idle_s, _active = f_scratch.result()
+                caches = [c for c in f_caches.result() if c.clearable]
             stale_f, busy_f = stl.split(folders, idle_hours, procs)
-            sessions, idle_s, _active = gather_scratch(procs, idle_hours)
             going = [f.path for f in stale_f] + [s.path for s in idle_s]
             builds_all = bld.find_builds(roots, skip_under=going) + [
                 b for b in bld.find_task_outputs(roots) if not any(b.path.startswith(p + os.sep) for p in going)]
@@ -477,9 +483,9 @@ def register(app: typer.Typer, console: Console) -> None:
             temp_ex = excludes + [f.name for f in stale_f] + [
                 os.path.relpath(b.path, r) for b in builds_ok for r in roots
                 if os.path.normcase(b.path).startswith(os.path.normcase(r) + os.sep) and not b.is_file]
+            temp_plan = CleanPlan()  # --execute deletes from this list instead of walking temp again
             temp_pre = clean_target(TARGET_REGISTRY["temp"], min_age_days=min_age_days, dry_run=True,
-                                    excludes=temp_ex, walk_threads=8)
-            caches = [c for c in devcache.survey(list(devcache.CACHES.values())) if c.clearable]
+                                    excludes=temp_ex, walk_threads=8, collect_plan=temp_plan)
 
         steps = [
             ("stale", f"{len(stale_f)} temp folder(s) idle {idle_hours:g}h+", sum(f.bytes for f in stale_f)),
@@ -539,7 +545,7 @@ def register(app: typer.Typer, console: Console) -> None:
                     freed[name] = r.bytes_freed
                 elif name == "temp":
                     r = clean_target(TARGET_REGISTRY["temp"], min_age_days=min_age_days, dry_run=False,
-                                     audit_logger=audit, excludes=temp_ex)
+                                     audit_logger=audit, excludes=temp_ex, plan=temp_plan)
                     _record(r)
                     freed[name] = r.bytes_freed
                 elif name == "scratch":

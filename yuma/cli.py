@@ -1,4 +1,4 @@
-"""yuma CLI - safe temp cleaner and performance optimizer for Windows and macOS."""
+"""yuma CLI - safe temp cleaner and performance optimizer for Windows, macOS and Linux."""
 import json
 import os
 import shutil
@@ -24,7 +24,7 @@ from yuma.runlog import record_clean
 from yuma.store import Store
 from yuma.targets import TARGET_REGISTRY, resolve_targets
 
-app = typer.Typer(help="yuma - safe temp cleaner and performance optimizer for Windows and macOS")
+app = typer.Typer(help="yuma - safe temp cleaner and performance optimizer for Windows, macOS and Linux")
 console = Console()
 out.register(console, startup_cli.console)
 app.callback()(out.begin)
@@ -755,10 +755,16 @@ def stats(last: int = typer.Option(30, "--last", help="Days of audit history to 
 
 def main():
     if not platforms.SUPPORTED:
-        console.print(f"[red]yuma runs on Windows and macOS, not {platforms.NAME}.[/red]")
+        console.print(f"[red]yuma runs on Windows, macOS and Linux, not {platforms.NAME}.[/red]")
         raise SystemExit(1)
+    from yuma.fsio import CorruptStateError
+
     sys.argv = out.setup(sys.argv, [console, startup_cli.console])
-    app()
+    try:
+        app()
+    except CorruptStateError as e:
+        console.print(f"[red]{e}[/red]")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

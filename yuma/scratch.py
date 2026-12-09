@@ -12,7 +12,9 @@ of a conversation updates even when the turn writes no scratch file.
 import fnmatch
 import os
 import re
+import stat as statmod
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,6 +22,7 @@ from yuma.cleaner import is_reparse_point
 from yuma.live import Proc, folder_stats, users_many
 from yuma.paths import temp_roots
 from yuma.targets import Target
+from yuma.platforms import io_threads
 
 SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
@@ -47,11 +50,24 @@ class Session:
         return sorted(self.parts.items(), key=lambda kv: -kv[1])[:n]
 
 
+def _scratch_names() -> list[str]:
+    """%TEMP%\\claude on Windows; on macOS and Linux Claude Code uses <tmp>/claude-<uid>."""
+    names = ["claude"]
+    if hasattr(os, "getuid"):
+        names.append(f"claude-{os.getuid()}")
+    return names
+
+
 def scratch_root(roots: list[str] | None = None) -> str | None:
     for r in roots if roots is not None else temp_roots():
-        p = os.path.join(r, "claude")
-        if os.path.isdir(p) and not is_reparse_point(os.lstat(p)):
-            return p
+        for name in _scratch_names():
+            p = os.path.join(r, name)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if statmod.S_ISDIR(st.st_mode) and not is_reparse_point(st):
+                return p
     return None
 
 
@@ -82,15 +98,21 @@ def _transcript_mtime(project: str, session: str, base: Path | None) -> float:
         return 0.0
 
 
-def find_sessions(root: str, transcripts: Path | None = None) -> list[Session]:
-    out = []
-    for proj in _real_dirs(root):
-        for s in _real_dirs(proj.path):
-            if SESSION_RE.match(s.name):
-                fs = folder_stats(s.path, depth=2)
-                last = max(fs.newest, _transcript_mtime(proj.name, s.name, transcripts))
-                out.append(Session(proj.name, s.path, fs.bytes, fs.files, last, fs.newest_files, fs.parts))
-    return out
+def find_sessions(root: str, transcripts: Path | None = None, workers: int = 8) -> list[Session]:
+    """Every session folder, measured in parallel (listing folders is I/O bound)."""
+    found = [(proj.name, s.name, s.path) for proj in _real_dirs(root) for s in _real_dirs(proj.path)
+             if SESSION_RE.match(s.name)]
+
+    def measure(item: tuple[str, str, str]) -> Session:
+        project, sid, path = item
+        fs = folder_stats(path, depth=2)
+        last = max(fs.newest, _transcript_mtime(project, sid, transcripts))
+        return Session(project, path, fs.bytes, fs.files, last, fs.newest_files, fs.parts)
+
+    if len(found) <= 1 or workers <= 1:
+        return [measure(i) for i in found]
+    with ThreadPoolExecutor(max_workers=min(io_threads(workers), len(found))) as pool:
+        return list(pool.map(measure, found))
 
 
 def mark_live(sessions: list[Session], procs: list[Proc] | None) -> None:

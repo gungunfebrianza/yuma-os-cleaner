@@ -1,5 +1,6 @@
 """Desktop notifications without extra dependencies: a Windows toast via PowerShell, a macOS
-Notification Center banner via osascript. Best effort: failure never breaks a run."""
+Notification Center banner via osascript, notify-send on Linux. Best effort: failure never
+breaks a run."""
 import subprocess
 import sys
 
@@ -41,9 +42,21 @@ def mac_notification(title: str, body: str) -> bool:
         return False
 
 
+def linux_notification(title: str, body: str) -> bool:
+    """notify-send (libnotify). Title and body are arguments, never shell or markup input."""
+    try:
+        r = subprocess.run(["notify-send", "--app-name=yuma", "--", _clip(title, 100), _clip(body, 250)],
+                           capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def toast(title: str, body: str) -> bool:
     if sys.platform == "darwin":
         return mac_notification(title, body)
+    if sys.platform.startswith("linux"):
+        return linux_notification(title, body)
     if sys.platform != "win32":
         return False
     import os

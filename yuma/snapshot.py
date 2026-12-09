@@ -15,6 +15,7 @@ from yuma.cleaner import DEFAULT_EXCLUDES, Matcher, _walk, _WalkStats, is_repars
 from yuma._win32 import DRIVE_FIXED, drive_type
 from yuma.families import family_of
 from yuma.paths import temp_roots
+from yuma.platforms import io_threads
 
 
 @dataclass
@@ -35,6 +36,9 @@ class Snapshot:
     free_bytes: int = 0
     disk_bytes: int = 0
     families: dict[str, FamilyStat] = field(default_factory=dict)
+    # Claude Code sessions measured for this (full) snapshot, kept so the same tick does not walk
+    # them again. Not stored in the database.
+    sessions: list | None = field(default=None, repr=False, compare=False)
 
     @property
     def total_bytes(self) -> int:
@@ -90,7 +94,8 @@ def _add_sessions(snap: Snapshot, roots: list[str]) -> None:
     root = scratch_root(roots)
     if root is None:
         return
-    for s in find_sessions(root):
+    snap.sessions = find_sessions(root)
+    for s in snap.sessions:
         name = f"claude:{s.project}/{s.id[:8]}"
         snap.families[name] = FamilyStat(family=name, entries=1, files=s.files, bytes=s.bytes,
                                          oldest=s.last_active, newest=s.last_active, sample=s.path)
@@ -119,7 +124,7 @@ def take_snapshot(roots: list[str] | None = None, full: bool = True, excludes: l
     measured: dict[str, tuple[int, int, float, float]] = {}
     if full:
         dirs = [p for p, _n, st in entries if statmod.S_ISDIR(st.st_mode)]
-        with ThreadPoolExecutor(max_workers=_effective_workers(roots, workers, len(dirs))) as pool:
+        with ThreadPoolExecutor(max_workers=io_threads(_effective_workers(roots, workers, len(dirs)))) as pool:
             for path, res in zip(dirs, pool.map(_measure_dir, dirs)):
                 measured[path] = res
 
@@ -127,7 +132,10 @@ def take_snapshot(roots: list[str] | None = None, full: bool = True, excludes: l
         _add_sessions(snap, roots)
 
     for path, name, st in entries:
-        fam = snap.families.setdefault(family_of(name), FamilyStat(family=family_of(name), sample=name))
+        fname = family_of(name)
+        fam = snap.families.get(fname)
+        if fam is None:
+            fam = snap.families[fname] = FamilyStat(family=fname, sample=name)
         fam.entries += 1
         if statmod.S_ISDIR(st.st_mode):
             files, size, old, new = measured.get(path, (0, 0, 0.0, 0.0))

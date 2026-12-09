@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 from yuma.cleaner import (FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, disk_size,
                           is_reparse_point)
-from yuma.platforms import IS_WINDOWS, walk_root
+from yuma.platforms import IS_WINDOWS, io_threads, walk_root
 
 SYSTEM_FILES = {"pagefile.sys": "page file (virtual memory)", "hiberfil.sys": "hibernation file",
                 "swapfile.sys": "app swap file"}
@@ -58,7 +58,14 @@ class Recent:
             self.system.append(hit)
             return
         self.files += 1
-        rel = os.path.relpath(os.path.dirname(hit.path), self.drive)
+        parent = os.path.dirname(hit.path)
+        prefix = self._prefix()
+        if parent.startswith(prefix):
+            rel = parent[len(prefix):] or "."  # plain slicing: relpath costs ~5 us per hit
+        elif os.path.normcase(parent.rstrip("\\/")) == os.path.normcase(self.drive.rstrip("\\/")):
+            rel = "."
+        else:
+            rel = os.path.relpath(parent, self.drive)
         key = "(root)" if rel == "." else os.sep.join(rel.split(os.sep)[:depth])
         agg = self.folders.setdefault(key, [0, 0, 0])
         agg[0 if hit.new else 1] += hit.size
@@ -69,6 +76,25 @@ class Recent:
             self.modified_bytes += hit.size
         if hit.size >= BIG_FILE:
             self.big.append(hit)
+
+    def _prefix(self) -> str:
+        p = getattr(self, "_pfx", None)
+        if p is None:
+            p = self._pfx = self.drive if self.drive.endswith(("\\", "/")) else self.drive + os.sep
+        return p
+
+    def merge(self, other: "Recent") -> None:
+        """Fold another aggregate (one walk worker's share) into this one."""
+        self.files += other.files
+        self.new_bytes += other.new_bytes
+        self.modified_bytes += other.modified_bytes
+        for k, (n, m, f) in other.folders.items():
+            agg = self.folders.setdefault(k, [0, 0, 0])
+            agg[0] += n
+            agg[1] += m
+            agg[2] += f
+        self.big.extend(other.big)
+        self.system.extend(other.system)
 
     def top_folders(self, n: int) -> list[tuple[str, int, int, int]]:
         """(folder, new bytes, modified bytes, files), by new bytes then modified."""
@@ -117,46 +143,52 @@ def walk(drive: str, hours: float, depth: int = 3, workers: int = 16, now: float
     work.put(drive)
     lock = threading.Lock()
     pending = [1]
-    all_hits: list[Hit] = []
-    n_workers = max(1, workers)
+    n_workers = io_threads(workers)
+    # Each worker folds its hits into its own aggregate as it goes: memory stays bounded by the
+    # number of folders, not by every changed file on the drive (a long --hours window is millions).
+    parts: list[Recent] = []
 
     def worker() -> None:
-        local_hits: list[Hit] = []
+        mine = Recent(res.drive, hours, "walk")
+        with lock:
+            parts.append(mine)
         while True:
             cur = work.get()
             if cur is None:
                 break
             subdirs: list[str] = []
             try:
-                it = os.scandir(cur)
-            except OSError:
-                it = None
-            if it is not None:
-                with it:
-                    for e in it:
-                        try:
-                            st = e.stat(follow_symlinks=False)
-                        except OSError:
-                            continue
-                        if is_reparse_point(st):
-                            continue
-                        if statmod.S_ISDIR(st.st_mode):
-                            if dev is None or st.st_dev in (0, dev):
-                                subdirs.append(e.path)
-                        elif st.st_mtime >= cutoff:
-                            local_hits.append(Hit(e.path, disk_size(e.path, st), st.st_mtime, _created(st) >= cutoff))
-            with lock:
-                pending[0] += len(subdirs) - 1
-                finished = pending[0] == 0
+                try:
+                    it = os.scandir(cur)
+                except OSError:
+                    it = None
+                if it is not None:
+                    with it:
+                        for e in it:
+                            try:
+                                st = e.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if is_reparse_point(st):
+                                continue
+                            if statmod.S_ISDIR(st.st_mode):
+                                if dev is None or st.st_dev in (0, dev):
+                                    subdirs.append(e.path)
+                            elif st.st_mtime >= cutoff:
+                                mine.add(Hit(e.path, disk_size(e.path, st), st.st_mtime, _created(st) >= cutoff),
+                                         depth)
+            except Exception:  # noqa: BLE001 - one bad folder must not end (or hang) the walk
+                subdirs = []
+            finally:
+                with lock:  # always settle the count, or the other workers wait forever
+                    pending[0] += len(subdirs) - 1
+                    finished = pending[0] == 0
             for d in subdirs:
                 work.put(d)
             if finished:
                 for _ in range(n_workers):
                     work.put(None)
                 break
-        if local_hits:
-            with lock:
-                all_hits.extend(local_hits)
 
     pool = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
     for t in pool:
@@ -164,8 +196,8 @@ def walk(drive: str, hours: float, depth: int = 3, workers: int = 16, now: float
     for t in pool:
         t.join()
 
-    for h in all_hits:
-        res.add(h, depth)
+    for part in parts:
+        res.merge(part)
     res.seconds = time.perf_counter() - started
     return res
 

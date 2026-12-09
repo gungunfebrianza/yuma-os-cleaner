@@ -18,13 +18,46 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def test_exactly_one_supported_os_is_detected():
     assert platforms.SUPPORTED
-    assert platforms.IS_WINDOWS != platforms.IS_MAC
+    assert [platforms.IS_WINDOWS, platforms.IS_MAC, platforms.IS_LINUX].count(True) == 1
+    assert platforms.IS_POSIX == (platforms.IS_MAC or platforms.IS_LINUX)
 
 
-def test_both_target_sets_share_names_for_shared_concepts():
+def test_all_target_sets_share_names_for_shared_concepts():
     shared = {"temp", "browser_chrome", "browser_edge", "browser_firefox", "logs"}
-    assert shared <= set(targets.WINDOWS_TARGETS) and shared <= set(targets.MAC_TARGETS)
-    assert targets.TARGET_REGISTRY is (targets.MAC_TARGETS if platforms.IS_MAC else targets.WINDOWS_TARGETS)
+    for registry in (targets.WINDOWS_TARGETS, targets.MAC_TARGETS, targets.LINUX_TARGETS):
+        assert shared <= set(registry)
+    expected = (targets.MAC_TARGETS if platforms.IS_MAC else targets.LINUX_TARGETS if platforms.IS_LINUX
+                else targets.WINDOWS_TARGETS)
+    assert targets.TARGET_REGISTRY is expected
+
+
+def test_linux_targets_stay_in_home_or_temp():
+    for t in targets.LINUX_TARGETS.values():
+        for p in t.paths:
+            assert p.startswith(("~/", "$TMPDIR")), p
+    assert [n for n, t in targets.LINUX_TARGETS.items() if t.default_enabled] == ["temp"]
+    assert targets.LINUX_TARGETS["temp"].own_only  # a shared /tmp: never other users' files
+
+
+def test_linux_mounts_parse_real_disks_once(tmp_path):
+    mounts = tmp_path / "mounts"
+    mounts.write_text(
+        "/dev/nvme0n1p2 / ext4 rw 0 0\n"
+        "proc /proc proc rw 0 0\n"
+        "/dev/nvme0n1p1 /boot/efi vfat rw 0 0\n"
+        "tmpfs /run tmpfs rw 0 0\n"
+        "/dev/sdb1 /mnt/data xfs rw 0 0\n"
+        "/dev/sdb1 /srv/data-bind xfs rw 0 0\n"
+        "/dev/loop3 /snap/core/1 squashfs ro 0 0\n"
+        "/dev/sdc1 /media/u/My\\040Disk exfat rw 0 0\n")
+    assert platforms._linux_mounts(str(mounts)) == ["/", "/mnt/data", "/media/u/My Disk"]
+
+
+def test_linux_tmpdir_falls_back_to_tmp(monkeypatch):
+    monkeypatch.delenv("TMPDIR", raising=False)
+    assert paths.linux_tmpdir() == "/tmp"
+    if platforms.IS_LINUX:
+        assert paths.expand_path("$TMPDIR") == "/tmp"
 
 
 def test_mac_targets_never_point_at_system_folders():
@@ -65,6 +98,8 @@ def test_cache_dirs_expand_home():
         d = c.cache_dir()
         assert "~" not in d and "%" not in d, d
     assert ("brew" in devcache.CACHES) == platforms.IS_MAC
+    if platforms.IS_LINUX:
+        assert devcache.CACHES["pip"].default_dir.endswith(("/.cache/pip", "/pip"))
 
 
 def test_parse_lsof():
@@ -73,7 +108,7 @@ def test_parse_lsof():
     assert owners.parse_lsof("") == []
 
 
-@pytest.mark.skipif(sys.platform != "win32" and not shutil.which("lsof"), reason="needs lsof")
+@pytest.mark.skipif(sys.platform == "darwin" and not shutil.which("lsof"), reason="needs lsof")
 def test_owners_of_finds_this_process(tmp_path):
     f = tmp_path / "held.txt"
     f.write_text("x")

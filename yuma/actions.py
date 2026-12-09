@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from yuma.audit import AuditLogger
 from yuma.cleaner import CleanPlan, clean_target, _remove_one
 from yuma.policy import Policy
-from yuma.procs import ProcInfo
+from yuma.procs import ProcInfo, held_key
 from yuma.quarantine import Quarantine, purge
 from yuma.snapshot import list_entries
 from yuma.store import Store
@@ -90,9 +90,10 @@ def apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_r
         prop = Proposal(name, path, mode, files, size, age)
         report.proposals.append(prop)
 
-        if os.path.normcase(path) in held:
+        holders = held.get(held_key(path))
+        if holders:
             prop.status, prop.detail = "held", "in use by live process: " + ", ".join(
-                f"{p.name}({p.pid})" for p in held[os.path.normcase(path)][:3])
+                f"{p.name}({p.pid})" for p in holders[:3])
             continue
         if mode in ("suggest", "observe"):
             continue

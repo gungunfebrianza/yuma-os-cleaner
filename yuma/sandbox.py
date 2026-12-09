@@ -72,8 +72,8 @@ def enforce_quota(root: Path, quota_bytes: int) -> int:
             st = os.lstat(path)
             if is_reparse_point(st):
                 continue
-            if not (st.st_mode & statmod.S_IWRITE):
-                os.chmod(path, statmod.S_IWRITE)
+            if os.name == "nt" and not (st.st_mode & statmod.S_IWRITE):
+                os.chmod(path, statmod.S_IWRITE)  # Windows only: chmod follows links on POSIX
             os.remove(path)
         except OSError:
             continue  # locked: leave it, try the next
@@ -84,6 +84,8 @@ def enforce_quota(root: Path, quota_bytes: int) -> int:
 
 def rmtree_retry(path: Path, seconds: float = 5.0) -> bool:
     def _on_err(func, p, _exc):
+        if os.name != "nt":
+            return  # POSIX: a read-only bit never blocks removal, and chmod would follow a link
         try:
             if not is_reparse_point(os.lstat(p)):
                 os.chmod(p, statmod.S_IWRITE)

@@ -132,13 +132,14 @@ def register(app: typer.Typer, console: Console) -> None:
     ):
         """Proactive loop: snapshot, detect leaks, alert, and act where policy allows."""
         pol = _policy(console)
-        if (install or uninstall) and IS_MAC:
-            from yuma import launchd
+        if (install or uninstall) and not IS_WINDOWS:
+            from yuma import launchd, systemd
             from yuma.paths import app_dir
 
-            ok, msg = launchd.uninstall() if uninstall else launchd.install(interval or pol.interval_minutes,
-                                                                            app_dir() / "logs")
-            console.print(f"{launchd.LABEL}: {msg if ok else 'FAILED: ' + msg}")
+            sched = launchd if IS_MAC else systemd
+            ok, msg = sched.uninstall() if uninstall else sched.install(interval or pol.interval_minutes,
+                                                                        app_dir() / "logs")
+            console.print(f"{launchd.LABEL if IS_MAC else systemd.UNIT}: {msg if ok else 'FAILED: ' + msg}")
             if install and ok:
                 console.print("Stop everything with `yuma pause`, remove with `yuma watch --uninstall`.")
             if not ok:
@@ -338,7 +339,7 @@ def register(app: typer.Typer, console: Console) -> None:
     def forecast():
         """Predict when the disk fills, from snapshot history."""
         with Store() as store:
-            snaps = store.snapshots(since=time.time() - 14 * 86400)
+            snaps = store.snapshots(since=time.time() - 14 * 86400, totals_only=True)
         f = forecast_disk(snaps)
         if f is None:
             console.print("Not enough history yet (need 3+ snapshots over 1h+). Run `yuma watch`.")
@@ -434,7 +435,7 @@ def register(app: typer.Typer, console: Console) -> None:
         with console.status("Computing health score..."):
             orphans = find_orphans(list_procs(), temp_roots(), now, pol.reap_grace_minutes * 60)
             with Store() as store:
-                h = compute_health(pol, store.snapshots(since=now - 14 * 86400), len(orphans),
+                h = compute_health(pol, store.snapshots(since=now - 3 * 86400, totals_only=True), len(orphans),
                                    store.runs(since=now - 14 * 86400), now)
         colour = {"good": "green", "fair": "yellow", "poor": "red"}[h.grade]
         console.print(f"Health [{colour}]{h.score}/100 ({h.grade})[/{colour}]  alert below {pol.health_min_score}")
@@ -615,6 +616,9 @@ def register(app: typer.Typer, console: Console) -> None:
         probe_in_background()
         try:
             srv = make_server(state, host, port, allow_host)
+        except ValueError as e:
+            console.print(f"[red]{e}[/red]")
+            raise typer.Exit(2)
         except OSError as e:
             console.print(f"[red]Cannot listen on {host}:{port}: {e}[/red]")
             raise typer.Exit(1)

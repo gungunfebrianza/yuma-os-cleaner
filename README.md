@@ -1,6 +1,6 @@
 # yuma
 
-Safe temp cleaner and performance optimizer for Windows and macOS. Dry-run by default, never
+Safe temp cleaner and performance optimizer for Windows, macOS and Linux. Dry-run by default, never
 follows junctions or symlinks, can move files to a quarantine folder instead of deleting.
 
 ## Install
@@ -12,7 +12,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e .
 ```
 
-macOS:
+macOS and Linux:
 
 ```bash
 python3 -m venv .venv
@@ -22,25 +22,32 @@ python3 -m venv .venv
 
 This also installs a `yuma` command inside the venv.
 
-## Windows and macOS
+## Windows, macOS and Linux
 
-One codebase, the same commands and target names on both. What differs:
+One codebase, the same commands and target names on all three. What differs:
 
-| | Windows | macOS |
-|---|---|---|
-| `temp` target | `%TEMP%`, `%TMP%`, `%WINDIR%\Temp` | `$TMPDIR` (macOS cleans the shared `/private/tmp` itself) |
-| Other targets | browser caches, thumbnails, Windows Update, system logs | browser caches, Xcode `DerivedData` (`xcode`), `~/Library/Logs` (`logs`) |
-| `caches` | npm, pip, uv, pnpm, yarn | the same, plus Homebrew (`brew cleanup`) |
-| yuma's own state | `%LOCALAPPDATA%\yuma` | `~/Library/Application Support/yuma` |
-| `watch --install` | two Task Scheduler jobs | one launchd agent, `~/Library/LaunchAgents/local.yuma.watch.plist` |
-| "in use" check | Restart Manager | `lsof` |
-| Notifications | toast | Notification Center |
-| Admin | elevated (UAC) | root (`sudo`) |
-| Orphan processes (`reap`) | found when the parent is gone | not reported: macOS hands orphans to launchd, the same parent as apps started from the Dock, so they cannot be told apart safely |
+| | Windows | macOS | Linux |
+|---|---|---|---|
+| `temp` target | `%TEMP%`, `%TMP%`, `%WINDIR%\Temp` | `$TMPDIR` (macOS cleans the shared `/private/tmp` itself) | `$TMPDIR`, else `/tmp`; only your own files (other users' are left alone) |
+| Other targets | browser caches, thumbnails, Windows Update, system logs | browser caches, Xcode `DerivedData` (`xcode`), `~/Library/Logs` (`logs`) | browser caches in `~/.cache`, thumbnails, `~/.local/state/*/log(s)` |
+| `caches` | npm, pip, uv, pnpm, yarn | the same, plus Homebrew (`brew cleanup`) | npm, pip, uv, pnpm, yarn (`$XDG_CACHE_HOME` aware) |
+| yuma's own state | `%LOCALAPPDATA%\yuma` | `~/Library/Application Support/yuma` | `$XDG_DATA_HOME/yuma` (`~/.local/share/yuma`) |
+| `watch --install` | two Task Scheduler jobs | one launchd agent, `~/Library/LaunchAgents/local.yuma.watch.plist` | a systemd user timer, `~/.config/systemd/user/yuma-watch.timer` |
+| "in use" check | Restart Manager | `lsof` | `/proc` (open files and working directories; an open file is never deleted, though Linux would allow it) |
+| Idle detection | last input | `ioreg` | GNOME's idle monitor, else `xprintidle`; none on a server (automatic cleaning then waits for a manual, logon or emergency trigger) |
+| Notifications | toast | Notification Center | `notify-send` |
+| Admin | elevated (UAC) | root (`sudo`) | root (`sudo`) |
+| Orphan processes (`reap`) | found when the parent is gone | not reported: macOS hands orphans to launchd, the same parent as apps started from the Dock, so they cannot be told apart safely | rarely reported, for the same reason: orphans are re-parented to init or the session's `systemd --user`, which stay alive |
 
-Windows only (hidden from `--help` on macOS, and they say so if called): `startup`, `optimize`,
+Windows only (hidden from `--help` elsewhere, and they say so if called): `startup`, `optimize`,
 `hibernate`, `pagefile`, `relocate`. `recent` uses the NTFS change journal on Windows and a
-folder walk of the data volume on macOS. `status` lists `/` and the volumes under `/Volumes`.
+folder walk of the data volume elsewhere. `status` lists `/` and the volumes under `/Volumes` on
+macOS, `/` and the other disk-backed mounts on Linux.
+
+Threads: folder walks and deletes run in parallel on Windows, where each listing waits on the disk.
+On macOS and Linux they run on one thread: there the walk is bound by Python itself and extra
+threads made it 2-5x slower in measurements. Set `YUMA_IO_THREADS=8` to force parallel walks (say,
+for a temp folder on a slow network share).
 
 ## Running it on Windows (pick the line for your shell)
 
@@ -301,8 +308,22 @@ Not included: hooks for "before build/backup". Call `yuma watch --once --now` fr
 
 ## Safety model
 
-- Only paths from the target registry are walked; junctions/symlinks are skipped, not followed.
+- Only paths from the target registry are walked; junctions/symlinks are skipped, not followed. A
+  target root that is itself a link is followed only for a bare temp variable (`%TEMP%`, `$TMPDIR`),
+  never for a single folder (stale, scratch, reap, policy) or a glob match.
+- Nothing is deleted unless it is still the file the scan saw, in the folder the scan saw: the
+  file's identity is checked, and on macOS/Linux it is removed relative to its folder, held open
+  without following links. A folder swapped for a junction or symlink while the prompt waited makes
+  its files "locked", not deleted somewhere else. On Windows the folder chain is checked with
+  realpath right before each delete.
+- Quarantine only renames, never copies: a file on another drive goes to `.yuma-quarantine` on
+  that drive, or stays put if no folder there is writable. Restore never overwrites and refuses a
+  folder that has become a link.
 - Quarantine writes its manifest before moving each file, so a crash cannot lose the way back.
+- `serve --allow-changes` only binds to loopback; a `localhost` Host header from another machine
+  is refused.
+- A corrupt `relocate.json` or startup profile file stops yuma (its `.bak` is used when it parses)
+  instead of being read as empty and overwritten.
 - Every real delete is logged: `%LOCALAPPDATA%\yuma\logs\audit.jsonl` (macOS:
   `~/Library/Application Support/yuma/logs/audit.jsonl`) gets one summary line per target per run
   (files, bytes, biggest folders) and `logs\runs\<run>.jsonl.gz` the per-file list, kept 30 days. The
@@ -327,7 +348,7 @@ Not included: hooks for "before build/backup". Call `yuma watch --once --now` fr
 .venv\Scripts\python.exe -m pytest tests -q
 ```
 
-On macOS: `.venv/bin/python -m pytest tests -q`. CI runs both (`.github/workflows/tests.yml`).
+On macOS and Linux: `.venv/bin/python -m pytest tests -q`. CI runs all three (`.github/workflows/tests.yml`).
 
 Tests only use temporary folders. `tests/conftest.py` gives every test its own `TEMP`, `TMP`,
 `TMPDIR` and `LOCALAPPDATA`, and sets `YUMA_TEST_SANDBOX`: while it is set, yuma refuses to walk,

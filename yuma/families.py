@@ -4,6 +4,7 @@
 `webscout-crv-tab-profile-#`. Random suffixes become `<rnd>`, GUIDs `<guid>`, digit runs `#`.
 """
 import re
+from functools import lru_cache
 
 _GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _EXT = re.compile(r"^(.+?)(\.[A-Za-z0-9]{1,5})$")
@@ -31,7 +32,10 @@ def _segment(s: str) -> str:
     return s
 
 
+@lru_cache(maxsize=65536)
 def family_of(name: str) -> str:
+    """Cached: the same few thousand temp names are classified on every snapshot (the dashboard
+    takes one every few seconds)."""
     name = _GUID.sub("<guid>", name)
     ext = ""
     m = _EXT.match(name)

@@ -12,7 +12,7 @@ import stat as statmod
 from dataclasses import dataclass, field
 
 from yuma.cleaner import is_reparse_point
-from yuma.owners import owners_of
+from yuma.owners import owners_map, owners_of, per_path_supported
 
 NEWEST_CHECKED = 32
 
@@ -35,9 +35,13 @@ def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED) -
     except OSError:
         return fs
     heap: list[tuple[float, str]] = []
-    stack = [(root, "")]
+    # (folder, its path relative to root, the `parts` key of files directly inside it, or None when
+    # the folder is shallower than `depth` and each file keys by its own relative path). The key is
+    # worked out once per folder, not re-split for every file.
+    stack: list[tuple[str, str, str | None]] = [(root, "", "(files)")]
+    sep = os.sep
     while stack:
-        path, rel = stack.pop()
+        path, rel, key = stack.pop()
         try:
             it = os.scandir(path)
         except OSError:
@@ -51,14 +55,16 @@ def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED) -
                 fs.newest = max(fs.newest, st.st_mtime)
                 if is_reparse_point(st):
                     continue
-                sub = os.path.join(rel, entry.name) if rel else entry.name
                 if statmod.S_ISDIR(st.st_mode):
-                    stack.append((entry.path, sub))
+                    sub = rel + sep + entry.name if rel else entry.name
+                    levels = sub.count(sep) + 1
+                    sub_key = None if levels < depth else (sub if levels == depth else sep.join(sub.split(sep)[:depth]))
+                    stack.append((entry.path, sub, sub_key))
                 elif statmod.S_ISREG(st.st_mode):
                     fs.bytes += st.st_size
                     fs.files += 1
-                    key = os.sep.join(sub.split(os.sep)[:depth]) if os.sep in sub else "(files)"
-                    fs.parts[key] = fs.parts.get(key, 0) + st.st_size
+                    k = key if key is not None else rel + sep + entry.name
+                    fs.parts[k] = fs.parts.get(k, 0) + st.st_size
                     if len(heap) < keep_newest:
                         heapq.heappush(heap, (st.st_mtime, entry.path))
                     elif st.st_mtime > heap[0][0]:
@@ -115,6 +121,7 @@ def users_of(folder: str, newest_files: list[str], procs: list[Proc] | None) -> 
 
 
 BATCH_FILES = 2048  # files per Restart Manager question
+_real_owners_of = owners_of  # tests swap owners_of for a fake; the bisect path then still runs
 
 
 def users_many(items: list[tuple[str, list[str]]], procs: list[Proc] | None) -> list[list[str]]:
@@ -147,6 +154,19 @@ def users_many(items: list[tuple[str, list[str]]], procs: list[Proc] | None) -> 
                         for idx in idxs:
                             found[idx][p.pid] = p.name
     me = os.getpid()
+
+    if per_path_supported() and owners_of is _real_owners_of:
+        # Linux (/proc) and macOS (lsof -F pcn) say which path each process holds: one question
+        # for every folder, instead of halving batches (k held folders cost k*log2(n) lsof runs).
+        owner_of_file: dict[str, list[int]] = {}
+        for i, (_folder, files) in enumerate(items):
+            for f in files:
+                owner_of_file.setdefault(f, []).append(i)
+        if owner_of_file:
+            for path, owners in owners_map(list(owner_of_file)).items():
+                for i in owner_of_file.get(path, ()):
+                    found[i].update((pid, name) for pid, name in owners if pid != me)
+        return [[f"{name}({pid})" for pid, name in sorted(d.items())] for d in found]
 
     def ask(idx: list[int]) -> None:
         files = [f for i in idx for f in items[i][1]]

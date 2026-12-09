@@ -212,7 +212,7 @@ def test_entry_in_arg_windows():
     assert entry_in_arg(ROOT, [ROOT]) is None
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX paths")
 def test_entry_in_arg_posix_keeps_forward_slashes_and_finds_aliases(tmp_path, monkeypatch):
     from yuma.procs import held_key
 

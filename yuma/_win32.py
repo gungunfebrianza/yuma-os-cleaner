@@ -302,6 +302,9 @@ def delete_file_no_follow(path: str, expect_parent: str | None) -> bool:
     like os.remove otherwise: sharing violation, access denied, not found."""
     import os
 
+    if not IS_WIN32:  # the bindings are not loaded (fake-macOS tests run on Windows): plain remove
+        os.remove(path)
+        return True
     h = _kd.CreateFileW(path, _DELETE | _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES, _SHARE_ALL, None,
                         _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS, None)
     if h in (None, _INVALID_HANDLE):

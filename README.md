@@ -271,6 +271,10 @@ current boot if they were started within two minutes of sign-in.
 
 yuma can watch temp on its own, find who is leaking, and act only where you allow it.
 State lives in `%LOCALAPPDATA%\yuma\` (`yuma.db` history, `policy.toml`, `PAUSE` kill switch).
+It stays small on its own: history older than 7 days thins to one snapshot per 6 hours and is dropped after 90,
+the database gives freed space back to the disk, and the `watch.log` the Linux/macOS job writes rotates at 1 MB
+(one old copy, `watch.log.1`). Package-cache sizes in `status`, `rescue` and `watch` are reused for up to an hour;
+`yuma caches` always measures afresh, and a cache is measured again right before it is cleared.
 
 ```
 yuma policy --init              write a starter policy.toml (edit it, nothing acts without a rule)

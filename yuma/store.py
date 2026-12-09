@@ -70,9 +70,11 @@ class Store:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA busy_timeout=5000")
             try:
+                # before WAL: switching the journal writes the file header, after which a new
+                # database keeps auto_vacuum=NONE (prune() converts such a file once, see there)
+                self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 self.db.execute("PRAGMA journal_mode=WAL")
                 self.db.execute("PRAGMA synchronous=NORMAL")
-                self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             except sqlite3.DatabaseError:
                 pass
             ver = self.db.execute("PRAGMA user_version").fetchone()[0]
@@ -211,12 +213,25 @@ class Store:
             out.append(r)
         return out
 
-    def prune(self, keep_days: int = 90) -> None:
-        now = time.time()
+    DETAIL_DAYS = 7  # snapshots this recent are all kept; older ones thin to one per THIN_S
+    THIN_S = 6 * 3600
+
+    def prune(self, keep_days: int = 90, now: float | None = None) -> None:
+        """Drops history past keep_days, thins snapshots older than DETAIL_DAYS, and gives the freed
+        pages back to the file system. Every 15-minute tick stores a row per temp family (hundreds):
+        kept whole for 90 days that is about 3 million rows, 330 MB. Leak detection reads 6 hours,
+        the digest 7 days; the 30-day report and forecasts only need a few points a day, so past
+        DETAIL_DAYS one snapshot per THIN_S stays (a full one where there is one)."""
+        now = now if now is not None else time.time()
         cutoff = now - keep_days * 86400
         boot_cutoff = now - max(keep_days, 180) * 86400
+        thin_before = now - self.DETAIL_DAYS * 86400
         with self._lock:
             self.db.execute("DELETE FROM snapshots WHERE ts < ?", (cutoff,))
+            self.db.execute(
+                "DELETE FROM snapshots WHERE ts < ? AND id NOT IN ("
+                " SELECT COALESCE(MIN(CASE WHEN full = 1 THEN id END), MIN(id)) FROM snapshots"
+                " WHERE ts < ? GROUP BY CAST(ts / ? AS INTEGER))", (thin_before, thin_before, self.THIN_S))
             self.db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM runs WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM mem_sys_hourly WHERE hour < ?", (cutoff,))
@@ -227,7 +242,14 @@ class Store:
             self.db.execute("DELETE FROM mem_boot WHERE boot_start < ?", (boot_cutoff,))
             self.db.commit()
             try:
-                self.db.execute("PRAGMA incremental_vacuum(200)")
+                if self.db.execute("PRAGMA auto_vacuum").fetchone()[0] == 0:
+                    # made before auto_vacuum was set (or set too late): one full VACUUM switches the
+                    # file over; until then deleted rows are reused but the file never shrinks
+                    self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                    self.db.execute("VACUUM")
+                else:
+                    # each step frees one page: fetch them all, or only the first page is returned
+                    self.db.execute("PRAGMA incremental_vacuum").fetchall()
             except sqlite3.DatabaseError:
                 pass
 

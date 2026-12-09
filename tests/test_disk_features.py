@@ -50,7 +50,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
     for mod in (diskcli, scratch):
         monkeypatch.setattr(mod, "temp_roots", lambda: [str(temp)])
-    monkeypatch.setattr(diskcli.devcache, "survey", lambda caches: [])  # never a real package manager
+    monkeypatch.setattr(diskcli.devcache, "survey", lambda caches, *_a, **_k: [])  # never a real package manager
     return temp
 
 

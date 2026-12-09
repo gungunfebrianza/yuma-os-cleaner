@@ -118,7 +118,8 @@ def register(app: typer.Typer, console: Console) -> None:
             with ThreadPoolExecutor(max_workers=min(3, io_threads(3))) as pool:
                 f_folders = pool.submit(stl.find_folders, roots, _excludes(None))
                 f_scratch = pool.submit(gather_scratch, procs, idle_hours)
-                f_caches = pool.submit(devcache.survey, list(devcache.CACHES.values()) + list(devcache.ML_STORES.values()))
+                f_caches = pool.submit(devcache.survey, list(devcache.CACHES.values()) + list(devcache.ML_STORES.values()),
+                                       devcache.SIZE_TTL_S)
                 folders, (sessions, idle, _), caches = f_folders.result(), f_scratch.result(), f_caches.result()
             stale_f, busy_f = stl.split(folders, idle_hours, procs)
             loose = 0
@@ -488,7 +489,7 @@ def register(app: typer.Typer, console: Console) -> None:
             with ThreadPoolExecutor(max_workers=min(3, io_threads(3))) as pool:
                 f_folders = pool.submit(stl.find_folders, roots, excludes)
                 f_scratch = pool.submit(gather_scratch, procs, idle_hours)
-                f_caches = pool.submit(devcache.survey, list(devcache.CACHES.values()))
+                f_caches = pool.submit(devcache.survey, list(devcache.CACHES.values()), devcache.SIZE_TTL_S)
                 folders = f_folders.result()
                 sessions, idle_s, _active = f_scratch.result()
                 caches = [c for c in f_caches.result() if c.clearable]

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from yuma.audit import AuditLogger
 from yuma.cleaner import CleanPlan, clean_target, _remove_one
+from yuma.owners import shared_index
 from yuma.policy import Policy
 from yuma.procs import ProcInfo, held_key
 from yuma.quarantine import Quarantine, purge
@@ -53,7 +54,13 @@ def _eligible_file(path: str, st: os.stat_result, age_days: float, now: float) -
     return st.st_mtime <= now - age_days * 86400
 
 
-def apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_run: bool,
+def apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_run: bool, **kw) -> ActionReport:
+    """One /proc scan serves the whole pass (see owners.shared_index), not one per entry."""
+    with shared_index(roots):
+        return _apply_policy(policy, roots, store, dry_run=dry_run, **kw)
+
+
+def _apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_run: bool,
                  held: dict[str, list[ProcInfo]] | None = None, audit: AuditLogger | None = None,
                  quarantine_base=None, age_override_days: float | None = None,
                  only_suggest: bool = False, record: bool = True, now: float | None = None) -> ActionReport:

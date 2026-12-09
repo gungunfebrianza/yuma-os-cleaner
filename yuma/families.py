@@ -32,7 +32,7 @@ def _segment(s: str) -> str:
     return s
 
 
-@lru_cache(maxsize=65536)
+@lru_cache(maxsize=8192)  # ~1 MB at most; a temp folder repeats far fewer names than that
 def family_of(name: str) -> str:
     """Cached: the same few thousand temp names are classified on every snapshot (the dashboard
     takes one every few seconds)."""

@@ -4,15 +4,17 @@ Cleared with each tool's own command, never by deleting files: the tools keep in
 links into these folders that a partial delete would leave pointing at nothing. Freed space is
 the cache folder's size before minus after, so whatever other programs write to the disk in the
 meantime is not counted."""
+import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from yuma.cleaner import tree_stats
-from yuma.paths import check_sandbox
+from yuma.paths import check_sandbox, state_dir
 from yuma.platforms import IS_LINUX, IS_MAC, IS_WINDOWS, io_threads
 
 CLEAR_TIMEOUT_S = 3600  # pnpm store prune can take many minutes on a big store
@@ -115,29 +117,84 @@ def select(only: str | None) -> list[DevCache]:
     return [CACHES[n] for n in names]
 
 
-def _measure_cache(c: DevCache) -> CacheStatus | None:
+SIZE_TTL_S = 3600  # status, rescue and watch reuse a cache's measured size for this long
+_SIZES_FILE = "cache_sizes.json"
+
+
+def _load_sizes() -> dict:
+    try:
+        with open(state_dir() / _SIZES_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_sizes(sizes: dict) -> None:
+    try:
+        path = state_dir() / _SIZES_FILE
+        tmp = path.with_name(f"{_SIZES_FILE}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(sizes, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _size(path: str, sizes: dict | None, max_age_s: float, now: float) -> int:
+    """Bytes under path. With sizes (the cache), an answer younger than max_age_s is reused
+    unless the folder's own modified time moved (something added or removed at its top)."""
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        mtime = 0.0
+    if sizes is not None:
+        hit = sizes.get(path)
+        if isinstance(hit, list) and len(hit) == 3 and hit[2] == mtime and 0 <= now - hit[1] <= max_age_s:
+            return int(hit[0])
+    size = tree_stats(path, deduplicate_hardlinks=True)[0]
+    if sizes is not None:
+        sizes[path] = [size, now, mtime]
+    return size
+
+
+def _measure_cache(c: DevCache, sizes: dict | None = None, max_age_s: float = 0.0,
+                   now: float = 0.0) -> CacheStatus | None:
     path = c.cache_dir()
     if c.report_only:
         if not os.path.isdir(path):
             return None
-        return CacheStatus(c, path, tree_stats(path, deduplicate_hardlinks=True)[0], None)
+        return CacheStatus(c, path, _size(path, sizes, max_age_s, now), None)
     tool = shutil.which(c.tool)
     exists = os.path.isdir(path)
     if not (exists or tool):
         return None
-    size = tree_stats(path, deduplicate_hardlinks=True)[0] if exists else 0
+    size = _size(path, sizes, max_age_s, now) if exists else 0
     return CacheStatus(c, path, size, tool)
 
 
-def survey(caches: list[DevCache]) -> list[CacheStatus]:
-    """Caches whose folder exists or whose tool is installed, measured in parallel."""
+def survey(caches: list[DevCache], max_age_s: float = 0.0) -> list[CacheStatus]:
+    """Caches whose folder exists or whose tool is installed, measured in parallel.
+    max_age_s: reuse a size measured that recently (status, rescue and watch pass SIZE_TTL_S: the uv
+    cache alone is a 12 GB walk); 0, the default, always measures (`yuma caches`, before clearing)."""
     if not caches:
         return []
+    sizes = _load_sizes() if max_age_s > 0 else None
+    now = time.time()
+
+    def one(c: DevCache) -> CacheStatus | None:
+        return _measure_cache(c, sizes, max_age_s, now)
+
     if len(caches) == 1:
-        res = _measure_cache(caches[0])
-        return [res] if res is not None else []
-    with ThreadPoolExecutor(max_workers=min(len(caches), io_threads(6))) as pool:
-        return [r for r in pool.map(_measure_cache, caches) if r is not None]
+        res = one(caches[0])
+        out = [res] if res is not None else []
+    else:
+        with ThreadPoolExecutor(max_workers=min(len(caches), io_threads(6))) as pool:
+            out = [r for r in pool.map(one, caches) if r is not None]
+    if sizes is not None:
+        _save_sizes({k: v for k, v in sizes.items() if isinstance(v, list) and len(v) == 3
+                     and 0 <= now - v[1] <= max(max_age_s, SIZE_TTL_S)})
+    return out
 
 
 def clear(status: CacheStatus) -> ClearResult:
@@ -145,6 +202,8 @@ def clear(status: CacheStatus) -> ClearResult:
     if os.path.normcase(status.tool_path or "") != os.path.normcase(sys.executable):
         check_sandbox(status.tool_path)  # tests: never a real package manager (fakes run as python)
     check_sandbox(status.path)
+    # measured again here: status.bytes may come from the size cache (up to SIZE_TTL_S old)
+    before = tree_stats(status.path, deduplicate_hardlinks=True)[0] if os.path.isdir(status.path) else 0
     kw = {"creationflags": _NO_WINDOW} if IS_WINDOWS else {}
     try:
         proc = subprocess.run([status.tool_path, *c.clear_args], capture_output=True, text=True,
@@ -159,4 +218,4 @@ def clear(status: CacheStatus) -> ClearResult:
     except OSError as e:
         ok, detail = False, str(e)
     after = tree_stats(status.path, deduplicate_hardlinks=True)[0] if os.path.isdir(status.path) else 0
-    return ClearResult(c.name, status.bytes, after, ok, detail)
+    return ClearResult(c.name, before, after, ok, detail)

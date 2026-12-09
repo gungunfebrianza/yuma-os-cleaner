@@ -4,12 +4,16 @@ import stat as statmod
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from yuma._win32 import restart_manager_owners
 from yuma.platforms import IS_LINUX, IS_MAC, IS_WINDOWS
 
 LSOF_TIMEOUT_S = 15
 INDEX_TTL_S = 0.0  # fresh by default: a stale answer could call an open file free
+SHARED_TTL_S = 5.0  # inside shared_index(): one /proc scan serves every clean of a pass for this long
+COVER_LIMIT = 32  # most prefixes a /proc scan is filtered by (each maps line is tested against all)
 
 Owner = tuple[int, str]
 
@@ -43,7 +47,9 @@ def owners_map(paths: list[str]) -> dict[str, list[Owner]]:
     if not paths:
         return {}
     if IS_LINUX:
-        index = open_file_index(prefixes=path_prefixes(paths))
+        # Filter by the folders, not the thousands of files: every maps line of every process is
+        # tested against each prefix (4,206 file prefixes: 335 ms; their temp root: 52 ms).
+        index = open_file_index(prefixes=path_prefixes(cover_dirs(paths)))
         if not index:
             return {}
         out: dict[str, list[Owner]] = {}
@@ -90,6 +96,7 @@ def scan_proc(proc_root: str = "/proc", skip_pid: int | None = None,
     first (readlink never touches the file system the file lives on) and only matches are
     stat'ed, so a process holding a file on a dead network mount cannot hang the scan."""
     index: dict[tuple[int, int], set[Owner]] = {}
+    bprefixes = tuple(os.fsencode(p) for p in prefixes) if prefixes is not None else ()
     try:
         with os.scandir(proc_root) as it:
             pids = [e.name for e in it if e.name.isdigit()]
@@ -112,7 +119,7 @@ def scan_proc(proc_root: str = "/proc", skip_pid: int | None = None,
             # Memory-mapped files hold no descriptor once mapped: a loaded library, a model or a
             # database a program keeps in memory from temp. Only under the prefixes (every process
             # maps dozens of system libraries; those are not ours to look at).
-            for mpath in _mapped_paths(os.path.join(pid_dir, "maps"), prefixes):
+            for mpath in _mapped_paths(os.path.join(pid_dir, "maps"), prefixes, bprefixes):
                 try:
                     st = os.stat(mpath)
                 except OSError:
@@ -142,22 +149,55 @@ def scan_proc(proc_root: str = "/proc", skip_pid: int | None = None,
     return index
 
 
-def _mapped_paths(maps_file: str, prefixes: tuple[str, ...]) -> set[str]:
-    """Paths of files mapped into a process (`/proc/<pid>/maps`, 6th column) under prefixes."""
+def _mapped_paths(maps_file: str, prefixes: tuple[str, ...], bprefixes: tuple[bytes, ...] = ()) -> set[str]:
+    """Paths of files mapped into a process (`/proc/<pid>/maps`, 6th column) under prefixes.
+    Read as bytes and searched whole first: most processes map nothing from temp, and a substring
+    search is far cheaper than decoding and testing each of their hundreds of lines."""
     out: set[str] = set()
+    bprefixes = bprefixes or tuple(os.fsencode(p) for p in prefixes)
     try:
-        with open(maps_file, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                i = line.find(" /")
-                if i < 0:
-                    continue
-                path = line[i + 1:].rstrip("\n")
-                if path.endswith(" (deleted)") or not path.startswith(prefixes):
-                    continue
-                out.add(path)
+        with open(maps_file, "rb") as fh:
+            data = fh.read()
     except OSError:
-        pass
+        return out
+    if not any(b" " + bp in data for bp in bprefixes):
+        return out
+    for line in data.split(b"\n"):
+        i = line.find(b" /")
+        if i < 0:
+            continue
+        raw = line[i + 1:]
+        if raw.endswith(b" (deleted)") or not raw.startswith(bprefixes):
+            continue
+        out.add(os.fsdecode(raw))
     return out
+
+
+def cover_dirs(paths, limit: int = COVER_LIMIT) -> list[str]:
+    """Few folders that hold every one of paths: their folders, minus those inside another, and
+    while there are more than limit, their parents. A wider prefix only costs a few more matches,
+    which callers drop anyway (they look up the exact files)."""
+    level = {os.path.dirname(p) or p for p in paths if p}
+    while True:
+        kept: set[str] = set()
+        for d in sorted(level, key=len):
+            up, inside = d, False
+            while True:
+                if up in kept:
+                    inside = True
+                    break
+                nxt = os.path.dirname(up)
+                if nxt == up:
+                    break
+                up = nxt
+            if not inside:
+                kept.add(d)
+        if len(kept) <= limit:
+            return sorted(kept)
+        parents = {os.path.dirname(d) or d for d in kept}
+        if parents == kept:
+            return sorted(kept)
+        level = parents
 
 
 def path_prefixes(paths) -> tuple[str, ...]:
@@ -174,6 +214,40 @@ def path_prefixes(paths) -> tuple[str, ...]:
     return tuple(sorted(out))
 
 
+def dir_prefixes(dirs) -> tuple[str, ...]:
+    """scan_proc(prefixes=...) for files anywhere under dirs: a few covering folders, both spellings."""
+    return path_prefixes(cover_dirs([os.path.join(d, "x") for d in dirs if d]))
+
+
+class _Shared:
+    def __init__(self, max_age_s: float, prefixes: tuple[str, ...]):
+        self.max_age_s = max_age_s
+        self.prefixes = prefixes
+        self.index: dict[tuple[int, int], set[Owner]] | None = None
+        self.at = 0.0
+
+
+_SHARED: ContextVar[_Shared | None] = ContextVar("yuma_shared_index", default=None)
+
+
+@contextmanager
+def shared_index(prefixes=(), max_age_s: float = SHARED_TTL_S):
+    """Within this block, filtered open_file_index() calls share one /proc scan while it is younger
+    than max_age_s and covers what they ask for. A pass that cleans 60 temp entries then scans
+    /proc about once instead of 60 times (50 ms each, every program's memory map read). The answer
+    is never older than max_age_s: no staler than the scan a single long clean already works from.
+    prefixes: the folders the pass works under (the temp roots), so the first scan covers them all
+    instead of growing one entry at a time. Nested blocks use the outer one."""
+    if _SHARED.get() is not None:
+        yield
+        return
+    token = _SHARED.set(_Shared(max_age_s, dir_prefixes(prefixes) if prefixes else ()))
+    try:
+        yield
+    finally:
+        _SHARED.reset(token)
+
+
 def open_file_index(max_age_s: float = INDEX_TTL_S,
                     prefixes: tuple[str, ...] | None = None) -> dict[tuple[int, int], set[Owner]]:
     """scan_proc() (Linux), cached for max_age_s when unfiltered. Empty elsewhere: there, use owners_of."""
@@ -181,7 +255,18 @@ def open_file_index(max_age_s: float = INDEX_TTL_S,
     if not IS_LINUX:
         return {}
     if prefixes is not None:
-        return scan_proc(prefixes=prefixes)
+        sh = _SHARED.get()
+        if sh is None:
+            return scan_proc(prefixes=prefixes)
+        now = time.monotonic()
+        covered = all(p.startswith(sh.prefixes) for p in prefixes) if sh.prefixes else False
+        if sh.index is not None and covered and now - sh.at <= sh.max_age_s:
+            return sh.index
+        if not covered:
+            sh.prefixes = dir_prefixes((*sh.prefixes, *prefixes))
+        sh.index = scan_proc(prefixes=sh.prefixes)
+        sh.at = time.monotonic()
+        return sh.index
     now = time.monotonic()
     with _INDEX_LOCK:
         if _INDEX is not None and now - _INDEX[0] <= max_age_s:

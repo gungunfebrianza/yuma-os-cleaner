@@ -5,6 +5,7 @@ anything (kill, quarantine, delete) are skipped when the PAUSE file exists or dr
 Quarantine/delete rules only run while the user is idle, in an emergency (low disk), at logon,
 or when forced; otherwise they degrade to suggestions.
 """
+import os
 import re
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from yuma.actions import ActionReport, apply_policy
 from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
 from yuma.detect import BASELINE_SNAPSHOTS, Alert, detect
-from yuma.devcache import DevCache, clear, survey
+from yuma.devcache import SIZE_TTL_S, DevCache, clear, survey
 from yuma.forecast import clean_worth_it
 from yuma.health import Health, compute_health
 from yuma.hibernate import HiberStatus
@@ -27,6 +28,7 @@ from yuma.quarantine import Quarantine, purge
 from yuma.runlog import record_clean
 from yuma.sandbox import sweep_stale
 from yuma.live import processes
+from yuma.owners import shared_index
 from yuma.scratch import find_sessions, mark_live, remove_emptied, scratch_root, split, target_for
 from yuma.snapshot import Snapshot, take_snapshot
 from yuma.store import Store
@@ -184,7 +186,7 @@ def _caches_step(policy: Policy, store: Store, rep: TickReport, _roots, caches: 
         return
     if policy.caches_mode == "suggest" and store.recently("suggest", "caches", policy.alert_cooldown_hours * 3600, now):
         return
-    found = [s for s in survey(caches) if s.clearable]
+    found = [s for s in survey(caches, max_age_s=SIZE_TTL_S) if s.clearable]
     total = sum(s.bytes for s in found)
     if total < policy.caches_gb * 1024**3:
         return
@@ -251,7 +253,29 @@ def _reclaimable(policy: Policy, snap: Snapshot) -> int:
     return total
 
 
-def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: float | None = None,
+WATCH_LOG_MAX = 1024**2  # watch.log (the service's stdout, appended by systemd/launchd) rotates past this
+
+
+def rotate_log(path, max_bytes: int = WATCH_LOG_MAX) -> bool:
+    """Moves path to path.1 (replacing the previous one) once it is larger than max_bytes. The
+    service manager opens the log afresh for every run, so the next run starts a new file."""
+    try:
+        if os.path.getsize(path) <= max_bytes:
+            return False
+        os.replace(path, f"{path}.1")
+        return True
+    except OSError:
+        return False
+
+
+def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, **kw) -> TickReport:
+    """One /proc scan serves every clean of the tick (see owners.shared_index)."""
+    roots = roots if roots is not None else temp_roots()
+    with shared_index(roots):
+        return _tick(policy, store, roots=roots, **kw)
+
+
+def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: float | None = None,
          dry_run: bool = False, force: bool = False, logon: bool = False,
          notify: Callable[[str, str], object] | None = None, idle_fn: Callable[[], float] = idle_seconds,
          procs_fn=list_procs, audit: AuditLogger | None = None, quarantine_base=None,

@@ -1,5 +1,6 @@
 """Safe file scanning and deletion for a Target. Dry-run by default."""
 import errno
+from array import array
 import fnmatch
 import glob
 import heapq
@@ -16,7 +17,7 @@ from typing import Callable
 
 from yuma._win32 import compressed_file_size
 from yuma.audit import AuditLogger
-from yuma.owners import open_file_index, path_prefixes
+from yuma.owners import dir_prefixes, open_file_index
 from yuma.platforms import IS_LINUX, io_threads
 from yuma.paths import check_sandbox, expand_path
 from yuma.quarantine import Quarantine
@@ -35,9 +36,80 @@ ERROR_SHARING_VIOLATION = 32
 DEFAULT_EXCLUDES = ["claude", "claude-[0-9]*", ".yuma-quarantine"]
 
 LOCKED_KEEP = 20  # biggest locked files remembered per target
-PLAN_MAX_ITEMS = 1_000_000  # a CleanPlan holds at most this many paths (~200 B each) before re-walking
+PLAN_MAX_ITEMS = 1_000_000  # a CleanPlan holds at most this many paths (~110 B each, PlanItems) before re-walking
 CHUNK = 2000  # files handled per parallel batch
 PROGRESS_EVERY = 1000
+
+
+class PlanItems:
+    """CleanPlan.items, kept compact: a plain list of 7-tuples costs about 390 B a file (1M files:
+    370 MB while the prompt waits). Here each folder is stored once and each file is its name plus
+    numbers in typed arrays, about 110 B. Iterating yields the same tuples the walk produced. An item
+    the arrays cannot hold (a 128-bit file id, a path that does not split back) is kept as is."""
+
+    __slots__ = ("_dirs", "_dir_ix", "_names", "_dir", "_size", "_dev", "_ino", "_ctime", "_ro", "_loose")
+
+    def __init__(self, items=()):
+        self.clear()
+        for it in items:
+            self.append(it)
+
+    def clear(self) -> None:
+        self._dirs: list[tuple] = []  # (folder, parent_id)
+        self._dir_ix: dict[tuple, int] = {}
+        self._names: list[str] = []
+        self._dir = array("q")
+        self._size = array("q")
+        self._dev = array("Q")
+        self._ino = array("Q")
+        self._ctime = array("q")
+        self._ro = array("b")
+        self._loose: dict[int, tuple] = {}
+
+    def append(self, item: tuple, _u64=1 << 64, _i63=1 << 63, _split=os.path.split, _join=os.path.join) -> None:
+        if len(item) == 7:
+            path, size, ro, dev, ino, parent_id, ctime = item
+            folder, name = _split(path)
+            if (name and type(size) is int and type(dev) is int and type(ino) is int and type(ctime) is int
+                    and 0 <= dev < _u64 and 0 <= ino < _u64 and -_i63 <= size < _i63 and -_i63 <= ctime < _i63
+                    and _join(folder, name) == path):
+                key = (folder, parent_id)
+                d = self._dir_ix.get(key)
+                if d is None:
+                    d = self._dir_ix[key] = len(self._dirs)
+                    self._dirs.append(key)
+                self._names.append(name)
+                self._dir.append(d)
+                self._size.append(size)
+                self._dev.append(dev)
+                self._ino.append(ino)
+                self._ctime.append(ctime)
+                self._ro.append(1 if ro else 0)
+                return
+        self._loose[len(self._names)] = tuple(item)
+        self._names.append("")
+        for arr in (self._dir, self._size, self._dev, self._ino, self._ctime, self._ro):
+            arr.append(0)
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def __iter__(self):
+        join, dirs, loose = os.path.join, self._dirs, self._loose
+        for i, name in enumerate(self._names):
+            if loose and i in loose:
+                yield loose[i]
+                continue
+            folder, parent_id = dirs[self._dir[i]]
+            yield (join(folder, name), self._size[i], bool(self._ro[i]), self._dev[i], self._ino[i], parent_id,
+                   self._ctime[i])
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, (list, tuple, PlanItems)):
+            return list(self) == list(other)
+        return NotImplemented
+
+    __hash__ = None  # mutable
 
 
 @dataclass
@@ -47,7 +119,7 @@ class CleanPlan:
     refuse a file or folder that was swapped (e.g. for a junction) while the prompt waited.
     Past PLAN_MAX_ITEMS the list is dropped (overflow) and --execute walks again: a plan of
     millions of paths would cost gigabytes of memory while the prompt waits."""
-    items: list[tuple] = field(default_factory=list)
+    items: PlanItems = field(default_factory=PlanItems)
     overflow: bool = False
     dirs: list[tuple[str, float]] = field(default_factory=list)
     roots: list[str] = field(default_factory=list)
@@ -642,8 +714,8 @@ def _prune_empty_dirs(dirs: list, cutoff: float) -> int:
 
 def _scan_prefixes(target: Target) -> list[str]:
     """Folders every file of this clean lies under: the fixed part (before any glob) of each
-    target path. Only open files under these are looked up in /proc (path_prefixes adds the
-    resolved spelling, which is how /proc reports them)."""
+    target path. Only open files under these are looked up in /proc (dir_prefixes narrows thousands
+    of stale folders to their few parents and adds the resolved spelling, which is how /proc reports them)."""
     out = []
     for pattern in target.paths:
         p = pattern if target.literal else expand_path(pattern)
@@ -685,7 +757,7 @@ def clean_target(
     pool = ThreadPoolExecutor(max_workers=workers) if (not dry_run and workers > 1) else None
     chunk: list = []
     # Linux lets a program's open file be deleted under it; yuma treats it as in use instead.
-    in_use = (open_file_index(prefixes=path_prefixes(_scan_prefixes(target)))
+    in_use = (open_file_index(prefixes=dir_prefixes(_scan_prefixes(target)))
               if (not dry_run and IS_LINUX) else None)
 
     def flush():

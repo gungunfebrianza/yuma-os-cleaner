@@ -8,6 +8,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from yuma import out
@@ -168,6 +169,10 @@ def register(app: typer.Typer, console: Console) -> None:
             if not locked_ok:
                 console.print("[dim]Another `yuma watch` instance is already running; skipping overlapping tick.[/dim]")
                 return
+            from yuma.paths import app_dir
+            from yuma.watch import rotate_log
+
+            rotate_log(app_dir() / "logs" / "watch.log")  # written by the systemd/launchd job
             with Store() as store:
                 def run_tick():
                     from yuma.startup_ops import scan_with_history
@@ -182,13 +187,13 @@ def register(app: typer.Typer, console: Console) -> None:
                                   f"{len(rep.alerts)} alert(s), {len(rep.orphans)} orphan group(s), "
                                   f"{_hb(rep.actions.bytes_freed) if rep.actions else '0 B'} freed")
                     for a in rep.alerts:
-                        console.print(f"  [yellow]{a.message}[/yellow]")
+                        console.print(f"  [yellow]{escape(a.message)}[/yellow]")
                     for m in rep.new_startup:
-                        console.print(f"  [yellow]{m}[/yellow]")
+                        console.print(f"  [yellow]{escape(m)}[/yellow]")
                     for m in rep.extras:
-                        console.print(f"  {m}")
+                        console.print(f"  {escape(m)}")
                     for s in rep.skipped:
-                        console.print(f"  [dim]{s}[/dim]")
+                        console.print(f"  [dim]{escape(s)}[/dim]")
                     if rep.actions:
                         for p in rep.actions.proposals:
                             console.print(f"  [dim]{p.mode} {p.name}: {p.files} files, {_hb(p.bytes)} [{p.status}] "

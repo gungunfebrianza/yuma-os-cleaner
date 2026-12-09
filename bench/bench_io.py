@@ -34,13 +34,18 @@ def drop_caches() -> bool:
     return False
 
 
+OLD = time.time() - 3 * 86400
+
+
 def make_tree(root: str, dirs: int, files: int) -> None:
     for d in range(dirs):
         p = os.path.join(root, f"d{d}", "sub")
         os.makedirs(p)
         for f in range(files):
-            with open(os.path.join(p, f"f{f}"), "wb") as fh:
+            fp = os.path.join(p, f"f{f}")
+            with open(fp, "wb") as fh:
                 fh.write(b"x" * 64)
+            os.utime(fp, (OLD, OLD))  # well past the age cutoff (Windows file times can run ahead of time.time())
 
 
 def main() -> int:
@@ -90,7 +95,7 @@ def main() -> int:
                 if cold:
                     drop_caches()
                 s = time.perf_counter()
-                r = clean_target(Target("bench", [d], "", literal=True, default_excludes=False), 0,
+                r = clean_target(Target("bench", [d], "", literal=True, default_excludes=False), 1,
                                  dry_run=False, workers=8, walk_threads=8)
                 best = min(best, time.perf_counter() - s)
                 assert r.deleted == max(1, a.dirs // 4) * a.files, r

@@ -303,6 +303,10 @@ def delete_file_no_follow(path: str, expect_parent: str | None) -> bool:
     import os
 
     if not IS_WIN32:  # the bindings are not loaded (fake-macOS tests run on Windows): plain remove
+        import stat
+
+        if os.name == "nt" and not os.lstat(path).st_mode & stat.S_IWRITE:
+            os.chmod(path, stat.S_IWRITE)  # Windows refuses to remove a read-only file
         os.remove(path)
         return True
     h = _kd.CreateFileW(path, _DELETE | _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES, _SHARE_ALL, None,

@@ -108,10 +108,13 @@ def _parse_lnk_binary(path: str) -> str | None:
                 uoff = struct.unpack_from("<I", data, pos + 28)[0]
                 if uoff and pos + uoff < pos + li_size <= len(data):
                     raw = data[pos + uoff: pos + li_size]
-                    end = raw.find(b"\x00\x00")
-                    if end >= 0:
-                        end += end % 2
-                        target = raw[:end].decode("utf-16-le", errors="ignore")
+                    # Walk in 2-byte UTF-16-LE code units so a char with low byte 0x00 never causes early truncation
+                    end = len(raw) - (len(raw) % 2)
+                    for idx in range(0, end, 2):
+                        if raw[idx] == 0 and raw[idx + 1] == 0:
+                            end = idx
+                            break
+                    target = raw[:end].decode("utf-16-le", errors="ignore")
             if not target:
                 off = struct.unpack_from("<I", data, pos + 16)[0]
                 if off and pos + off < pos + li_size <= len(data):
@@ -550,10 +553,15 @@ def signatures(b, paths: list[str]) -> dict[str, dict]:
             if low in stamps:
                 out[low] = cache[low] = {"status": r.get("Status") or "", "publisher": _publisher(r.get("Subject") or ""),
                                          "stamp": stamps[low]}
+    # Prune entries for uninstalled binaries that no longer exist on disk so startup_sigs.json stays bounded
+    if len(cache) > 200:
+        live = {p.lower() for p in paths}
+        cache = {k: v for k, v in cache.items() if k in live or b.mtime_size(k) is not None}
     try:
-        from yuma.fsio import atomic_write_text
+        from yuma.fsio import atomic_write_text, state_lock
 
-        atomic_write_text(cache_file, json.dumps(cache))
+        with state_lock("startup_sigs"):
+            atomic_write_text(cache_file, json.dumps(cache))
     except OSError:
         pass
     return out

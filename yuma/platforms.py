@@ -55,7 +55,7 @@ def require(os_name: str, feature: str) -> None:
 
 
 def open_in_default_app(target: str) -> None:
-    """Open a file or URL the way a double-click would."""
+    """Open a file or URL the way a double-click would (non-blocking so servers can enter accept())."""
     if IS_WINDOWS:
         os.startfile(target)  # noqa: S606 - the user asked for it
     else:
@@ -63,9 +63,10 @@ def open_in_default_app(target: str) -> None:
 
         opener = "open" if IS_MAC else "xdg-open"
         try:
-            subprocess.run([opener, str(target)], check=False, timeout=15, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError):
+            subprocess.Popen([opener, str(target)], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError:
             pass
 
 
@@ -102,16 +103,20 @@ def _linux_mounts(mounts_file: str = "/proc/self/mounts") -> list[str]:
             lines = fh.read().splitlines()
     except OSError:
         return found
+    parsed: list[tuple[str, str]] = []
     for line in lines:
         parts = line.split()
         if len(parts) < 3 or parts[2] not in LINUX_DISK_FS:
             continue
         dev = parts[0]
         mnt = parts[1].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+        parsed.append((dev, mnt))
         if mnt == "/":
             devices.add(dev)
+    for dev, mnt in parsed:
+        if mnt == "/":
             continue
-        if mnt.startswith(("/boot", "/snap/", "/var/snap/", "/proc", "/sys", "/run/credentials")):
+        if mnt == "/boot" or mnt.startswith(("/boot/", "/snap/", "/var/snap/", "/proc/", "/sys/", "/run/credentials/")):
             continue
         if dev in devices or mnt in found:
             continue
@@ -120,23 +125,35 @@ def _linux_mounts(mounts_file: str = "/proc/self/mounts") -> list[str]:
     return found
 
 
-def volumes() -> list[str]:
+_VOLS_CACHE: tuple[float, list[str]] | None = None
+_VOLS_TTL_S = 15.0
+
+
+def volumes(*, fresh: bool = False) -> list[str]:
     """Roots of the mounted volumes worth reporting: C:\\, D:\\ ... on Windows; / and the
     volumes mounted under /Volumes on macOS (the startup disk itself is skipped there, it is /);
-    / and the other disk-backed mounts on Linux."""
+    / and the other disk-backed mounts on Linux. Cached briefly to avoid repeated /proc/mounts reads."""
+    global _VOLS_CACHE
+    import time
+
+    now = time.monotonic()
+    if not fresh and _VOLS_CACHE is not None and now - _VOLS_CACHE[0] < _VOLS_TTL_S:
+        return list(_VOLS_CACHE[1])
     if IS_WINDOWS:
-        return logical_drives(fixed_only=False)
-    if IS_LINUX:
-        return _linux_mounts()
-    found = ["/"]
-    try:
-        with os.scandir("/Volumes") as it:
-            for e in it:
-                if e.is_dir(follow_symlinks=False) and os.path.ismount(e.path):
-                    found.append(e.path)
-    except OSError:
-        pass
-    return found
+        res = logical_drives(fixed_only=False)
+    elif IS_LINUX:
+        res = _linux_mounts()
+    else:
+        res = ["/"]
+        try:
+            with os.scandir("/Volumes") as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False) and os.path.ismount(e.path):
+                        res.append(e.path)
+        except OSError:
+            pass
+    _VOLS_CACHE = (now, res)
+    return list(res)
 
 
 def volume_of(path: str) -> str:

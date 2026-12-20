@@ -46,16 +46,31 @@ def _inflow(snaps: list[Snapshot], fam: str, attr: str) -> int:
     return total
 
 
-def build_digest(store: Store, days: int = 7, now: float | None = None) -> Digest:
+def build_digest(store: Store, days: int = 7, now: float | None = None, *,
+                 snaps: list[Snapshot] | None = None) -> Digest:
     now = now if now is not None else time.time()
-    snaps = store.snapshots(since=now - days * 86400)
+    since = now - days * 86400
+    if snaps is None:
+        snaps = store.snapshots(since=since)
+    else:
+        snaps = [s for s in snaps if s.ts >= since]
     full = [s for s in snaps if s.full]
-    events = store.events(since=now - days * 86400, limit=100000)
+    events = store.events(since=since, limit=100000)
     d = Digest(days=days, snapshots=len(snaps), freed_bytes=0, reaped_groups=0,
                alerts=sum(1 for e in events if e["kind"] == "alert"))
     for e in events:
-        if e["kind"] == "action" and not e["dry_run"] and e["data"]:
-            d.freed_bytes += e["data"].get("bytes", 0)
+        if e["dry_run"] or not e["data"]:
+            if e["kind"] == "reap" and not e["dry_run"]:
+                d.reaped_groups += 1
+            continue
+        if e["kind"] in ("action", "cache_clear", "hibernate"):
+            d.freed_bytes += int(e["data"].get("bytes", 0) or 0)
+        elif e["kind"] == "rescue":
+            freed_map = e["data"].get("freed")
+            if isinstance(freed_map, dict):
+                d.freed_bytes += sum(int(v or 0) for v in freed_map.values())
+            else:
+                d.freed_bytes += int(e["data"].get("bytes", 0) or 0)
         elif e["kind"] == "reap":
             d.reaped_groups += 1
     d.totals = [(s.ts, s.total_bytes) for s in full]
@@ -118,11 +133,15 @@ def render_text(d: Digest, top: int = 10) -> str:
 def _spark(points: list[tuple[float, int]], w: int = 420, h: int = 60) -> str:
     if len(points) < 2:
         return "<p>not enough full snapshots for a chart yet</p>"
-    xs = [p[0] for p in points]
-    ys = [p[1] for p in points]
+    step = max(1, len(points) // 160)
+    sampled = points[::step]
+    if sampled[-1] != points[-1]:
+        sampled.append(points[-1])
+    xs = [p[0] for p in sampled]
+    ys = [p[1] for p in sampled]
     lo, hi = min(ys), max(ys)
     span_x, span_y = (xs[-1] - xs[0]) or 1, (hi - lo) or 1
-    pts = " ".join(f"{(x - xs[0]) / span_x * w:.1f},{h - (y - lo) / span_y * (h - 4) - 2:.1f}" for x, y in points)
+    pts = " ".join(f"{(x - xs[0]) / span_x * w:.1f},{h - (y - lo) / span_y * (h - 4) - 2:.1f}" for x, y in sampled)
     return (f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="temp size over time">'
             f'<polyline fill="none" stroke="#2563eb" stroke-width="2" points="{pts}"/></svg>')
 

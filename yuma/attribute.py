@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from yuma.families import family_of
-from yuma.procs import ProcInfo, describe, find_orphans, held_entries, held_key
+from yuma.procs import ProcInfo, describe, held_entries, held_key
 from yuma.snapshot import list_entries
 
 MAX_ENTRIES = 20000
@@ -21,6 +21,7 @@ class Attribution:
     holders: list[str] = field(default_factory=list)  # live processes holding an entry
     orphaned: bool = False  # the holders' parents are gone: nobody will clean up
     examples: list[str] = field(default_factory=list)
+    truncated: bool = False
 
 
 def attribute(family: str, roots: list[str], procs: list[ProcInfo], now: float | None = None) -> Attribution:
@@ -29,12 +30,13 @@ def attribute(family: str, roots: list[str], procs: list[ProcInfo], now: float |
     created: list[float] = []
     names: dict[str, str] = {}
     for path, name, st in list_entries(roots):
-        if len(created) >= MAX_ENTRIES:
-            break
         if family_of(name) != family:
             continue
+        if len(created) >= MAX_ENTRIES:
+            att.truncated = True
+            break
         names[held_key(path)] = name
-        created.append(st.st_ctime)  # creation time on Windows
+        created.append(getattr(st, "st_birthtime", st.st_ctime))
         if len(att.examples) < 3:
             att.examples.append(name)
     att.entries = len(created)
@@ -50,8 +52,13 @@ def attribute(family: str, roots: list[str], procs: list[ProcInfo], now: float |
             for p in plist:
                 holders[p.pid] = p
     att.holders = [describe(p) for p in sorted(holders.values(), key=lambda p: p.pid)[:8]]
-    mine = [o for o in find_orphans(procs, roots) if o.entry_path in names]
-    att.orphaned = bool(mine)
+    # Check orphanhood directly over matching holders without a second held_entries() pass
+    by_pid = {p.pid: p for p in procs}
+    att.orphaned = any(
+        (by_pid.get(p.ppid) is None or (by_pid[p.ppid].create_time > 0 and p.create_time > 0
+                                        and by_pid[p.ppid].create_time > p.create_time))
+        for p in holders.values()
+    ) if holders else False
     return att
 
 

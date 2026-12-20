@@ -32,7 +32,8 @@ def build_plist(minutes: int, python: str, log_dir: Path) -> dict:
 
 def _launchctl(*args: str) -> tuple[bool, str]:
     try:
-        r = subprocess.run(["launchctl", *args], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["launchctl", *args], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as e:
         return False, str(e)
     return r.returncode == 0, (r.stdout + r.stderr).strip()

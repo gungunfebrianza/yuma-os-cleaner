@@ -67,7 +67,7 @@ CACHES: dict[str, DevCache] = {
 # a tool rebuilds for free.
 ML_STORES: dict[str, DevCache] = {
     "huggingface": DevCache("huggingface", "", [],
-                            os.path.join(os.environ.get("HF_HOME") or "~/.cache/huggingface", "hub"),
+                            "$HF_HOME/hub" if os.environ.get("HF_HOME") else "~/.cache/huggingface/hub",
                             env="HF_HUB_CACHE",
                             note="downloaded models: review with `hf cache scan`, remove with `hf cache delete`",
                             report_only=True),
@@ -131,14 +131,21 @@ def _load_sizes() -> dict:
 
 
 def _save_sizes(sizes: dict) -> None:
+    from yuma.fsio import atomic_write_text, state_lock
+
     try:
-        path = state_dir() / _SIZES_FILE
-        tmp = path.with_name(f"{_SIZES_FILE}.{os.getpid()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(sizes, fh)
-        os.replace(tmp, path)
+        with state_lock("cache_sizes"):
+            atomic_write_text(state_dir() / _SIZES_FILE, json.dumps(sizes))
     except OSError:
         pass
+
+
+def invalidate_size(path: str) -> None:
+    """Drop a single cache path from cache_sizes.json after clearing it."""
+    sizes = _load_sizes()
+    if path in sizes:
+        sizes.pop(path, None)
+        _save_sizes(sizes)
 
 
 def _size(path: str, sizes: dict | None, max_age_s: float, now: float) -> int:
@@ -197,25 +204,51 @@ def survey(caches: list[DevCache], max_age_s: float = 0.0) -> list[CacheStatus]:
     return out
 
 
-def clear(status: CacheStatus) -> ClearResult:
+def clear(status: CacheStatus, *, pre_bytes: int | None = None) -> ClearResult:
     c = status.cache
     if os.path.normcase(status.tool_path or "") != os.path.normcase(sys.executable):
         check_sandbox(status.tool_path)  # tests: never a real package manager (fakes run as python)
     check_sandbox(status.path)
-    # measured again here: status.bytes may come from the size cache (up to SIZE_TTL_S old)
-    before = tree_stats(status.path, deduplicate_hardlinks=True)[0] if os.path.isdir(status.path) else 0
+    # Reuse fresh `pre_bytes` when caller just walked it; otherwise measure afresh right before clearing.
+    before = pre_bytes if pre_bytes is not None else (
+        tree_stats(status.path, deduplicate_hardlinks=True)[0] if os.path.isdir(status.path) else 0
+    )
     kw = {"creationflags": _NO_WINDOW} if IS_WINDOWS else {}
     try:
-        proc = subprocess.run([status.tool_path, *c.clear_args], capture_output=True, text=True,
-                              errors="replace", stdin=subprocess.DEVNULL, timeout=CLEAR_TIMEOUT_S, **kw)
+        # Stream stdout/stderr keeping only the tail line so multi-GB cache clears don't buffer MBs in RAM.
+        proc = subprocess.Popen(
+            [status.tool_path, *c.clear_args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", stdin=subprocess.DEVNULL, **kw,
+        )
+        last_line = ""
+        deadline = time.monotonic() + CLEAR_TIMEOUT_S
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                s = line.strip()
+                if s:
+                    last_line = s[:400]
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    raise subprocess.TimeoutExpired([status.tool_path, *c.clear_args], CLEAR_TIMEOUT_S)
+            rem = max(0.1, deadline - time.monotonic())
+            proc.wait(timeout=rem)
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         ok = proc.returncode == 0
-        lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
-        detail = lines[-1] if lines else ""
-        if not ok:
-            detail = f"exit {proc.returncode}: {detail}"
+        detail = last_line if ok else f"exit {proc.returncode}: {last_line}"
     except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
         ok, detail = False, f"timed out after {CLEAR_TIMEOUT_S}s"
     except OSError as e:
         ok, detail = False, str(e)
     after = tree_stats(status.path, deduplicate_hardlinks=True)[0] if os.path.isdir(status.path) else 0
+    invalidate_size(status.path)
     return ClearResult(c.name, before, after, ok, detail)

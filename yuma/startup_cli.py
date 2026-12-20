@@ -6,15 +6,18 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from yuma import bootperf, out
-from yuma.startup import WinBackend, boot_cost
-from yuma.startup_ops import (BUILTIN_PROFILES, apply_profile, delete_profile, load_profiles, plan_profile,
-                              profile_names, save_profile, scan_with_history, suggestions, toggle, undo)
-from yuma.store import Store
+from yuma import out
 
 app = typer.Typer(help="Startup apps: see what runs at sign-in or boot, and turn it off or on (reversible).")
 console = Console()
 IMPACT_STYLE = {"high": "red", "medium": "yellow", "low": "green", "unknown": "dim"}
+
+
+def _ops():
+    """Lazy-load Windows startup/bootperf modules so Linux/macOS CLI startup stays fast."""
+    from yuma import bootperf, startup, startup_ops
+    from yuma.store import Store
+    return bootperf, startup, startup_ops, Store
 
 
 @app.callback()
@@ -25,13 +28,13 @@ def _windows_only() -> None:
     require("Windows", "yuma startup")
 
 
-def _load(store: Store, fast: bool = False, system: bool = False, track: bool = False):
-    from yuma.startup import scan
-    b = WinBackend()
+def _load(store, fast: bool = False, system: bool = False, track: bool = False):
+    _bp, st, ops, _Store = _ops()
+    b = st.WinBackend()
     if fast:
-        return b, scan(b, include_system=system, yuma_touched=store.startup_touched_services(), deep=False)
+        return b, st.scan(b, include_system=system, yuma_touched=store.startup_touched_services(), deep=False)
     with console.status("Scanning startup entries (signatures and boot log take a few seconds)..."):
-        return b, scan_with_history(store, b, track=track, include_system=system)
+        return b, ops.scan_with_history(store, b, track=track, include_system=system)
 
 
 def _pick(items, wanted: str):
@@ -75,6 +78,7 @@ def list_cmd(
     system: bool = typer.Option(False, "--system", help="Include built-in Windows scheduled tasks"),
 ):
     """Everything that starts by itself, with publisher, impact and a keep/optional verdict."""
+    _bp, st, _ops_m, Store = _ops()
     store = Store()
     try:
         _, items = _load(store, fast, system)
@@ -90,7 +94,7 @@ def list_cmd(
             raise typer.Exit(1)
         items = [i for i in items if flt[only](i)]
     if as_json:
-        print(json.dumps({"cost": boot_cost(items), "items": [i.to_dict() for i in items]}, indent=2))
+        print(json.dumps({"cost": st.boot_cost(items), "items": [i.to_dict() for i in items]}, indent=2))
         return
     t = Table(title="Startup entries")
     for col in ("State", "Name", "Source", "Publisher", "Impact", "Verdict", "Notes"):
@@ -103,13 +107,14 @@ def list_cmd(
                   i.publisher or ("unsigned" if i.signed is False else "-"),
                   f"[{IMPACT_STYLE[i.impact]}]{i.impact}[/{IMPACT_STYLE[i.impact]}]", i.verdict, ", ".join(notes))
     console.print(t)
-    c = boot_cost(items)
+    c = st.boot_cost(items)
     console.print(f"{c['enabled']} enabled, ~{c['est_seconds']:g}s estimated boot delay, {c['high']} high impact, "
                   f"{c['suspicious']} flagged, {c['dead']} broken. Key = `source|scope|name`; "
                   f"a name or part of it also works.")
 
 
 def _change(names: list[str], enabled: bool, dry_run: bool, force: bool, yes: bool) -> None:
+    _bp, _st, ops, Store = _ops()
     store = Store()
     try:
         b, items = _load(store, fast=True)
@@ -120,7 +125,7 @@ def _change(names: list[str], enabled: bool, dry_run: bool, force: bool, yes: bo
             if not out.confirm(f"{'Enable' if enabled else 'Disable'} {len(picked)} entr{'y' if len(picked) == 1 else 'ies'}? "
                                  f"(`yuma startup undo` reverts)"):
                 raise typer.Exit(0)
-        bad = _print_results([toggle(store, b, it, enabled, dry_run=dry_run, force=force) for it in picked])
+        bad = _print_results([ops.toggle(store, b, it, enabled, dry_run=dry_run, force=force) for it in picked])
     finally:
         store.close()
     if bad:
@@ -148,10 +153,11 @@ def enable_cmd(names: list[str] = typer.Argument(..., help="Entry key or name (r
 def undo_cmd(count: int = typer.Argument(1, min=1, help="How many recent changes to revert"),
              dry_run: bool = typer.Option(False, "--dry-run")):
     """Revert the last change(s) made through yuma."""
+    _bp, _st, ops, Store = _ops()
     store = Store()
     try:
         b, items = _load(store, fast=True)
-        results = undo(store, b, items, count, dry_run=dry_run)
+        results = ops.undo(store, b, items, count, dry_run=dry_run)
         if not results:
             console.print("Nothing to undo.")
             return
@@ -164,6 +170,7 @@ def undo_cmd(count: int = typer.Argument(1, min=1, help="How many recent changes
 @app.command("log")
 def log_cmd(limit: int = typer.Option(20, "--limit")):
     """Recent startup changes made through yuma."""
+    _bp, _st, _ops_m, Store = _ops()
     store = Store()
     try:
         rows = store.startup_log(limit)
@@ -173,7 +180,16 @@ def log_cmd(limit: int = typer.Option(20, "--limit")):
     for col in ("When", "Action", "Name", "Source", "Result", "Via"):
         t.add_column(col)
     for r in rows:
-        res = "dry-run" if r["dry_run"] else ("undone" if r["undone"] else "ok" if r["ok"] else "FAILED " + (r["detail"] or ""))
+        if r["dry_run"]:
+            res = "dry-run"
+        elif r["undone"]:
+            res = "undone"
+        elif (r.get("detail") or "") == "pending":
+            res = "pending (incomplete)"
+        elif r["ok"]:
+            res = "ok"
+        else:
+            res = "FAILED " + (r["detail"] or "")
         t.add_row(datetime.fromtimestamp(r["ts"]).strftime("%m-%d %H:%M"), r["action"], r["name"], r["source"], res, r["via"] or "")
     console.print(t if rows else "No changes logged yet.")
 
@@ -183,10 +199,11 @@ def suggest_cmd(apply: bool = typer.Option(False, "--apply", help="Disable the s
                 broken_only: bool = typer.Option(False, "--broken-only", help="With --apply: only entries whose target is missing"),
                 yes: bool = typer.Option(False, "--yes", "-y")):
     """What is worth turning off: broken, suspicious, never-seen, heavy or optional entries."""
+    _bp, _st, ops, Store = _ops()
     store = Store()
     try:
         b, items = _load(store)
-        sugg = [s for s in suggestions(items) if not broken_only or s["rank"] == 0]
+        sugg = [s for s in ops.suggestions(items) if not broken_only or s["rank"] == 0]
         if not sugg:
             console.print("Nothing to suggest.")
             return
@@ -202,7 +219,7 @@ def suggest_cmd(apply: bool = typer.Option(False, "--apply", help="Disable the s
         if not yes and not out.confirm(f"Disable {len(sugg)} entr{'y' if len(sugg) == 1 else 'ies'}?"):
             return
         by_key = {i.key: i for i in items}
-        _print_results([toggle(store, b, by_key[s["key"]], False) for s in sugg])
+        _print_results([ops.toggle(store, b, by_key[s["key"]], False) for s in sugg])
     finally:
         store.close()
 
@@ -213,35 +230,36 @@ def profile_cmd(action: str = typer.Argument(..., help="list | save | apply | de
                 dry_run: bool = typer.Option(False, "--dry-run"),
                 yes: bool = typer.Option(False, "--yes", "-y")):
     """Named sets of on/off states. Built in: minimal, gaming, work. `save` records the current state."""
+    _bp, _st, ops, Store = _ops()
     if action == "list":
         t = Table(title="Startup profiles")
         t.add_column("Name")
         t.add_column("What")
-        for n in profile_names():
-            custom = load_profiles().get(n)
-            t.add_row(n, BUILTIN_PROFILES.get(n) or f"saved: {len(custom['enabled'])} on, {len(custom['disabled'])} off")
+        for n in ops.profile_names():
+            custom = ops.load_profiles().get(n)
+            t.add_row(n, ops.BUILTIN_PROFILES.get(n) or f"saved: {len(custom['enabled'])} on, {len(custom['disabled'])} off")
         console.print(t)
         return
     if not name:
         console.print("[red]Give a profile name.[/red]")
         raise typer.Exit(1)
     if action == "delete":
-        console.print("deleted" if delete_profile(name) else f"[red]no saved profile '{name}'[/red]")
+        console.print("deleted" if ops.delete_profile(name) else f"[red]no saved profile '{name}'[/red]")
         return
     store = Store()
     try:
         b, items = _load(store, fast=action == "apply")
         if action == "save":
-            if name in BUILTIN_PROFILES:
+            if name in ops.BUILTIN_PROFILES:
                 console.print("[red]That name is built in. Pick another.[/red]")
                 raise typer.Exit(1)
-            prof = save_profile(name, items)
+            prof = ops.save_profile(name, items)
             console.print(f"Saved '{name}': {len(prof['enabled'])} on, {len(prof['disabled'])} off.")
         elif action == "apply":
-            if name not in profile_names():
+            if name not in ops.profile_names():
                 console.print(f"[red]Unknown profile '{name}'.[/red] See `yuma startup profile list`.")
                 raise typer.Exit(1)
-            plan = plan_profile(name, items)
+            plan = ops.plan_profile(name, items)
             if not plan:
                 console.print("Already matches this profile.")
                 return
@@ -249,7 +267,7 @@ def profile_cmd(action: str = typer.Argument(..., help="list | save | apply | de
                 console.print(f"  {'enable ' if want else 'disable'} {it.name}")
             if not dry_run and not yes and not out.confirm(f"Apply '{name}' ({len(plan)} change(s))?"):
                 return
-            if _print_results(apply_profile(store, b, items, name, dry_run=dry_run)):
+            if _print_results(ops.apply_profile(store, b, items, name, dry_run=dry_run)):
                 raise typer.Exit(1)
         else:
             console.print("[red]action must be list, save, apply or delete[/red]")
@@ -264,14 +282,20 @@ def _secs(v) -> str:
 
 @app.command("boots")
 def boots_cmd(limit: int = typer.Option(15, "--limit"),
+              diff: bool = typer.Option(False, "--diff", help="Compare latest boot against fastest recent baseline"),
               as_json: bool = typer.Option(False, "--json", help="Machine-readable output")):
     """Recorded boot times, newest first, and how many startup apps were on for each."""
+    bootperf, st, _ops_m, Store = _ops()
     store = Store()
     try:
-        bootperf.ingest_windows(store, WinBackend(), force=True)
+        bootperf.ingest_windows(store, st.WinBackend(), force=True)
+        raw_boots = store.boots(max(limit, 20))
         data = bootperf.summary(store, limit=limit)
+        boot_diff = bootperf.diff_boots(raw_boots) if diff else None
     finally:
         store.close()
+    if diff:
+        data["diff"] = boot_diff
     if as_json:
         print(json.dumps(data, indent=2))
         return
@@ -290,11 +314,23 @@ def boots_cmd(limit: int = typer.Option(15, "--limit"),
     rec, old = data["recent"], data["older"]
     if rec["n"] and old["n"]:
         console.print(f"Median of last {rec['n']}: {rec['median']:g}s; the {old['n']} before that: {old['median']:g}s.")
+    if diff:
+        if not boot_diff:
+            console.print("[dim]Need at least 2 measured boots to compute a diff.[/dim]")
+        else:
+            sign = "+" if boot_diff["delta_s"] > 0 else ""
+            console.print(f"[bold]Boot diff:[/bold] latest {boot_diff['latest_s']}s vs fastest recent "
+                          f"{boot_diff['fastest_s']}s ({sign}{boot_diff['delta_s']}s)")
+            if boot_diff["added"]:
+                console.print(f"  [yellow]Added since fastest boot:[/yellow] {', '.join(boot_diff['added'][:10])}")
+            if boot_diff["removed"]:
+                console.print(f"  [green]Removed since fastest boot:[/green] {', '.join(boot_diff['removed'][:10])}")
 
 
 @app.command("effect")
 def effect_cmd(as_json: bool = typer.Option(False, "--json", help="Machine-readable output")):
     """Did turning things off make boots faster? Compares boots before and after each change."""
+    bootperf, _st, _ops_m, Store = _ops()
     store = Store()
     try:
         _, items = _load(store, fast=True)
@@ -320,7 +356,8 @@ def effect_cmd(as_json: bool = typer.Option(False, "--json", help="Machine-reada
 def probe_cmd(action: str = typer.Argument("run", help="run | install | remove | status"),
               quiet: bool = typer.Option(False, "--quiet", help="No output (for the logon task)")):
     """Time how long this PC takes to settle after sign-in. `install` makes that happen at every sign-in."""
-    b = WinBackend()
+    bootperf, st, _ops_m, Store = _ops()
+    b = st.WinBackend()
     if action in ("install", "remove", "status"):
         try:
             console.print(bootperf.probe_task(b, action))

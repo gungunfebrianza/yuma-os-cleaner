@@ -10,8 +10,9 @@ import time
 from dataclasses import dataclass, field
 
 from yuma.audit import AuditLogger
-from yuma.cleaner import CleanPlan, clean_target, _remove_one
-from yuma.owners import shared_index
+from yuma.cleaner import CleanPlan, clean_target, _remove_one, check_sandbox, disk_size, is_reparse_point
+from yuma.owners import dir_prefixes, open_file_index, shared_index
+from yuma.platforms import IS_LINUX
 from yuma.policy import Policy
 from yuma.procs import ProcInfo, held_key
 from yuma.quarantine import Quarantine, purge
@@ -82,26 +83,31 @@ def _apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_
         is_dir = statmod.S_ISDIR(st.st_mode)
         mode = "suggest" if only_suggest and rule.level() >= 2 else rule.mode
 
+        # Check held BEFORE walking the folder to avoid wasted I/O on active directories.
+        holders = held.get(held_key(path))
+        if holders:
+            report.proposals.append(Proposal(
+                name, path, mode, 0, 0, age, status="held",
+                detail="in use by live process: " + ", ".join(f"{p.name}({p.pid})" for p in holders[:3]),
+            ))
+            continue
+
         # size what is eligible once and reuse the collected plan if we execute (no double walk)
         plan: CleanPlan | None = None
         if is_dir:
             plan = CleanPlan()
-            pre = clean_target(Target("policy", [path], "", literal=True), min_age_days=age, dry_run=True,
-                               walk_threads=4, collect_plan=plan)
+            pre = clean_target(Target("policy", [path], "", literal=True, own_only=IS_LINUX),
+                               min_age_days=age, dry_run=True, walk_threads=4, collect_plan=plan)
             files, size = pre.deleted, pre.bytes_freed
         else:
-            files, size = (1, st.st_size) if _eligible_file(path, st, age, now) else (0, 0)
+            sz = disk_size(path, st)
+            files, size = (1, sz) if _eligible_file(path, st, age, now) else (0, 0)
         if files == 0:
             continue
 
         prop = Proposal(name, path, mode, files, size, age)
         report.proposals.append(prop)
 
-        holders = held.get(held_key(path))
-        if holders:
-            prop.status, prop.detail = "held", "in use by live process: " + ", ".join(
-                f"{p.name}({p.pid})" for p in holders[:3])
-            continue
         if mode in ("suggest", "observe"):
             continue
         if report.bytes_freed + size > cap:
@@ -118,7 +124,8 @@ def _apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_
                 q = Quarantine(quarantine_base)
                 report.quarantine_run = q.run_id
         if is_dir:
-            res = clean_target(Target("policy", [path], "", literal=True), min_age_days=age, dry_run=False,
+            res = clean_target(Target("policy", [path], "", literal=True, own_only=IS_LINUX),
+                               min_age_days=age, dry_run=False,
                                audit_logger=audit, quarantine=q if mode == "quarantine" else None,
                                walk_threads=4, plan=plan)
             freed, n = res.bytes_freed, res.deleted
@@ -128,15 +135,37 @@ def _apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_
             report.bytes_expected += res.bytes_expected
             report.locked_top = sorted(report.locked_top + res.locked_top, key=lambda x: -x["size"])[:20]
             try:
-                os.rmdir(path)  # only succeeds if now empty
+                lst = os.lstat(path)
+                if statmod.S_ISDIR(lst.st_mode) and not is_reparse_point(lst):
+                    os.rmdir(path)  # only succeeds if now empty and not swapped for a link
             except OSError:
                 pass
         else:
-            status, _p, sz, _d = _remove_one((path, st.st_size, not st.st_mode & statmod.S_IWRITE),
-                                             q if mode == "quarantine" else None, "policy")
+            check_sandbox(path)
+            parent = os.path.dirname(path)
+            try:
+                pst = os.lstat(parent)
+                parent_id = (pst.st_dev, pst.st_ino) if pst.st_ino else None
+            except OSError:
+                parent_id = None
+            in_use = open_file_index(prefixes=dir_prefixes([parent])) if IS_LINUX else None
+            item = (path, size, not st.st_mode & statmod.S_IWRITE, st.st_dev, st.st_ino, parent_id, st.st_ctime_ns)
+            status, _p, sz, detail = _remove_one(
+                item, q if mode == "quarantine" else None, "policy",
+                cutoff=now - age * 86400, in_use=in_use,
+            )
+            report.scanned += 1
+            report.bytes_expected += size
             freed, n = (sz, 1) if status == "ok" else (0, 0)
-            if status == "ok" and audit:
-                audit.log_delete("policy", path, sz)
+            if status == "locked":
+                report.locked += 1
+                report.locked_bytes += size
+                report.locked_top = sorted(
+                    report.locked_top + [{"path": path, "size": size, "reason": detail}],
+                    key=lambda x: -x["size"],
+                )[:20]
+            elif status == "ok" and audit:
+                audit.log_delete("policy", path, sz, quarantined=(mode == "quarantine"))
         report.bytes_freed += freed
         report.files += n
         prop.status = "done" if n else "locked-all"

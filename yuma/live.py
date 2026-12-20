@@ -11,10 +11,11 @@ import os
 import stat as statmod
 from dataclasses import dataclass, field
 
-from yuma.cleaner import is_reparse_point
+from yuma.cleaner import disk_size, is_reparse_point
 from yuma.owners import owners_map, owners_of, per_path_supported
 
 NEWEST_CHECKED = 32
+PARTS_MAX_KEYS = 2048  # cap fs.parts dict so flat folders with 50k files never bloat RAM
 
 
 @dataclass
@@ -26,20 +27,25 @@ class FolderStats:
     parts: dict[str, int] = field(default_factory=dict)  # sub-path `depth` levels down -> bytes
 
 
-def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED) -> FolderStats:
-    """One walk: size, file count, newest mtime, the newest files, and bytes per sub-path.
-    Junctions and symlinks are not followed, but their own mtime still counts as activity."""
+def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED,
+                 *, track_parts: bool = True) -> FolderStats:
+    """One walk: size (disk_size, hardlink-deduped), file count, newest mtime, the newest files,
+    and optionally bytes per sub-path. Junctions and symlinks are not followed, but their own mtime
+    still counts as activity."""
     fs = FolderStats()
     try:
-        fs.newest = os.lstat(root).st_mtime
+        rst = os.lstat(root)
+        fs.newest = rst.st_mtime
     except OSError:
         return fs
     heap: list[tuple[float, str]] = []
+    seen_inodes: set[tuple[int, int]] = set()
     # (folder, its path relative to root, the `parts` key of files directly inside it, or None when
     # the folder is shallower than `depth` and each file keys by its own relative path). The key is
     # worked out once per folder, not re-split for every file.
     stack: list[tuple[str, str, str | None]] = [(root, "", "(files)")]
     sep = os.sep
+    parts_overflow = False
     while stack:
         path, rel, key = stack.pop()
         try:
@@ -57,18 +63,39 @@ def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED) -
                     continue
                 if statmod.S_ISDIR(st.st_mode):
                     sub = rel + sep + entry.name if rel else entry.name
-                    levels = sub.count(sep) + 1
-                    sub_key = None if levels < depth else (sub if levels == depth else sep.join(sub.split(sep)[:depth]))
+                    if track_parts:
+                        levels = sub.count(sep) + 1
+                        sub_key = None if levels < depth else (sub if levels == depth else sep.join(sub.split(sep)[:depth]))
+                    else:
+                        sub_key = None
                     stack.append((entry.path, sub, sub_key))
                 elif statmod.S_ISREG(st.st_mode):
-                    fs.bytes += st.st_size
+                    sz = disk_size(entry.path, st)
+                    if st.st_nlink > 1 and st.st_ino:
+                        ik = (st.st_dev, st.st_ino)
+                        if ik in seen_inodes:
+                            sz = 0
+                        else:
+                            seen_inodes.add(ik)
+                    fs.bytes += sz
                     fs.files += 1
-                    k = key if key is not None else rel + sep + entry.name
-                    fs.parts[k] = fs.parts.get(k, 0) + st.st_size
+                    if track_parts:
+                        k = key if key is not None else rel + sep + entry.name
+                        if k in fs.parts:
+                            fs.parts[k] += sz
+                        elif len(fs.parts) < PARTS_MAX_KEYS:
+                            fs.parts[k] = sz
+                        else:
+                            parts_overflow = True
+                            fs.parts["(other)"] = fs.parts.get("(other)", 0) + sz
                     if len(heap) < keep_newest:
                         heapq.heappush(heap, (st.st_mtime, entry.path))
                     elif st.st_mtime > heap[0][0]:
                         heapq.heapreplace(heap, (st.st_mtime, entry.path))
+    if parts_overflow and len(fs.parts) > PARTS_MAX_KEYS:
+        # keep top entries + "(other)"
+        top = sorted(fs.parts.items(), key=lambda kv: -kv[1])[:PARTS_MAX_KEYS]
+        fs.parts = dict(top)
     fs.newest_files = [p for _m, p in sorted(heap, reverse=True)]
     return fs
 
@@ -93,6 +120,21 @@ def _norm(p: str) -> str:
     return os.path.normcase(os.path.normpath(p))
 
 
+def _arg_paths(cmdline: list[str] | None) -> list[str]:
+    """Extract normalized path candidates from argv, including --flag=/path/to/x forms."""
+    out: list[str] = []
+    for a in (cmdline or [])[1:]:
+        if not a or ("\\" not in a and "/" not in a):
+            continue
+        if a.startswith("-") and "=" in a:
+            val = a.split("=", 1)[1].strip("\"'")
+            if val and ("\\" in val or "/" in val):
+                out.append(_norm(val))
+                continue
+        out.append(_norm(a.strip("\"'")))
+    return out
+
+
 def processes(base: list | None = None) -> list[Proc]:
     """Every process with its working directory and arguments, as far as they can be read.
     base: a procs.list_procs() result from the same moment; its names and arguments are reused
@@ -105,12 +147,14 @@ def processes(base: list | None = None) -> list[Proc]:
         for p in base:
             if p.pid == me:
                 continue
+            cwd = ""
             try:
-                cwd = psutil.Process(p.pid).cwd()
+                ps = psutil.Process(p.pid)
+                if not p.create_time or abs(ps.create_time() - p.create_time) < 0.5:
+                    cwd = ps.cwd()
             except (psutil.Error, OSError):
                 cwd = ""
-            args = [_norm(a) for a in (p.cmdline or [])[1:] if a and ("\\" in a or "/" in a)]
-            out.append(Proc(p.pid, p.name or "?", _norm(cwd), args))
+            out.append(Proc(p.pid, p.name or "?", _norm(cwd), _arg_paths(p.cmdline)))
         return out
     for p in psutil.process_iter(["pid", "name", "cmdline"]):
         if p.info["pid"] == me:
@@ -119,8 +163,7 @@ def processes(base: list | None = None) -> list[Proc]:
             cwd = p.cwd()
         except (psutil.Error, OSError):
             cwd = ""
-        args = [_norm(a) for a in (p.info["cmdline"] or [])[1:] if a and ("\\" in a or "/" in a)]
-        out.append(Proc(p.info["pid"], p.info["name"] or "?", _norm(cwd), args))
+        out.append(Proc(p.info["pid"], p.info["name"] or "?", _norm(cwd), _arg_paths(p.info["cmdline"])))
     return out
 
 
@@ -176,7 +219,7 @@ def users_many(items: list[tuple[str, list[str]]], procs: list[Proc] | None) -> 
             for f in files:
                 owner_of_file.setdefault(f, []).append(i)
         if owner_of_file:
-            for path, owners in owners_map(list(owner_of_file)).items():
+            for path, owners in owners_map(list(owner_of_file), fail_closed=True).items():
                 for i in owner_of_file.get(path, ()):
                     found[i].update((pid, name) for pid, name in owners if pid != me)
         return [[f"{name}({pid})" for pid, name in sorted(d.items())] for d in found]
@@ -185,7 +228,7 @@ def users_many(items: list[tuple[str, list[str]]], procs: list[Proc] | None) -> 
         files = [f for i in idx for f in items[i][1]]
         if not files:
             return
-        owners = [(pid, name) for pid, name in owners_of(files) if pid != me]
+        owners = [(pid, name) for pid, name in (owners_of(files, fail_closed=True) if owners_of is _real_owners_of else owners_of(files)) if pid != me]
         if not owners:
             return
         if len(idx) == 1:

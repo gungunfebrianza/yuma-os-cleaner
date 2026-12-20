@@ -21,17 +21,27 @@ from yuma.devcache import SIZE_TTL_S, DevCache, clear, survey
 from yuma.forecast import clean_worth_it
 from yuma.health import Health, compute_health
 from yuma.hibernate import HiberStatus
+from yuma.live import processes
+from yuma.notify import toast_many
+from yuma.owners import shared_index
 from yuma.paths import temp_roots
+from yuma.platforms import io_threads
 from yuma.policy import Policy, is_paused
-from yuma.procs import Orphan, find_orphans, group_cpu, held_entries, kill_group, list_procs
+from yuma.procs import Orphan, find_orphans, group_cpu, groups_cpu, held_entries, kill_group, list_procs
+
+_ORIG_GROUP_CPU = group_cpu
 from yuma.quarantine import Quarantine, purge
 from yuma.runlog import record_clean
 from yuma.sandbox import sweep_stale
-from yuma.live import processes
-from yuma.owners import shared_index
 from yuma.scratch import find_sessions, mark_live, remove_emptied, scratch_root, split, target_for
 from yuma.snapshot import Snapshot, take_snapshot
 from yuma.store import Store
+
+_DND_BUILD_PROCS = frozenset({
+    "cargo", "cargo.exe", "rustc", "rustc.exe", "cc1", "cc1plus", "gcc", "g++", "clang", "clang++",
+    "cl.exe", "link.exe", "msbuild.exe", "ninja", "ninja.exe", "make", "cmake", "pytest",
+    "npm", "pnpm", "yarn", "pip", "uv", "docker", "podman", "mvn", "gradle",
+})
 
 
 def _tick_delta_ms(now_tick: int, last_tick: int) -> int:
@@ -86,21 +96,45 @@ def _run_quiet(args: list[str], timeout: float = 5) -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
+_LINUX_IDLE_TOOL: str | None = None  # "gdbus" | "xprintidle" | "none" (cached per process)
+
+
 def linux_idle_seconds() -> float:
     """GNOME (X11 or Wayland) through Mutter's IdleMonitor, else xprintidle on X11. 0 when there
     is no desktop session to ask (a server, or a timer started before login): never idle, so
     automatic cleaning waits for a manual, logon or emergency trigger."""
-    out = _run_quiet(["gdbus", "call", "--session", "--dest", "org.gnome.Mutter.IdleMonitor",
-                      "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
-                      "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"])
-    ms = parse_gdbus_uint(out) if out else None
-    if ms is None:
+    global _LINUX_IDLE_TOOL
+    if _LINUX_IDLE_TOOL == "none":
+        return 0.0
+    if _LINUX_IDLE_TOOL in (None, "gdbus"):
+        out = _run_quiet(["gdbus", "call", "--session", "--dest", "org.gnome.Mutter.IdleMonitor",
+                          "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
+                          "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"])
+        ms = parse_gdbus_uint(out) if out else None
+        if ms is not None:
+            _LINUX_IDLE_TOOL = "gdbus"
+            return ms / 1000.0
+    if _LINUX_IDLE_TOOL in (None, "xprintidle"):
         out = _run_quiet(["xprintidle"])
         try:
             ms = int(out.strip()) if out else None
         except ValueError:
             ms = None
-    return ms / 1000.0 if ms is not None else 0.0
+        if ms is not None:
+            _LINUX_IDLE_TOOL = "xprintidle"
+            return ms / 1000.0
+    if _LINUX_IDLE_TOOL is None:
+        _LINUX_IDLE_TOOL = "none"
+    return 0.0
+
+
+def _active_build_proc(procs: list) -> str | None:
+    """Return the name of an active heavy build/install process for Do-Not-Disturb deferral."""
+    for p in procs or ():
+        n = (getattr(p, "name", "") or "").lower()
+        if n in _DND_BUILD_PROCS:
+            return p.name
+    return None
 
 
 @dataclass
@@ -120,22 +154,22 @@ class TickReport:
 def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str], _caches, *, act_ok: bool,
                   emergency: bool, dry_run: bool, now: float, audit: AuditLogger | None, quarantine_base,
                   say: Callable[[str, str], None], spent: int, sessions: list | None = None,
-                  procs: list | None = None, **_kw) -> None:
+                  procs: list | None = None, live_procs_fn=None, **_kw) -> int:
     """Idle Claude Code sessions. Same gates as the temp clean (trigger, PAUSE, min gain), the
     per-run cap is shared with it, and the oldest sessions go first."""
     if policy.scratch_mode == "observe":
-        return
+        return 0
     root = scratch_root(roots)
     if root is None:
-        return
+        return 0
     hours = policy.scratch_emergency_idle_hours if emergency else policy.scratch_age_days * 24
     if sessions is None:  # the full snapshot of this tick already measured them: reuse, do not walk again
         sessions = find_sessions(root)
-    mark_live(sessions, processes(procs))  # reuses this tick's process list, reads only working dirs
+    mark_live(sessions, live_procs_fn() if live_procs_fn else processes(procs))
     idle, _active = split(sessions, 0, now, min_idle_hours=hours)
     total = sum(s.bytes for s in idle)
     if not idle or (total < policy.min_gain_mb * 1024**2 and not emergency and rep.trigger != "manual"):
-        return
+        return 0
     msg = f"Claude Code scratch: {len(idle)} session(s) idle {hours:g}h+, {total // 1024**2} MB"
     mode = policy.scratch_mode
     if mode == "suggest" or not act_ok or dry_run:
@@ -146,7 +180,7 @@ def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str
                                                        policy.alert_cooldown_hours * 3600, now):
             store.add_event("suggest", msg, key="claude-scratch", ts=now)
             say("yuma: suggestion", msg + " (run `yuma scratch --execute`)")
-        return
+        return 0
 
     cap = int(policy.max_gb_per_run * 1024**3) - spent
     chosen, used = [], 0
@@ -157,27 +191,49 @@ def _scratch_step(policy: Policy, store: Store, rep: TickReport, roots: list[str
         used += s.bytes
     if not chosen:
         rep.skipped.append(f"scratch: would exceed {policy.max_gb_per_run:g} GB per-run cap")
-        return
+        return 0
     q = None
     if mode == "quarantine":
-        purge(policy.keep_days, quarantine_base)
+        max_q = int(policy.quarantine_max_gb * 1024**3) if policy.quarantine_max_gb > 0 else None
+        purge(policy.keep_days, quarantine_base, max_total_bytes=max_q)
         q = Quarantine(quarantine_base)
-    res = clean_target(target_for(chosen), min_age_days=hours / 24, dry_run=False,
-                       audit_logger=audit if audit is not None else AuditLogger(), quarantine=q, walk_threads=4)
+    with (AuditLogger() if audit is None else _NoClose(audit)) as a_log:
+        res = clean_target(target_for(chosen), min_age_days=hours / 24, dry_run=False,
+                           audit_logger=a_log, quarantine=q, walk_threads=4)
     removed = remove_emptied(chosen)
-    record_clean(store, res, workers=8, source="watch", dry_run=False, quarantine_run=q.run_id if q else None, ts=now)
+    record_clean(store, res, workers=io_threads(8), source="watch", dry_run=False,
+                 quarantine_run=q.run_id if q else None, ts=now)
     done = f"{mode} Claude Code scratch: {removed} session(s), {res.deleted} files, {res.bytes_freed // 1024**2} MB"
     store.add_event("action", done, key="claude-scratch", ts=now,
                     data={"sessions": removed, "files": res.deleted, "bytes": res.bytes_freed,
                           "quarantine_run": q.run_id if q else None})
+    if q is not None and res.deleted:
+        store.record_action("quarantine", done, target=q.run_id, reversible=True,
+                            undo_data={"run_id": q.run_id}, bytes_quarantined=res.bytes_freed, ts=now)
+    elif res.bytes_freed:
+        store.record_action("scratch", done, target="claude-scratch", bytes_freed=res.bytes_freed, ts=now)
     rep.extras.append(done)
     if res.bytes_freed:
         say("yuma: cleaned", done + (f". Undo: yuma restore {q.run_id}" if q else ""))
+    return res.bytes_freed
+
+
+class _NoClose:
+    """Context manager wrapper that yields an existing AuditLogger without closing/flushing early."""
+
+    def __init__(self, obj):
+        self._obj = obj
+
+    def __enter__(self):
+        return self._obj
+
+    def __exit__(self, *_exc):
+        return None
 
 
 def _caches_step(policy: Policy, store: Store, rep: TickReport, _roots, caches: list[DevCache] | None, *,
                  act_ok: bool, user_idle: bool, dry_run: bool, now: float, say: Callable[[str, str], None],
-                 **_kw) -> None:
+                 audit: AuditLogger | None = None, procs: list | None = None, **_kw) -> None:
     """Package-manager caches. Clearing waits for the user to be idle (or a manual/logon tick), even
     in an emergency, so it never pulls a cache from under a running install."""
     if caches is None or policy.caches_mode == "observe":
@@ -193,6 +249,11 @@ def _caches_step(policy: Policy, store: Store, rep: TickReport, _roots, caches: 
     parts = ", ".join(f"{s.cache.name} {s.bytes / 1024**3:.1f} GB" for s in sorted(found, key=lambda s: -s.bytes))
     msg = f"package caches: {total / 1024**3:.1f} GB ({parts})"
     can_clear = act_ok and (user_idle or rep.trigger in ("manual", "logon"))
+    if can_clear and policy.dnd_defer_processes and rep.trigger != "manual":
+        busy_build = _active_build_proc(procs)
+        if busy_build:
+            rep.skipped.append(f"caches: deferred while {busy_build} is running")
+            can_clear = False
     if policy.caches_mode == "suggest" or not can_clear or dry_run:
         rep.extras.append(f"{msg} [{'suggest' if policy.caches_mode == 'suggest' else 'dry-run' if dry_run else 'waiting'}]")
         if dry_run:
@@ -202,19 +263,21 @@ def _caches_step(policy: Policy, store: Store, rep: TickReport, _roots, caches: 
             say("yuma: suggestion", msg + " (run `yuma caches --execute`)")
         return
 
-    audit = AuditLogger()
-    freed, failed = 0, []
-    for s in found:
-        r = clear(s)
-        freed += r.freed
-        if r.freed:
-            audit.log_delete(f"cache_{r.name}", s.path, r.freed)
-        if not r.ok:
-            failed.append(f"{r.name}: {r.detail}")
-    audit.flush()
+    with (AuditLogger() if audit is None else _NoClose(audit)) as a_log:
+        freed, failed = 0, []
+        for s in found:
+            r = clear(s)
+            freed += r.freed
+            if r.freed:
+                a_log.log_delete(f"cache_{r.name}", s.path, r.freed)
+            if not r.ok:
+                failed.append(f"{r.name}: {r.detail}")
+        a_log.flush()
     done = f"cleared package caches: {freed // 1024**2} MB" + (f"; failed {'; '.join(failed)}" if failed else "")
     store.add_event("action", done, key="caches", ts=now,
                     data={"caches": [s.cache.name for s in found], "bytes": freed, "failed": failed})
+    if freed:
+        store.record_action("caches", done, target=",".join(s.cache.name for s in found), bytes_freed=freed, ts=now)
     rep.extras.append(done)
     say("yuma: cleaned", done)
 
@@ -244,9 +307,12 @@ def _hibernate_step(policy: Policy, store: Store, rep: TickReport, _roots, _cach
 
 
 def _reclaimable(policy: Policy, snap: Snapshot) -> int:
-    """Upper bound of what quarantine/delete rules could free, from snapshot bytes."""
+    """Upper bound of what quarantine/delete rules could free, from snapshot bytes.
+    Excludes claude:* session families (handled separately by scratch_mode)."""
     total = 0
     for fam in snap.families.values():
+        if fam.family.startswith("claude:"):
+            continue
         rule = policy.rule_for(fam.sample or fam.family)
         if rule and rule.level() >= 2:
             total += fam.bytes
@@ -257,13 +323,20 @@ WATCH_LOG_MAX = 1024**2  # watch.log (the service's stdout, appended by systemd/
 
 
 def rotate_log(path, max_bytes: int = WATCH_LOG_MAX) -> bool:
-    """Moves path to path.1 (replacing the previous one) once it is larger than max_bytes. The
-    service manager opens the log afresh for every run, so the next run starts a new file."""
+    """Moves path to path.1 (replacing the previous one) once it is larger than max_bytes. Falls
+    back to copy-truncate on Windows if another handle still holds the log file open."""
     try:
         if os.path.getsize(path) <= max_bytes:
             return False
-        os.replace(path, f"{path}.1")
-        return True
+        try:
+            os.replace(path, f"{path}.1")
+            return True
+        except PermissionError:
+            import shutil
+            shutil.copyfile(path, f"{path}.1")
+            with open(path, "r+b") as fh:
+                fh.truncate(0)
+            return True
     except OSError:
         return False
 
@@ -275,13 +348,161 @@ def tick(policy: Policy, store: Store, *, roots: list[str] | None = None, **kw) 
         return _tick(policy, store, roots=roots, **kw)
 
 
+def _stale_step(policy: Policy, store: Store, rep: TickReport, roots: list[str], _caches, *, act_ok: bool,
+                emergency: bool, dry_run: bool, now: float, audit: AuditLogger | None, quarantine_base,
+                say: Callable[[str, str], None], spent: int, live_procs_fn=None, **_kw) -> int:
+    """Stale top-level temp folders driven by [stale] in policy.toml. Returns bytes acted on."""
+    if policy.stale_mode == "observe":
+        return 0
+    from yuma import stale as stl
+    from yuma.cli import _load_excludes
+
+    folders = stl.find_folders(roots, _load_excludes(None))
+    lprocs = live_procs_fn() if live_procs_fn else processes()
+    stale_f, _busy = stl.split(folders, policy.stale_idle_hours, lprocs, now=now)
+    total = sum(f.bytes for f in stale_f)
+    if not stale_f or (total < policy.min_gain_mb * 1024**2 and not emergency and rep.trigger != "manual"):
+        return 0
+    msg = f"stale temp: {len(stale_f)} folder(s) idle {policy.stale_idle_hours:g}h+, {total // 1024**2} MB"
+    mode = policy.stale_mode
+    if mode == "suggest" or not act_ok or dry_run:
+        rep.extras.append(f"{msg} [{'suggest' if mode == 'suggest' else 'dry-run' if dry_run else 'waiting'}]")
+        if dry_run:
+            store.add_event("proposal", f"{mode} {msg}", key="stale-temp", dry_run=True, ts=now)
+        elif mode == "suggest" and not store.recently("suggest", "stale-temp",
+                                                       policy.alert_cooldown_hours * 3600, now):
+            store.add_event("suggest", msg, key="stale-temp", ts=now)
+            say("yuma: suggestion", msg + " (run `yuma stale --execute`)")
+        return 0
+    cap = max(0, int(policy.max_gb_per_run * 1024**3) - spent)
+    chosen, used = [], 0
+    for f in sorted(stale_f, key=lambda x: x.newest):
+        if used + f.bytes > cap:
+            break
+        chosen.append(f)
+        used += f.bytes
+    if not chosen:
+        rep.skipped.append(f"stale: would exceed {policy.max_gb_per_run:g} GB per-run cap")
+        return 0
+    q = None
+    if mode == "quarantine":
+        max_q = int(policy.quarantine_max_gb * 1024**3) if policy.quarantine_max_gb > 0 else None
+        purge(policy.keep_days, quarantine_base, max_total_bytes=max_q)
+        q = Quarantine(quarantine_base)
+    with (AuditLogger() if audit is None else _NoClose(audit)) as a_log:
+        res = clean_target(stl.target_for(chosen), min_age_days=policy.stale_idle_hours / 24, dry_run=False,
+                           audit_logger=a_log, quarantine=q, walk_threads=4)
+    removed = stl.remove_emptied(chosen)
+    record_clean(store, res, workers=io_threads(8), source="watch", dry_run=False,
+                 quarantine_run=q.run_id if q else None, ts=now)
+    done = f"{mode} stale temp: {removed} folder(s), {res.deleted} files, {res.bytes_freed // 1024**2} MB"
+    store.add_event("action", done, key="stale-temp", ts=now,
+                    data={"folders": removed, "files": res.deleted, "bytes": res.bytes_freed,
+                          "quarantine_run": q.run_id if q else None})
+    if q is not None and res.deleted:
+        store.record_action("quarantine", done, target=q.run_id, reversible=True,
+                            undo_data={"run_id": q.run_id}, bytes_quarantined=res.bytes_freed, ts=now)
+    elif res.bytes_freed:
+        store.record_action("stale", done, target="stale-temp", bytes_freed=res.bytes_freed, ts=now)
+    rep.extras.append(done)
+    if res.bytes_freed:
+        say("yuma: cleaned", done + (f". Undo: yuma restore {q.run_id}" if q else ""))
+    return res.bytes_freed
+
+
+def _builds_step(policy: Policy, store: Store, rep: TickReport, roots: list[str], _caches, *, act_ok: bool,
+                 emergency: bool, dry_run: bool, now: float, audit: AuditLogger | None, quarantine_base,
+                 say: Callable[[str, str], None], spent: int, live_procs_fn=None, **_kw) -> int:
+    """Rebuildable build caches driven by [builds] in policy.toml. Returns bytes acted on."""
+    if policy.builds_mode == "observe":
+        return 0
+    from yuma import builds as bld
+    from yuma.diskcli import remove_builds
+
+    scan_roots = list(roots) + list(policy.builds_paths)
+    found = bld.find_builds(scan_roots) + bld.find_task_outputs(roots)
+    lprocs = live_procs_fn() if live_procs_fn else processes()
+    ok, _busy = bld.split(found, policy.builds_idle_minutes, lprocs, now=now)
+    ok, _spared = bld.filter_builds(ok, max_cost=policy.builds_max_cost)
+    total = sum(b.bytes for b in ok)
+    if not ok or (total < policy.min_gain_mb * 1024**2 and not emergency and rep.trigger != "manual"):
+        return 0
+    msg = f"build caches: {len(ok)} item(s) idle {policy.builds_idle_minutes:g}m+, {total // 1024**2} MB"
+    mode = policy.builds_mode
+    if mode == "suggest" or not act_ok or dry_run:
+        rep.extras.append(f"{msg} [{'suggest' if mode == 'suggest' else 'dry-run' if dry_run else 'waiting'}]")
+        if dry_run:
+            store.add_event("proposal", f"{mode} {msg}", key="builds", dry_run=True, ts=now)
+        elif mode == "suggest" and not store.recently("suggest", "builds",
+                                                       policy.alert_cooldown_hours * 3600, now):
+            store.add_event("suggest", msg, key="builds", ts=now)
+            say("yuma: suggestion", msg + " (run `yuma builds --execute`)")
+        return 0
+    cap = max(0, int(policy.max_gb_per_run * 1024**3) - spent)
+    chosen, used = [], 0
+    for b in sorted(ok, key=lambda x: x.newest):
+        if used + b.bytes > cap:
+            break
+        chosen.append(b)
+        used += b.bytes
+    if not chosen:
+        rep.skipped.append(f"builds: would exceed {policy.max_gb_per_run:g} GB per-run cap")
+        return 0
+    q = None
+    if mode == "quarantine":
+        max_q = int(policy.quarantine_max_gb * 1024**3) if policy.quarantine_max_gb > 0 else None
+        purge(policy.keep_days, quarantine_base, max_total_bytes=max_q)
+        q = Quarantine(quarantine_base)
+    with (AuditLogger() if audit is None else _NoClose(audit)) as a_log:
+        freed, _locked = remove_builds(chosen, a_log, policy.builds_idle_minutes, quarantine=q)
+    done = f"{mode} build caches: {len(chosen)} item(s), {freed // 1024**2} MB"
+    store.add_event("action", done, key="builds", ts=now,
+                    data={"items": len(chosen), "bytes": freed, "quarantine_run": q.run_id if q else None})
+    if q is not None and freed:
+        store.record_action("quarantine", done, target=q.run_id, reversible=True,
+                            undo_data={"run_id": q.run_id}, bytes_quarantined=freed, ts=now)
+    elif freed:
+        store.record_action("builds", done, target="builds", bytes_freed=freed, ts=now)
+    rep.extras.append(done)
+    if freed:
+        say("yuma: cleaned", done + (f". Undo: yuma restore {q.run_id}" if q else ""))
+    return freed
+
+
+def _sample_memory_for_watch(store: Store, now: float, *, record: bool = True) -> dict | None:
+    """Lightweight memory sample during watch ticks so `health` includes all 7 pillars and
+    `yuma report`'s RAM-by-hour section populates even when `yuma serve` is not running."""
+    import psutil
+    from yuma.memory import group_procs, sample_processes, sample_system
+
+    try:
+        sys_mem = sample_system()
+        procs = sample_processes()
+    except (OSError, psutil.Error):
+        return None
+    groups = group_procs(procs)
+    commit_pct = (sys_mem.commit_total / sys_mem.commit_limit * 100.0) if sys_mem.commit_limit else None
+    if record:
+        top_map = {g.name: g.rss for g in groups[:20]}
+        store.mem_hourly_add(now, sys_mem.percent, sys_mem.used, commit_pct, top_map)
+    return {
+        "percent": sys_mem.percent,
+        "commit_total": sys_mem.commit_total,
+        "commit_limit": sys_mem.commit_limit,
+        "commit_pct": commit_pct,
+        "leaks": [],
+        "spikes": [],
+    }
+
+
 def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: float | None = None,
          dry_run: bool = False, force: bool = False, logon: bool = False,
          notify: Callable[[str, str], object] | None = None, idle_fn: Callable[[], float] = idle_seconds,
          procs_fn=list_procs, audit: AuditLogger | None = None, quarantine_base=None,
          startup_fn: Callable[[Store], list] | None = None,
          caches: list[DevCache] | None = None,
-         hiber_fn: Callable[[], HiberStatus] | None = None) -> TickReport:
+         hiber_fn: Callable[[], HiberStatus] | None = None,
+         sample_mem: bool = False) -> TickReport:
     """startup_fn(store) returns the current startup items; None skips startup checks (the default).
     caches: package-manager caches to watch; None skips them (the default).
     hiber_fn() returns the hibernation status; None skips the hiberfil.sys suggestion (the default)."""
@@ -298,9 +519,11 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
     store.add_snapshot(snap)
     rep = TickReport(snapshot=snap)
 
+    queued_toasts: list[tuple[str, str]] = []
+
     def say(title: str, body: str) -> None:
         if notify and not dry_run:
-            notify(title, body)
+            queued_toasts.append((title, body))
 
     # 2. alerts, with cooldown so one leak is not announced every 15 minutes
     new_alerts: list[Alert] = []
@@ -312,16 +535,34 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
         new_alerts.append(a)
         alert_events.append({"kind": "alert", "message": a.message, "key": a.key, "family": a.family,
                              "dry_run": dry_run, "data": {"kind": a.kind, "severity": a.severity}, "ts": now})
+    # Also check system drive low disk if TEMP was relocated to another volume
+    if sys.platform == "win32" and roots:
+        import shutil
+        sys_drive = os.environ.get("SystemDrive", "C:") + "\\"
+        if os.path.normcase(os.path.splitdrive(roots[0])[0] + "\\") != os.path.normcase(sys_drive):
+            try:
+                du = shutil.disk_usage(sys_drive)
+                if du.total and du.free < policy.low_disk_gb * 1024**3 and not store.recently(
+                        "alert", "low-disk-system", policy.alert_cooldown_hours * 3600, now):
+                    a = Alert("low-disk-system", "low-disk",
+                              f"only {du.free / 1024**3:.1f} GB free on system drive {sys_drive}", severity="crit")
+                    rep.alerts.append(a)
+                    new_alerts.append(a)
+                    alert_events.append({"kind": "alert", "message": a.message, "key": a.key, "family": None,
+                                         "dry_run": dry_run, "data": {"kind": a.kind, "severity": a.severity}, "ts": now})
+            except OSError:
+                pass
     store.add_events(alert_events)
     if len(new_alerts) == 1:
         say("yuma: " + new_alerts[0].kind, new_alerts[0].message)
     elif len(new_alerts) > 1:
         say(f"yuma: {len(new_alerts)} alerts", " | ".join(a.message for a in new_alerts))
 
-    # 3. orphan processes holding temp dirs
+    # 3. orphan processes holding temp dirs (batch CPU sampling in one window)
     procs = procs_fn()
     rep.orphans = find_orphans(procs, roots, now, policy.reap_grace_minutes * 60,
                                reparented=policy.reap_reparented)
+    to_sample: list[tuple[Orphan, str]] = []
     for o in rep.orphans:
         rule = policy.rule_for(o.name)
         if rule is None or rule.reap == "off":
@@ -336,14 +577,28 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
                                 dry_run=dry_run, ts=now)
                 say("yuma: orphan processes", desc + " (run `yuma reap --execute`)")
             continue
-        o.cpu_percent = group_cpu(o.procs)
-        if o.cpu_percent > policy.reap_max_cpu_percent:
-            rep.skipped.append(f"{o.name}: busy ({o.cpu_percent:.0f}% CPU), not reaped")
-            continue
-        kill_group(o.procs)
-        rep.reaped.append(o.name)
-        store.add_event("reap", desc, key=o.entry_path, family=o.name, ts=now,
-                        data={"pids": [p.pid for p in o.procs]})
+        to_sample.append((o, desc))
+
+    reaped_pids: set[int] = set()
+    if to_sample:
+        if group_cpu is _ORIG_GROUP_CPU:
+            cpus = groups_cpu([o.procs for o, _ in to_sample])
+        else:
+            cpus = [group_cpu(o.procs) for o, _ in to_sample]
+        for (o, desc), cpu in zip(to_sample, cpus):
+            o.cpu_percent = cpu
+            if o.cpu_percent > policy.reap_max_cpu_percent:
+                rep.skipped.append(f"{o.name}: busy ({o.cpu_percent:.0f}% CPU), not reaped")
+                continue
+            killed = kill_group(o.procs)
+            if killed:
+                reaped_pids.update(p.pid for p in o.procs)
+            rep.reaped.append(o.name)
+            store.add_event("reap", desc, key=o.entry_path, family=o.name, ts=now,
+                            data={"pids": [p.pid for p in o.procs], "killed": killed})
+    if reaped_pids:
+        # Remove reaped PIDs from `procs` so step 4 can clean their temp entries in this same tick.
+        procs = [p for p in procs if p.pid not in reaped_pids]
 
     # 3b. startup entries: alert on new ones, feed the boot cost into the health score
     cost = None
@@ -355,16 +610,34 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
             cost = boot_cost(items)
             if policy.startup_alerts:
                 rep.new_startup = startup_alerts(store, detect_new(store, items, now, record=not dry_run), now,
-                                                 notify=notify, dry_run=dry_run)
+                                                 notify=say if notify else None, dry_run=dry_run)
             elif not dry_run:
                 detect_new(store, items, now)
         except Exception as e:  # noqa: BLE001 - a broken startup scan must not stop the cleaner
             rep.skipped.append(f"startup scan failed: {e}")
 
+    # 3c. lightweight memory sampling (when enabled, e.g. real watch ticks) for unified 7-pillar health
+    mem_view = _sample_memory_for_watch(store, now, record=not dry_run) if sample_mem else None
+    if mem_view and mem_view["percent"] >= policy.memory_alert_pct and not store.recently(
+            "alert", "mem-pressure", policy.alert_cooldown_hours * 3600, now):
+        mmsg = f"RAM at {mem_view['percent']:.0f}% (limit {policy.memory_alert_pct:g}%)"
+        rep.alerts.append(Alert("mem-pressure", "memory", mmsg, severity="warn"))
+        store.add_event("alert", mmsg, key="mem-pressure", dry_run=dry_run, ts=now,
+                        data={"kind": "memory", "percent": mem_view["percent"]})
+        say("yuma: memory", mmsg)
+    if (mem_view and mem_view.get("commit_pct") is not None
+            and mem_view["commit_pct"] >= policy.memory_commit_alert_pct
+            and not store.recently("alert", "mem-commit", policy.alert_cooldown_hours * 3600, now)):
+        cmsg = f"Commit charge at {mem_view['commit_pct']:.0f}% (limit {policy.memory_commit_alert_pct:g}%)"
+        rep.alerts.append(Alert("mem-commit", "memory", cmsg, severity="crit"))
+        store.add_event("alert", cmsg, key="mem-commit", dry_run=dry_run, ts=now,
+                        data={"kind": "memory", "commit_pct": mem_view["commit_pct"]})
+        say("yuma: memory", cmsg)
+
     # health score: one number, alert when it drops under the policy floor
     rep.health = compute_health(policy, store.snapshots(since=now - 3 * 86400, totals_only=True),
                                 len(rep.orphans), store.runs(since=now - 14 * 86400), now,
-                                startup=cost)
+                                startup=cost, memory=mem_view)
     if rep.health.score < policy.health_min_score and \
             not store.recently("alert", "health", policy.alert_cooldown_hours * 3600, now):
         worst = max(rep.health.parts, key=lambda p: p.penalty)
@@ -391,21 +664,30 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
 
     held = held_entries(procs, roots)
     t_clean = time.monotonic()
-    rep.actions = apply_policy(
-        policy, roots, store, dry_run=dry_run or not act_ok, held=held,
-        audit=audit if audit is not None else (AuditLogger() if act_ok and not dry_run else None),
-        quarantine_base=quarantine_base, age_override_days=policy.emergency_age_days if emergency else None,
-        only_suggest=not act_ok, record=dry_run or act_ok, now=now)
+    with (AuditLogger() if (audit is None and act_ok and not dry_run) else _NoClose(audit)) as a_log:
+        rep.actions = apply_policy(
+            policy, roots, store, dry_run=dry_run or not act_ok, held=held,
+            audit=a_log,
+            quarantine_base=quarantine_base, age_override_days=policy.emergency_age_days if emergency else None,
+            only_suggest=not act_ok, record=dry_run or act_ok, now=now)
     if act_ok and not dry_run and rep.actions.acted:
         a = rep.actions
         store.add_run(ts=now, source="watch", target="policy", dry_run=False,
-                      duration_s=time.monotonic() - t_clean, workers=4, scanned=a.scanned, files=a.files,
+                      duration_s=time.monotonic() - t_clean, workers=io_threads(4), scanned=a.scanned, files=a.files,
                       bytes_freed=a.bytes_freed, bytes_expected=a.bytes_expected, locked=a.locked,
                       locked_bytes=a.locked_bytes, errors=0, quarantine_run=a.quarantine_run,
                       locked_top=a.locked_top)
+        if a.quarantine_run:
+            store.record_action("quarantine", f"watch policy quarantined {a.files} files", target=a.quarantine_run,
+                                reversible=True, undo_data={"run_id": a.quarantine_run},
+                                bytes_quarantined=a.bytes_freed, ts=now)
+        elif a.bytes_freed:
+            store.record_action("clean", f"watch policy deleted {a.files} files", target="policy",
+                                bytes_freed=a.bytes_freed, ts=now)
     for p in rep.actions.proposals:  # suggest-level rules: tell the user once per cooldown
         rule = policy.rule_for(p.name)
-        if rule and rule.mode == "suggest" and p.status == "proposed" and not dry_run and                 not store.recently("suggest", p.name, policy.alert_cooldown_hours * 3600, now):
+        if rule and rule.mode == "suggest" and p.status == "proposed" and not dry_run and not store.recently(
+                "suggest", p.name, policy.alert_cooldown_hours * 3600, now):
             msg = f"{p.name}: {p.files} files ({p.bytes // 1024**2} MB) older than {p.age_days:g}d could be cleaned"
             store.add_event("suggest", msg, key=p.name, family=p.name, ts=now)
             say("yuma: suggestion", msg)
@@ -415,14 +697,19 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
         undo_hint = f". Undo: yuma restore {qrun}" if qrun else ""
         say("yuma: cleaned", f"{rep.actions.bytes_freed // 1024**2} MB {verb} ({rep.trigger}){undo_hint}")
 
-    # 5. Claude Code scratch, package caches, hiberfil.sys: the first two walk folders, so full ticks only
+    # 5. Stale temp, Claude Code scratch, build caches, package caches, hiberfil.sys (full ticks only)
     if snap.full:
         spent = rep.actions.bytes_freed if rep.actions else 0
-        for step in (_scratch_step, _caches_step, _hibernate_step):
+        from yuma.inventory import ProcessSnapshot
+
+        psnap = ProcessSnapshot(ts=now, procs=procs)
+        for step in (_stale_step, _scratch_step, _builds_step, _caches_step, _hibernate_step):
             try:
-                step(policy, store, rep, roots, caches, act_ok=may_act, emergency=emergency, user_idle=idle,
-                     dry_run=dry_run, now=now, audit=audit, quarantine_base=quarantine_base, say=say, spent=spent,
-                     hiber_fn=hiber_fn, sessions=snap.sessions, procs=procs)
+                got = step(policy, store, rep, roots, caches, act_ok=may_act, emergency=emergency, user_idle=idle,
+                           dry_run=dry_run, now=now, audit=audit, quarantine_base=quarantine_base, say=say, spent=spent,
+                           hiber_fn=hiber_fn, sessions=snap.sessions, procs=procs, live_procs_fn=psnap.live_procs)
+                if isinstance(got, int) and got > 0:
+                    spent += got
             except Exception as e:  # noqa: BLE001 - one broken extra must not stop the tick
                 rep.skipped.append(f"{step.__name__.strip('_')} failed: {e}")
 
@@ -430,5 +717,11 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
         removed = sweep_stale()
         if removed:
             store.add_event("sweep", f"removed {len(removed)} stale sandbox dir(s)", ts=now)
-    store.prune()
+
+    # Flush queued notifications via toast_many (single PowerShell invocation on Windows!)
+    if queued_toasts and notify and not dry_run:
+        toast_many(queued_toasts, sender=notify)
+
+    # Daily coordinated prune instead of hammering SQLite every 15-minute tick
+    store.maybe_prune(keep_days=90, every_s=86400.0, now=now)
     return rep

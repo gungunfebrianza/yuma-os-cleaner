@@ -18,22 +18,28 @@ COVER_LIMIT = 32  # most prefixes a /proc scan is filtered by (each maps line is
 Owner = tuple[int, str]
 
 
-def owners_of(path: str | list[str]) -> list[Owner]:
+def owners_of(path: str | list[str], *, fail_closed: bool = False) -> list[Owner]:
     """(pid, app name) of processes that have `path` (or any of a list of paths) open. Empty when
-    none, or on any failure (best effort: a missing answer must never break a report)."""
+    none, or on any failure unless fail_closed=True (which returns a sentinel owner on OS error so
+    deletion paths do not falsely treat an unreadable check as unlocked)."""
     paths = [path] if isinstance(path, str) else list(path)
     if not paths:
         return []
     if IS_LINUX:
         found: dict[int, str] = {}
-        for owners in owners_map(paths).values():
+        for owners in owners_map(paths, fail_closed=fail_closed).values():
             found.update(owners)
         return sorted(found.items())
     if IS_MAC:
-        return _lsof(paths)
+        return _lsof(paths, fail_closed=fail_closed)
     if not IS_WINDOWS:
         return []
-    return restart_manager_owners(paths)
+    if not fail_closed:
+        return restart_manager_owners(paths)
+    try:
+        return restart_manager_owners(paths, strict=True)
+    except OSError:
+        return [(0, "unknown(rm-error)")]
 
 
 def per_path_supported() -> bool:
@@ -42,7 +48,7 @@ def per_path_supported() -> bool:
     return IS_LINUX or IS_MAC
 
 
-def owners_map(paths: list[str]) -> dict[str, list[Owner]]:
+def owners_map(paths: list[str], *, fail_closed: bool = False) -> dict[str, list[Owner]]:
     """path -> processes that hold it open, for the paths someone holds. One system query."""
     if not paths:
         return {}
@@ -59,8 +65,8 @@ def owners_map(paths: list[str]) -> dict[str, list[Owner]]:
                 out[p] = sorted(index[key])
         return out
     if IS_MAC:
-        return _lsof_map(paths)
-    owners = owners_of(paths)
+        return _lsof_map(paths, fail_closed=fail_closed)
+    owners = owners_of(paths, fail_closed=fail_closed)
     return {p: owners for p in paths} if owners else {}
 
 
@@ -318,35 +324,80 @@ def parse_lsof_names(text: str) -> dict[str, dict[int, str]]:
     return out
 
 
-def _run_lsof(fields: str, paths: list[str]) -> str:
+LSOF_BATCH_MAX_PATHS = 200
+LSOF_BATCH_MAX_BYTES = 64 * 1024  # stay well below macOS ARG_MAX (256 KB - 1 MB)
+
+
+def _chunk_paths(paths: list[str], max_paths: int = LSOF_BATCH_MAX_PATHS,
+                 max_bytes: int = LSOF_BATCH_MAX_BYTES) -> list[list[str]]:
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    cur_bytes = 0
+    for p in paths:
+        pb = len(p.encode("utf-8", errors="surrogateescape")) + 1
+        if cur and (len(cur) >= max_paths or cur_bytes + pb > max_bytes):
+            chunks.append(cur)
+            cur, cur_bytes = [], 0
+        cur.append(p)
+        cur_bytes += pb
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _run_lsof(fields: str, paths: list[str], *, strict: bool = False) -> str:
     try:
         # exit code 1 just means nobody has them open
         r = subprocess.run(["lsof", "-w", "-F", fields, "--", *paths], capture_output=True, text=True,
                            errors="replace", timeout=LSOF_TIMEOUT_S, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
+        if strict:
+            raise
         return ""
+    if r.returncode not in (0, 1) and strict:
+        raise OSError(f"lsof exited with code {r.returncode}")
     return r.stdout
 
 
-def _lsof(paths: list[str]) -> list[Owner]:
+def _lsof(paths: list[str], *, fail_closed: bool = False) -> list[Owner]:
     paths = [p for p in paths if os.path.lexists(p)]
     if not paths:
         return []
-    return parse_lsof(_run_lsof("pc", paths))
+    found: dict[int, str] = {}
+    for chunk in _chunk_paths(paths):
+        try:
+            text = _run_lsof("pc", chunk, strict=fail_closed)
+        except (OSError, subprocess.SubprocessError):
+            if fail_closed:
+                found[0] = "unknown(lsof-error)"
+            continue
+        for pid, cmd in parse_lsof(text):
+            found[pid] = cmd
+    return sorted(found.items())
 
 
-def _lsof_map(paths: list[str]) -> dict[str, list[Owner]]:
-    """One lsof run for every path. lsof reports resolved names (/private/var/... for /var/...),
-    so each input is matched by its own spelling and by its realpath."""
+def _lsof_map(paths: list[str], *, fail_closed: bool = False) -> dict[str, list[Owner]]:
+    """Chunked lsof runs for every path (prevents ARG_MAX / E2BIG on large batches).
+    lsof reports resolved names (/private/var/... for /var/...), so each input is matched by its
+    own spelling and by its realpath. When fail_closed=True, a failed chunk marks its paths as
+    held by an unknown process so active folders are never deleted on lsof errors."""
     paths = [p for p in paths if os.path.lexists(p)]
     if not paths:
         return {}
-    by_name = parse_lsof_names(_run_lsof("pcn", paths))
-    if not by_name:
-        return {}
     out: dict[str, list[Owner]] = {}
-    for p in paths:
-        hit = by_name.get(p) or by_name.get(os.path.realpath(p))
-        if hit:
-            out[p] = sorted(hit.items())
+    for chunk in _chunk_paths(paths):
+        try:
+            text = _run_lsof("pcn", chunk, strict=fail_closed)
+        except (OSError, subprocess.SubprocessError):
+            if fail_closed:
+                for p in chunk:
+                    out[p] = [(0, "unknown(lsof-error)")]
+            continue
+        by_name = parse_lsof_names(text)
+        if not by_name:
+            continue
+        for p in chunk:
+            hit = by_name.get(p) or by_name.get(os.path.realpath(p))
+            if hit:
+                out[p] = sorted(hit.items())
     return out

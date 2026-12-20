@@ -70,9 +70,9 @@ def toggle(store: Store, b, item: StartupItem, enabled: bool, *, dry_run: bool =
                                     after=after, ok=True, dry_run=True, via=via, detail="dry-run")
         return mk(True, "dry-run", f"would {verb} {item.name}", lid)
     if enabled and item.source == "service" and restore is None:
-        prev = next((e for e in store.startup_log(limit=200) if e["key"] == item.key and e["ok"] and not e["dry_run"]
-                     and e["before"] and e["before"].get("start") in (2, 3)), None)
-        restore = prev["before"] if prev else None
+        orig_start, orig_delayed = store.startup_service_original_start(item.key)
+        if orig_start in (2, 3):
+            restore = {"start": orig_start, "delayed": orig_delayed}
     # Write-ahead: the undo record exists before the change does. A crash between the two leaves a
     # record of a change that may or may not have happened; undoing it restores `before` either way.
     lid = store.startup_log_add(key=item.key, name=item.name, source=item.source, action=action, before=before,
@@ -85,12 +85,21 @@ def toggle(store: Store, b, item: StartupItem, enabled: bool, *, dry_run: bool =
     store.startup_log_settle(lid, ok=True, after=after, detail="")
     store.add_event("startup", f"{action} {item.name} ({item.source}, via {via})", key=item.key,
                     data={"source": item.source, "enabled": enabled})
+    if not action.startswith("undo-"):
+        try:
+            store.record_action(
+                "startup", f"{action} startup {item.name}", target=item.key, reversible=True,
+                undo_data={"startup_log_id": lid, "key": item.key, "name": item.name, "before": before},
+            )
+        except Exception:  # noqa: BLE001
+            pass
     return mk(True, "changed", f"{verb}d {item.name}", lid)
 
 
 def undo(store: Store, b, items: list[StartupItem], count: int = 1, *, is_admin: bool | None = None,
          dry_run: bool = False, via: str = "cli") -> list[Result]:
-    """Revert the last `count` changes, newest first. Entries that no longer exist are reported, not fatal."""
+    """Revert the last `count` changes, newest first. Tracks in-memory item state across steps
+    so toggling the same item twice in one undo batch works, and never marks a noop as undone."""
     by_key = {i.key: i for i in items}
     out = []
     for entry in store.startup_log(limit=count * 4 + 20, undoable_only=True)[:count]:
@@ -101,7 +110,8 @@ def undo(store: Store, b, items: list[StartupItem], count: int = 1, *, is_admin:
         want = bool(entry["before"]["enabled"])
         res = toggle(store, b, item, want, dry_run=dry_run, via=via, is_admin=is_admin, force=True,
                      restore=entry["before"], action="undo-" + ("enable" if want else "disable"))
-        if res.ok and not dry_run:
+        if res.ok and res.status == "changed" and not dry_run:
+            item.enabled = want  # keep snapshot fresh for subsequent entries touching the same key
             store.startup_log_mark_undone(entry["id"])
         out.append(res)
     return out
@@ -129,21 +139,27 @@ def _write_profiles_atomic(data: dict) -> None:
 
 def save_profile(name: str, items: list[StartupItem]) -> dict:
     """Remember which items are on and off right now."""
+    from yuma.fsio import state_lock
+
     togglable = [i for i in items if i.can_toggle]
     prof = {"enabled": [i.key for i in togglable if i.enabled], "disabled": [i.key for i in togglable if not i.enabled],
             "saved": time.time()}
-    all_profiles = load_profiles()
-    all_profiles[name] = prof
-    _write_profiles_atomic(all_profiles)
+    with state_lock("startup_profiles"):
+        all_profiles = load_profiles()
+        all_profiles[name] = prof
+        _write_profiles_atomic(all_profiles)
     return prof
 
 
 def delete_profile(name: str) -> bool:
-    profiles = load_profiles()
-    if name not in profiles:
-        return False
-    del profiles[name]
-    _write_profiles_atomic(profiles)
+    from yuma.fsio import state_lock
+
+    with state_lock("startup_profiles"):
+        profiles = load_profiles()
+        if name not in profiles:
+            return False
+        del profiles[name]
+        _write_profiles_atomic(profiles)
     return True
 
 

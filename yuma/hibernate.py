@@ -103,18 +103,21 @@ def apply(mode: str, *, admin: bool, run: Callable = subprocess.run) -> tuple[bo
     if mode not in MODES:
         raise ValueError(f"Unknown mode {mode!r}. Use one of: {', '.join(MODES)}")
     try:
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if admin:
             for args in MODES[mode]:
                 proc = run(["powercfg", *args], capture_output=True, text=True, errors="replace",
-                           stdin=subprocess.DEVNULL, timeout=POWERCFG_TIMEOUT_S)
+                           stdin=subprocess.DEVNULL, timeout=POWERCFG_TIMEOUT_S, creationflags=cflags)
                 if proc.returncode != 0:
                     out = (proc.stdout + proc.stderr).strip().splitlines()
                     return False, f"powercfg {' '.join(args)}: exit {proc.returncode}" + (f": {out[-1]}" if out else "")
             return True, _cmdline(mode)
-        ps = (f"$p = Start-Process cmd -ArgumentList '/c {_cmdline(mode)}' -Verb RunAs -Wait -PassThru "
-              f"-WindowStyle Hidden; exit $p.ExitCode")
+        ps = (f"$ErrorActionPreference = 'Stop'; "
+              f"$p = Start-Process cmd -ArgumentList '/c {_cmdline(mode)}' -Verb RunAs -Wait -PassThru "
+              f"-WindowStyle Hidden; if (-not $p) {{ exit 1 }}; exit $p.ExitCode")
         proc = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
-                   text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=POWERCFG_TIMEOUT_S)
+                   text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=POWERCFG_TIMEOUT_S,
+                   creationflags=cflags)
         if proc.returncode != 0:
             err = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
             canceled = any("canceled by the user" in ln.lower() for ln in err)

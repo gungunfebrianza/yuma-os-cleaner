@@ -13,6 +13,7 @@ import json
 import os
 import stat
 import sys
+import weakref
 
 import typer
 from rich.console import Console
@@ -24,17 +25,17 @@ EXIT_NEEDS_YES = 2
 # commands that end with done(); the flags are ignored (with a note) elsewhere
 SUPPORTED = {"scan", "clean", "scratch", "caches", "hibernate", "stats", "purge", "forecast", "status",
              "rescue", "stale", "builds", "recent", "relocate", "pagefile", "restore", "mem", "events",
-             "digest", "why", "reap", "health", "locked", "doctor"}
+             "digest", "why", "reap", "health", "locked", "doctor", "snapshot", "policy", "sweep",
+             "pause", "resume", "history", "undo", "optimize", "report"}
 
 _mode = "human"
 _base = "human"  # what setup() chose; begin() goes back to it at the start of every command
-_consoles: list[Console] = []
+_consoles: "weakref.WeakSet[Console]" = weakref.WeakSet()
 
 
 def register(*consoles: Console) -> None:
     for c in consoles:
-        if c not in _consoles:
-            _consoles.append(c)
+        _consoles.add(c)
 
 
 def begin() -> None:
@@ -108,9 +109,10 @@ def fail(message: str, code: int = 1) -> None:
     elif _mode == "brief":
         print(f"error: {message}", file=sys.stderr)
     else:
-        for c in _consoles[:1]:
-            c.print(f"[red]{message}[/red]")
-        if not _consoles:
+        first = next(iter(_consoles), None)
+        if first is not None:
+            first.print(f"[red]{message}[/red]")
+        else:
             print(message, file=sys.stderr)
     raise typer.Exit(code)
 

@@ -103,8 +103,21 @@ class Recent:
                       key=lambda t: (-t[1], -t[2]))[:n]
 
 
-def _created(st: os.stat_result) -> float:
-    return getattr(st, "st_birthtime", st.st_ctime)
+def _created(st: os.stat_result) -> float | None:
+    """Creation time when the OS exposes it (Windows st_birthtime/st_ctime, macOS st_birthtime).
+    On Linux Python's stat_result lacks st_birthtime and st_ctime is metadata change time (updated
+    on every write), so returning None lets callers classify accurately without faking 100% 'new'."""
+    bt = getattr(st, "st_birthtime", None)
+    if bt is not None:
+        return bt
+    if IS_WINDOWS:
+        return st.st_ctime
+    return None
+
+
+def _is_new(st: os.stat_result, cutoff: float) -> bool:
+    ct = _created(st)
+    return ct >= cutoff if ct is not None else False
 
 
 def _walk_one(start: str, cutoff: float, dev: int | None = None) -> list[Hit]:
@@ -126,8 +139,8 @@ def _walk_one(start: str, cutoff: float, dev: int | None = None) -> list[Hit]:
                 if statmod.S_ISDIR(st.st_mode):
                     if dev is None or st.st_dev in (0, dev):  # 0: not reported, assume same volume
                         stack.append(e.path)
-                elif st.st_mtime >= cutoff:
-                    hits.append(Hit(e.path, disk_size(e.path, st), st.st_mtime, _created(st) >= cutoff))
+                elif statmod.S_ISREG(st.st_mode) and st.st_mtime >= cutoff:
+                    hits.append(Hit(e.path, disk_size(e.path, st), st.st_mtime, _is_new(st, cutoff)))
     return hits
 
 
@@ -140,11 +153,36 @@ def walk(drive: str, hours: float, depth: int = 3, workers: int = 16, now: float
     dev = None if IS_WINDOWS else os.stat(drive).st_dev
     res = Recent(drive, hours, "walk")
 
-    work: queue.Queue = queue.Queue()
+    n_workers = io_threads(workers)
+    if n_workers <= 1:
+        # Fast single-thread DFS: O(depth) memory and zero queue/thread overhead.
+        stack = [drive]
+        while stack:
+            cur = stack.pop()
+            try:
+                it = os.scandir(cur)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_reparse_point(st):
+                        continue
+                    if statmod.S_ISDIR(st.st_mode):
+                        if dev is None or st.st_dev in (0, dev):
+                            stack.append(e.path)
+                    elif statmod.S_ISREG(st.st_mode) and st.st_mtime >= cutoff:
+                        res.add(Hit(e.path, disk_size(e.path, st), st.st_mtime, _is_new(st, cutoff)), depth)
+        res.seconds = time.perf_counter() - started
+        return res
+
+    work: queue.LifoQueue = queue.LifoQueue()
     work.put(drive)
     lock = threading.Lock()
     pending = [1]
-    n_workers = io_threads(workers)
     # Each worker folds its hits into its own aggregate as it goes: memory stays bounded by the
     # number of folders, not by every changed file on the drive (a long --hours window is millions).
     parts: list[Recent] = []
@@ -175,8 +213,8 @@ def walk(drive: str, hours: float, depth: int = 3, workers: int = 16, now: float
                             if statmod.S_ISDIR(st.st_mode):
                                 if dev is None or st.st_dev in (0, dev):
                                     subdirs.append(e.path)
-                            elif st.st_mtime >= cutoff:
-                                mine.add(Hit(e.path, disk_size(e.path, st), st.st_mtime, _created(st) >= cutoff),
+                            elif statmod.S_ISREG(st.st_mode) and st.st_mtime >= cutoff:
+                                mine.add(Hit(e.path, disk_size(e.path, st), st.st_mtime, _is_new(st, cutoff)),
                                          depth)
             except Exception:  # noqa: BLE001 - one bad folder must not end (or hang) the walk
                 subdirs = []
@@ -306,21 +344,29 @@ def journal(drive: str, hours: float, depth: int = 3, now: float | None = None) 
         start = first_usn
         buf = ctypes.create_string_buffer(1 << 20)
         buf_mv = memoryview(buf)
+        reason_mask = USN_REASON_DATA | USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE
         while start < next_usn:
-            req = struct.pack("<qIIQQQ", start, 0xFFFFFFFF, 0, 0, 0, journal_id)
+            req = struct.pack("<qIIQQQ", start, reason_mask, 0, 0, 0, journal_id)
             if not k32.DeviceIoControl(vol, FSCTL_READ_USN_JOURNAL, req, len(req), buf, len(buf),
                                        ctypes.byref(got), None):
                 raise OSError(ctypes.get_last_error(), "reading the change journal failed")
             nxt, recs = parse_records(buf_mv[:got.value], cutoff)
             for ref, (t, created, deleted) in recs.items():
-                e = changed.setdefault(ref, [t, False, False])
-                e[0], e[1], e[2] = max(e[0], t), e[1] or created, deleted
+                if deleted:
+                    changed.pop(ref, None)
+                    continue
+                e = changed.get(ref)
+                if e is None:
+                    changed[ref] = [t, created, False]
+                else:
+                    e[0], e[1], e[2] = max(e[0], t), e[1] or created, False
             if nxt <= start or got.value <= 8:
                 break
             start = nxt
 
         res = Recent(drive, hours, "journal")
         local = threading.local()
+        FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 
         def lookup(item) -> Hit | None:
             """One changed file: open it by id, read its path and size. Runs on a pool thread;
@@ -336,14 +382,15 @@ def journal(drive: str, hours: float, depth: int = 3, now: float | None = None) 
                 desc = struct.pack("<II16s", 24, 2, ref)  # ExtendedFileIdType (128-bit)
             else:
                 desc = struct.pack("<IIQ8x", 24, 0, ref)  # FileIdType (64-bit)
-            h = k32.OpenFileById(vol, desc, 0x80, 0x1 | 0x2 | 0x4, None, 0)
+            h = k32.OpenFileById(vol, desc, 0x80, 0x1 | 0x2 | 0x4, None, FILE_FLAG_OPEN_REPARSE_POINT)
             if h in (None, invalid):
                 return None
             try:
                 n = k32.GetFinalPathNameByHandleW(h, path_buf, len(path_buf), 0)
-                if not n:
+                if not n or n >= len(path_buf):
                     return None
-                path = path_buf.value.removeprefix("\\\\?\\")
+                raw_p = path_buf.value
+                path = ("\\\\" + raw_p[8:]) if raw_p.startswith("\\\\?\\UNC\\") else raw_p.removeprefix("\\\\?\\")
                 if k32.GetFileInformationByHandle(h, ctypes.byref(finfo)):
                     if finfo.dwFileAttributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE):
                         fsize = 0

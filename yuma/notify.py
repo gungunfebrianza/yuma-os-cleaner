@@ -65,7 +65,7 @@ def toast(title: str, body: str) -> bool:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS],
             env=dict(os.environ, YUMA_TITLE=_clip(title, 100), YUMA_BODY=_clip(body, 250)),
-            capture_output=True, timeout=20, creationflags=0x08000000,  # CREATE_NO_WINDOW
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=20, creationflags=0x08000000,  # CREATE_NO_WINDOW
         )
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -78,6 +78,9 @@ def toast_many(items: list[tuple[str, str]], sender=toast) -> bool:
         return False
     if len(items) == 1:
         return bool(sender(items[0][0], items[0][1]))
-    title = f"yuma: {len(items)} alerts"
+    if all("cleaned" in t.lower() for t, _b in items):
+        title = f"yuma: {len(items)} cleanups completed"
+    else:
+        title = f"yuma: {len(items)} alerts"
     body = " | ".join(b for _t, b in items)
     return bool(sender(title, _clip(body, 250)))

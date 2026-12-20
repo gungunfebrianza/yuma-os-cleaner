@@ -32,7 +32,8 @@ def app_dir() -> Path:
     yuma's state when someone asks, e.g. the tests)."""
     local = os.environ.get("LOCALAPPDATA")
     if IS_WINDOWS or local:
-        return Path(local or ".") / "yuma"
+        base = Path(local) if local else (Path.home() / "AppData" / "Local")
+        return base / "yuma"
     if IS_LINUX:
         xdg = os.environ.get("XDG_DATA_HOME")
         return (Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".local" / "share") / "yuma"
@@ -61,7 +62,7 @@ def linux_tmpdir() -> str:
 def expand_path(pattern: str) -> str:
     """%VAR% / $VAR / ~ expansion for target paths. On Linux an unset $TMPDIR means /tmp,
     as for every other program there."""
-    if IS_LINUX and "$TMPDIR" in pattern and not os.environ.get("TMPDIR"):
+    if IS_LINUX and ("$TMPDIR" in pattern or "${TMPDIR}" in pattern) and not os.environ.get("TMPDIR"):
         pattern = pattern.replace("${TMPDIR}", "/tmp").replace("$TMPDIR", "/tmp")
     return os.path.expanduser(os.path.expandvars(pattern))
 

@@ -11,11 +11,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from yuma.cleaner import DEFAULT_EXCLUDES, Matcher, _walk, _WalkStats, is_reparse_point
+from yuma.cleaner import DEFAULT_EXCLUDES, Matcher, _walk, _WalkStats, disk_size, is_reparse_point
 from yuma._win32 import DRIVE_FIXED, drive_type
 from yuma.families import family_of
 from yuma.paths import temp_roots
-from yuma.platforms import io_threads
+from yuma.platforms import IS_LINUX, io_threads
 
 
 @dataclass
@@ -53,8 +53,12 @@ class Snapshot:
         return sum(f.entries for f in self.families.values())
 
 
-def list_entries(roots: list[str], excludes: list[str] | None = None):
-    """Top-level (path, name, lstat) in each root. Reparse points and excluded names dropped."""
+def list_entries(roots: list[str], excludes: list[str] | None = None, *, own_only: bool | None = None):
+    """Top-level (path, name, lstat) in each root. Reparse points and excluded names dropped.
+    On Linux shared /tmp, defaults to own_only=True so other users' files are skipped."""
+    if own_only is None:
+        own_only = IS_LINUX
+    my_uid = os.geteuid() if (own_only and hasattr(os, "geteuid")) else None
     matcher = Matcher(DEFAULT_EXCLUDES + list(excludes or []))
     for root in roots:
         try:
@@ -71,16 +75,31 @@ def list_entries(roots: list[str], excludes: list[str] | None = None):
                     continue
                 if is_reparse_point(st):
                     continue
+                if my_uid is not None and st.st_uid != my_uid:
+                    continue
                 yield e.path, e.name, st
 
 
-def _measure_dir(path: str) -> tuple[int, int, float, float]:
-    """(files, bytes, oldest_mtime, newest_mtime) under path."""
+def _measure_dir(path: str, *, own_only: bool | None = None) -> tuple[int, int, float, float]:
+    """(files, bytes, oldest_mtime, newest_mtime) under path using disk_size + hardlink dedup."""
+    if own_only is None:
+        own_only = IS_LINUX
+    my_uid = os.geteuid() if (own_only and hasattr(os, "geteuid")) else None
     files = size = 0
     oldest, newest = float("inf"), 0.0
-    for _p, _rel, st in _walk(path, Matcher([]), _WalkStats(), [], 1):
+    seen_inodes: set[tuple[int, int]] = set()
+    for p, _rel, st in _walk(path, Matcher([]), _WalkStats(), None, 1):
+        if my_uid is not None and st.st_uid != my_uid:
+            continue
         files += 1
-        size += st.st_size
+        sz = disk_size(p, st)
+        if st.st_nlink > 1 and st.st_ino:
+            ik = (st.st_dev, st.st_ino)
+            if ik in seen_inodes:
+                sz = 0
+            else:
+                seen_inodes.add(ik)
+        size += sz
         oldest = min(oldest, st.st_mtime)
         newest = max(newest, st.st_mtime)
     return files, size, (0.0 if files == 0 else oldest), newest
@@ -124,9 +143,14 @@ def take_snapshot(roots: list[str] | None = None, full: bool = True, excludes: l
     measured: dict[str, tuple[int, int, float, float]] = {}
     if full:
         dirs = [p for p, _n, st in entries if statmod.S_ISDIR(st.st_mode)]
-        with ThreadPoolExecutor(max_workers=io_threads(_effective_workers(roots, workers, len(dirs)))) as pool:
-            for path, res in zip(dirs, pool.map(_measure_dir, dirs)):
-                measured[path] = res
+        n_workers = io_threads(_effective_workers(roots, workers, len(dirs))) if dirs else 1
+        if n_workers <= 1:
+            for path in dirs:
+                measured[path] = _measure_dir(path)
+        else:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                for path, res in zip(dirs, pool.map(_measure_dir, dirs)):
+                    measured[path] = res
 
     if full:
         _add_sessions(snap, roots)

@@ -13,9 +13,11 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
-from yuma.cleaner import is_reparse_point
+from yuma.cleaner import check_sandbox, is_reparse_point
+from yuma.fsio import atomic_write_text
 from yuma.paths import state_dir
 
 MARKER = ".yuma-owner"
@@ -31,8 +33,9 @@ def _sanitize_app(app: str) -> str:
     return (clean or "app")[:48]
 
 
-def _files_by_age(root: Path):
+def _scan_files(root: Path) -> tuple[list[tuple[float, int, str]], int]:
     out = []
+    total = 0
     stack = [str(root)]
     while stack:
         try:
@@ -53,24 +56,38 @@ def _files_by_age(root: Path):
                     stack.append(e.path)
                 elif statmod.S_ISREG(st.st_mode):
                     out.append((st.st_mtime, st.st_size, e.path))
-    return sorted(out)
+                    total += st.st_size
+    return out, total
+
+
+def _files_by_age(root: Path):
+    files, _total = _scan_files(root)
+    return sorted(files)
 
 
 def dir_size(root: Path) -> int:
-    return sum(s for _m, s, _p in _files_by_age(root))
+    _files, total = _scan_files(root)
+    return total
 
 
 def enforce_quota(root: Path, quota_bytes: int) -> int:
     """Delete oldest files until the folder fits the quota. Returns bytes removed."""
-    files = _files_by_age(root)
-    total = sum(s for _m, s, _p in files)
+    check_sandbox(str(root))
+    files, total = _scan_files(root)
+    if total <= quota_bytes:
+        return 0
+    files.sort()
+    root_real = os.path.normcase(os.path.realpath(str(root)))
     removed = 0
     for _m, size, path in files:
         if total <= quota_bytes:
             break
         try:
+            parent_real = os.path.normcase(os.path.realpath(os.path.dirname(path)))
+            if not (parent_real == root_real or parent_real.startswith(root_real + os.sep)):
+                continue  # a child subdir was swapped for a link outside the sandbox
             st = os.lstat(path)
-            if is_reparse_point(st):
+            if is_reparse_point(st) or not statmod.S_ISREG(st.st_mode):
                 continue
             if os.name == "nt" and not (st.st_mode & statmod.S_IWRITE):
                 os.chmod(path, statmod.S_IWRITE)  # Windows only: chmod follows links on POSIX
@@ -134,10 +151,10 @@ def run_sandboxed(cmd: list[str], app: str, quota_bytes: int, base: Path | None 
     base = base or sandbox_base()
     base.mkdir(parents=True, exist_ok=True)
     safe_app = _sanitize_app(app)
-    run_dir = base / f"{safe_app}-{os.getpid()}-{int(time.time())}"
+    run_dir = base / f"{safe_app}-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     run_dir.mkdir()
     me = psutil.Process()
-    (run_dir / MARKER).write_text(json.dumps({"pid": me.pid, "create_time": me.create_time()}))
+    atomic_write_text(run_dir / MARKER, json.dumps({"pid": me.pid, "create_time": me.create_time()}))
     env = dict(os.environ, TEMP=str(run_dir), TMP=str(run_dir), TMPDIR=str(run_dir))
     stop = threading.Event()
 
@@ -148,17 +165,21 @@ def run_sandboxed(cmd: list[str], app: str, quota_bytes: int, base: Path | None 
             except OSError:
                 pass
 
-    proc = subprocess.Popen(cmd, env=env)
+    proc = None
     t = threading.Thread(target=watcher, daemon=True)
-    t.start()
     try:
-        code = proc.wait()
-    except KeyboardInterrupt:
-        code = 130
+        proc = subprocess.Popen(cmd, env=env)
+        t.start()
+        try:
+            code = proc.wait()
+        except KeyboardInterrupt:
+            code = 130
     finally:
         stop.set()
-        _kill_tree(proc.pid)
-        t.join(timeout=2.0)
+        if proc is not None:
+            _kill_tree(proc.pid)
+        if t.is_alive():
+            t.join(timeout=5.0)
         rmtree_retry(run_dir)
     return code
 

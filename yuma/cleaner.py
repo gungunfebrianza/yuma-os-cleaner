@@ -155,12 +155,19 @@ class CleanResult:
     # top-level subfolder (relative to its root) -> {"count", "bytes", "oldest", "newest"}
     breakdown: dict[str, dict] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    error_count: int = 0
+    skipped_age_bytes: int = 0
+    skipped_age_nearest: float = 0.0  # oldest skipped-by-age file's mtime (closest to becoming eligible)
     _locked_heap: list = field(default_factory=list, repr=False)
 
     @property
     def gap_bytes(self) -> int:
         """Bytes that passed the age filter but were not freed."""
         return self.bytes_expected - self.bytes_freed
+
+
+MAX_ERRORS = 500
+MAX_DIRS_TRACKED = 500_000
 
 
 def is_reparse_point(st: os.stat_result) -> bool:
@@ -382,7 +389,8 @@ def _walk_roots(roots: list[tuple[str, DirId]], matcher: Matcher, ws: _WalkStats
 
 def _walk_threaded(roots: list[tuple[str, DirId]], matcher: Matcher, ws: _WalkStats, dirs_out: list | None,
                    threads: int):
-    work: queue.Queue = queue.Queue()
+    # Use LifoQueue (DFS) instead of FIFO Queue (BFS) so queued directory paths stay O(depth) not O(breadth).
+    work: queue.LifoQueue = queue.LifoQueue()
     out: queue.Queue = queue.Queue(maxsize=256)  # one item per listed directory, not per file
     stop = threading.Event()
     done = object()
@@ -412,7 +420,7 @@ def _walk_threaded(roots: list[tuple[str, DirId]], matcher: Matcher, ws: _WalkSt
                 files, subdirs = _scan_dir(current, rel_prefix, matcher, ws, did)
                 with lock:
                     pending[0] += len(subdirs)
-                    if dirs_out is not None and subdirs:
+                    if not stop.is_set() and dirs_out is not None and subdirs and len(dirs_out) < MAX_DIRS_TRACKED:
                         dirs_out.extend((path, mtime, sid) for path, _rel, mtime, sid in subdirs)
                 for path, rel, _mtime, sid in subdirs:
                     work.put((path, rel, sid))
@@ -646,7 +654,9 @@ def _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff,
     st_now = os.lstat(path)
     if is_reparse_point(st_now):
         return "locked", path, size, "reparse point skipped"
-    if ident is not None and st_now.st_ino and (st_now.st_dev, st_now.st_ino) != ident:
+    if not statmod.S_ISREG(st_now.st_mode):
+        return "locked", path, size, "no longer a regular file"
+    if ident is not None and st_now.st_ino and (st_now.st_dev, st_now.st_ino) != ident[:2]:
         return "locked", path, size, "file replaced since the scan"
     parent = os.path.dirname(path)
     # Every folder from the root down was a real folder when walked; if one is now a junction,
@@ -772,9 +782,10 @@ def clean_target(
                 result.deleted += 1
                 result.bytes_freed += size
                 if audit_logger:
-                    audit_logger.log_delete(target.name, path, size)
+                    audit_logger.log_delete(target.name, path, size, quarantined=(quarantine is not None))
             elif status == "skipped_age":
                 result.skipped_age += 1
+                result.skipped_age_bytes += size
                 result.bytes_expected = max(0, result.bytes_expected - size)
             elif status == "locked":
                 _note_locked(result, path, size, detail)
@@ -782,7 +793,9 @@ def clean_target(
                 result.vanished += 1
                 result.vanished_bytes += size
             else:
-                result.errors.append(detail)
+                result.error_count += 1
+                if len(result.errors) < MAX_ERRORS:
+                    result.errors.append(detail)
                 result.error_bytes += size
         chunk.clear()
         if progress:
@@ -819,6 +832,9 @@ def clean_target(
 
                 if st.st_mtime > cutoff:
                     result.skipped_age += 1
+                    result.skipped_age_bytes += disk_size(fpath, st)
+                    if result.skipped_age_nearest == 0.0 or st.st_mtime < result.skipped_age_nearest:
+                        result.skipped_age_nearest = st.st_mtime
                     continue
 
                 fsize = disk_size(fpath, st)
@@ -843,6 +859,9 @@ def clean_target(
                             collect_plan.overflow = True
                             plan_items.clear()
                             plan_items = None
+                            if dirs is not None:
+                                dirs.clear()
+                                dirs = None
                     continue
 
                 chunk.append(item)
@@ -854,9 +873,9 @@ def clean_target(
             pool.shutdown()
         if q_opened and quarantine is not None:
             quarantine.close()
+        if audit_logger:
+            audit_logger.flush()
 
-    if audit_logger:
-        audit_logger.flush()
     if prune_empty and not dry_run and dirs:
         result.pruned_dirs = _prune_empty_dirs(dirs, cutoff)
 

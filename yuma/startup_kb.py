@@ -109,16 +109,29 @@ PROFILE_DISABLES = {
 }
 
 
+_USER_KB_CACHE: tuple[str, float, list[tuple[str, str, str, str]]] | None = None
+
+
 def _user_rules() -> list[tuple[str, str, str, str]]:
+    """Cached by (path, mtime) so classify() doesn't re-read startup_kb.json 100x per scan."""
+    global _USER_KB_CACHE
     path = state_dir() / "startup_kb.json"
-    if not path.exists():
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        _USER_KB_CACHE = None
         return []
+    key = str(path)
+    if _USER_KB_CACHE is not None and _USER_KB_CACHE[0] == key and _USER_KB_CACHE[1] == mtime:
+        return _USER_KB_CACHE[2]
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return [(str(r["match"]).lower(), r.get("verdict", UNKNOWN), r.get("category", "other"),
-                 r.get("note", "")) for r in raw]
+        rules = [(str(r["match"]).lower(), r.get("verdict", UNKNOWN), r.get("category", "other"),
+                  r.get("note", "")) for r in raw]
     except (OSError, ValueError, KeyError, TypeError):
-        return []
+        rules = []
+    _USER_KB_CACHE = (key, mtime, rules)
+    return rules
 
 
 def classify(name: str, exe_stem: str = "") -> tuple[str, str, str]:

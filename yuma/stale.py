@@ -11,11 +11,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from yuma.cleaner import is_reparse_point
 from yuma.families import family_of
 from yuma.live import Proc, folder_stats, users_many
+from yuma.platforms import IS_LINUX, io_threads
 from yuma.snapshot import list_entries
 from yuma.targets import Target
-from yuma.platforms import io_threads
 
 
 @dataclass
@@ -34,8 +35,14 @@ def find_folders(roots: list[str], excludes: list[str] | None = None, workers: i
     """Every top-level folder in the temp roots, measured. Claude Code scratch is excluded
     (`claude`, see scratch.py), as are reparse points."""
     dirs = [(p, n) for p, n, st in list_entries(roots, excludes) if statmod.S_ISDIR(st.st_mode)]
-    with ThreadPoolExecutor(max_workers=io_threads(workers)) as pool:
-        stats = list(pool.map(lambda d: folder_stats(d[0], depth=1, keep_newest=16), dirs))
+    if not dirs:
+        return []
+    n_workers = io_threads(workers)
+    if n_workers <= 1:
+        stats = [folder_stats(d[0], depth=1, keep_newest=16, track_parts=False) for d in dirs]
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            stats = list(pool.map(lambda d: folder_stats(d[0], depth=1, keep_newest=16, track_parts=False), dirs))
     return [Folder(p, n, family_of(n), fs.bytes, fs.files, fs.newest, fs.newest_files)
             for (p, n), fs in zip(dirs, stats)]
 
@@ -64,15 +71,17 @@ def by_family(folders: list[Folder]) -> list[tuple[str, int, int]]:
 
 def target_for(folders: list[Folder]) -> Target:
     return Target("stale_temp", [f.path for f in folders], "Stale temp folders", literal=True,
-                  default_excludes=False)
+                  default_excludes=False, own_only=IS_LINUX)
 
 
 def remove_emptied(folders: list[Folder]) -> int:
     removed = 0
     for f in folders:
         try:
-            os.rmdir(f.path)
-            removed += 1
+            st = os.lstat(f.path)
+            if statmod.S_ISDIR(st.st_mode) and not is_reparse_point(st):
+                os.rmdir(f.path)
+                removed += 1
         except OSError:
             pass
     return removed

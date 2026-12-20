@@ -108,9 +108,42 @@ class LiveState:
         self._status_cache_paused: bool | None = None
         self._status_cache_bytes: bytes = b""
         self._status_cache_at = 0.0
+        self._status_ser_lock = threading.Lock()
+        self._policy_mtime: float = self._read_policy_mtime()
+        self._toast_sem = threading.Semaphore(2)
+        self._sse_sem = threading.Semaphore(16)
+
+    @staticmethod
+    def _read_policy_mtime() -> float:
+        try:
+            from yuma.policy import policy_path
+            p = policy_path()
+            return p.stat().st_mtime if p.exists() else 0.0
+        except OSError:
+            return 0.0
+
+    def _maybe_reload_policy(self) -> None:
+        mt = self._read_policy_mtime()
+        if mt and mt != self._policy_mtime:
+            try:
+                from yuma.policy import load_policy
+                new_pol = load_policy()
+                with self._lock:
+                    self.policy = new_pol
+                    self._policy_mtime = mt
+            except Exception as e:  # noqa: BLE001
+                with self._lock:
+                    self._error = f"policy reload failed: {e}"
+
+    def shutdown(self) -> None:
+        """Signal stop and wake all waiting sampler and SSE threads immediately."""
+        self.stop.set()
+        with self._cond:
+            self._cond.notify_all()
 
     # ---- sampling ----
     def sample_once(self, now: float | None = None) -> None:
+        self._maybe_reload_policy()
         t0 = time.monotonic()
         snap = self._snapshot_fn(self.roots, full=False, now=now)
         ms = int((time.monotonic() - t0) * 1000)
@@ -119,13 +152,29 @@ class LiveState:
             self._samples.append((snap.ts, snap.total_entries, snap.free_bytes))
             self._fam.append((snap.ts, {f: s.entries for f, s in snap.families.items()}))
             self._revisions["temp"] += 1
-        if snap.ts - self._orphans_at >= ORPHANS_EVERY_S:
-            self._refresh_orphans(snap.ts)
-        if snap.ts - self._mem_at >= MEM_EVERY_S:  # before health: the score reads the memory view
-            self._refresh_memory(snap.ts)
-        if snap.ts - self._health_at >= HEALTH_EVERY_S:
-            self._refresh_health(snap)
-        self._refresh_history(snap.ts)
+        need_orphans = snap.ts - self._orphans_at >= ORPHANS_EVERY_S
+        need_mem = snap.ts - self._mem_at >= MEM_EVERY_S
+        need_health = snap.ts - self._health_at >= HEALTH_EVERY_S
+        need_history = snap.ts - self._history_at >= HISTORY_EVERY_S
+        # Reuse ONE SQLite Store across all due refreshes in this sample tick, and share one
+        # ProcessSnapshot when both orphans and memory use default live samplers.
+        store = self._store_factory() if (need_mem or need_health or need_history) else None
+        shared_procs = None
+        if need_orphans and need_mem and self._procs_fn is list_procs:
+            from yuma.inventory import ProcessSnapshot
+            shared_procs = ProcessSnapshot.capture().procs
+        try:
+            if need_orphans:
+                self._refresh_orphans(snap.ts, procs=shared_procs)
+            if need_mem:  # before health: the score reads the memory view
+                self._refresh_memory(snap.ts, store=store)
+            if need_health:
+                self._refresh_health(snap, store=store)
+            if need_history:
+                self._refresh_history(snap.ts, store=store)
+        finally:
+            if store is not None:
+                store.close()
         self._update_adaptive_interval(snap)
         # Publish only after every due component has been refreshed.  This prevents an SSE
         # subscriber from serializing a new temp sample with the previous memory/health view.
@@ -157,23 +206,31 @@ class LiveState:
             self._services, self._services_at = service_map(), now
         return sample_processes(), sample_system(), self._services
 
-    def _refresh_memory(self, now: float) -> None:
+    def _refresh_memory(self, now: float, *, store: Store | None = None) -> None:
+        owned = store is None
+        err = ""
         try:
-            store = self._store_factory()
+            st = self._store_factory() if owned else store
             try:
                 procs, system, services = self._memory_fn()
-                base = baseline_for(store, procs, system, now)
-                view = self._mem.add(now, procs, system, services, baseline=base, startup_items=self._startup)
+                base = baseline_for(st, procs, system, now)
+                with self._startup_lock:
+                    startup_items = self._startup
+                with self._lock:
+                    view = self._mem.add(now, procs, system, services, baseline=base, startup_items=startup_items)
                 view["advice"] = advise(view)
-                self._mem_persist(store, view, now)
-                self._mem_alerts(store, view, now)
+                self._mem_persist(st, view, now)
+                self._mem_alerts(st, view, now)
             finally:
-                store.close()
+                if owned and st is not None:
+                    st.close()
         except Exception as e:  # noqa: BLE001 - a process vanishing mid-scan must not stop sampling
             view = self._mem_view
-            self._error = f"memory scan failed: {e}"
+            err = f"memory scan failed: {e}"
         with self._lock:
             self._mem_view, self._mem_at = view, now
+            if err:
+                self._error = err
             self._revisions["memory"] += 1
 
     @staticmethod
@@ -216,60 +273,79 @@ class LiveState:
             new_events.append({"kind": kind, "message": msg, "key": key, "family": fam, "ts": now})
             new_toasts.append(("yuma: memory", msg))
         store.add_events(new_events)
-        if self.notify and new_toasts:
+        if self.notify and new_toasts and self._toast_sem.acquire(blocking=False):
             def _send_toasts(items=new_toasts):
-                if len(items) == 1:
-                    self.notify(items[0][0], items[0][1])
-                else:
-                    self.notify(f"yuma: {len(items)} memory alerts", " | ".join(m for _t, m in items))
+                try:
+                    if len(items) == 1:
+                        self.notify(items[0][0], items[0][1])
+                    else:
+                        self.notify(f"yuma: {len(items)} memory alerts", " | ".join(m for _t, m in items))
+                finally:
+                    self._toast_sem.release()
 
             threading.Thread(target=_send_toasts, daemon=True).start()
 
-    def _refresh_orphans(self, now: float) -> None:
+    def _refresh_orphans(self, now: float, *, procs=None) -> None:
+        err = ""
         try:
-            found = find_orphans(self._procs_fn(), self.roots, now, self.policy.reap_grace_minutes * 60)
+            plist = procs if procs is not None else self._procs_fn()
+            found = find_orphans(plist, self.roots, now, self.policy.reap_grace_minutes * 60)
             rows = [{"name": o.name, "count": len(o.procs), "age_h": round(o.age_s / 3600, 2),
                      "procs": [f"{p.name} ({p.pid})" for p in o.procs[:5]]} for o in found]
         except Exception as e:  # noqa: BLE001 - monitoring must not die on a process race
             rows = self._orphans
-            self._error = f"orphan scan failed: {e}"
+            err = f"orphan scan failed: {e}"
         with self._lock:
             self._orphans, self._orphans_at = rows, now
+            if err:
+                self._error = err
             self._revisions["orphans"] += 1
 
-    def _refresh_health(self, snap: Snapshot) -> None:
+    def _refresh_health(self, snap: Snapshot, *, store: Store | None = None) -> None:
+        owned = store is None
+        err = ""
         try:
-            store = self._store_factory()
+            st = self._store_factory() if owned else store
             try:
-                hist = store.snapshots(since=snap.ts - 3 * 86400, totals_only=True)
-                runs = store.runs(since=snap.ts - 14 * 86400)
+                hist = st.snapshots(since=snap.ts - 3 * 86400, totals_only=True)
+                runs = st.runs(since=snap.ts - 14 * 86400)
             finally:
-                store.close()
-            h = compute_health(self.policy, hist + [snap], len(self._orphans), runs, snap.ts,
-                               startup=self.startup_cost, memory=self._mem_view)
+                if owned and st is not None:
+                    st.close()
+            with self._startup_lock:
+                scost = self.startup_cost
+            with self._lock:
+                n_orph = len(self._orphans)
+                mview = self._mem_view
+            h = compute_health(self.policy, hist + [snap], n_orph, runs, snap.ts,
+                               startup=scost, memory=mview)
             value = {"score": h.score, "grade": h.grade,
                      "parts": [{"name": p.name, "penalty": round(p.penalty, 1), "max": p.max_penalty,
                                 "detail": p.detail} for p in h.parts]}
         except Exception as e:  # noqa: BLE001
             value = self._health
-            self._error = f"health failed: {e}"
+            err = f"health failed: {e}"
         with self._lock:
             self._health, self._health_at = value, snap.ts
+            if err:
+                self._error = err
             self._revisions["health"] += 1
 
-    def _refresh_history(self, now: float, force: bool = False) -> None:
+    def _refresh_history(self, now: float, force: bool = False, *, store: Store | None = None) -> None:
         """Cache report/event data outside status(), the SSE serialization hot path."""
         if not force and now - self._history_at < HISTORY_EVERY_S:
             return
+        owned = store is None
         try:
-            store = self._store_factory()
+            st = self._store_factory() if owned else store
             try:
-                full = store.last_snapshot(full_only=True)
+                full = st.last_snapshot(full_only=True)
                 last_full = ({"ts": full.ts, "bytes": full.total_bytes, "files": full.total_files}
                              if full else None)
-                events = store.events(since=now - 2 * 86400, limit=15)
+                events = st.events(since=now - 2 * 86400, limit=15)
             finally:
-                store.close()
+                if owned and st is not None:
+                    st.close()
         except Exception as e:  # noqa: BLE001
             with self._lock:
                 self._error = self._error or f"history unavailable: {e}"
@@ -340,7 +416,7 @@ class LiveState:
 
     def _maybe_prune(self) -> None:
         """serve writes history on every sample; without `yuma watch` nothing else would ever
-        trim it. Once a day, same retention as watch."""
+        trim it. Coordinated once a day via SQLite metadata."""
         now = time.monotonic()
         if now - getattr(self, "_pruned_at", -self.PRUNE_EVERY_S) < self.PRUNE_EVERY_S:
             return
@@ -348,7 +424,7 @@ class LiveState:
         try:
             store = self._store_factory()
             try:
-                store.prune()
+                store.maybe_prune(keep_days=90, every_s=self.PRUNE_EVERY_S)
             finally:
                 store.close()
         except Exception as e:  # noqa: BLE001 - housekeeping must never stop the sampler
@@ -372,33 +448,44 @@ class LiveState:
 
     # ---- read side ----
     def status_bytes(self) -> bytes:
-        """Cached JSON serialization of status(), shared across all SSE subscribers per version."""
+        """Single-flight cached JSON serialization of status(), shared across all SSE subscribers."""
         paused = is_paused()
         now = time.monotonic()
         with self._lock:
             if (self._status_cache_ver == self.version and self._status_cache_paused == paused
                     and self._status_cache_bytes and now - self._status_cache_at < max(1.0, self.interval)):
                 return self._status_cache_bytes
-            ver = self.version
-        payload = json.dumps(self.status()).encode()
-        with self._lock:
-            self._status_cache_ver = ver
-            self._status_cache_paused = paused
-            self._status_cache_bytes = payload
-            self._status_cache_at = now
-        return payload
+        with self._status_ser_lock:
+            paused = is_paused()
+            now = time.monotonic()
+            with self._lock:
+                if (self._status_cache_ver == self.version and self._status_cache_paused == paused
+                        and self._status_cache_bytes and now - self._status_cache_at < max(1.0, self.interval)):
+                    return self._status_cache_bytes
+                ver = self.version
+            payload = json.dumps(self.status(paused=paused)).encode()
+            with self._lock:
+                if ver >= self._status_cache_ver:
+                    self._status_cache_ver = ver
+                    self._status_cache_paused = paused
+                    self._status_cache_bytes = payload
+                    self._status_cache_at = now
+                return self._status_cache_bytes
 
-    def status(self) -> dict:
+    def status(self, *, paused: bool | None = None) -> dict:
         now = time.time()
+        with self._startup_lock:
+            scost = self.startup_cost
         with self._lock:
             snap, samples, fam_hist = self._latest, list(self._samples), list(self._fam)
             orphans, health, err, ms = list(self._orphans), self._health, self._error, self._sample_ms
             memory = self._mem_view
             last_full, events, revisions = self._last_full, list(self._events), dict(self._revisions)
         out = {"ts": now, "uptime_s": int(now - self.started), "interval": self.interval,
-               "effective_interval": self._effective_interval, "revisions": revisions, "paused": is_paused(),
+               "effective_interval": self._effective_interval, "revisions": revisions,
+               "paused": is_paused() if paused is None else paused,
                "roots": self.roots, "sample_ms": ms, "error": err, "health": health, "orphans": orphans,
-               "startup": self.startup_cost, "memory": memory, "last_full": last_full, "events": events,
+               "startup": scost, "memory": memory, "last_full": last_full, "events": events,
                "temp": None, "families": [], "samples": [{"ts": t, "entries": e, "free": f} for t, e, f in samples]}
         if snap is not None:
             out["temp"] = {"ts": snap.ts, "entries": snap.total_entries, "free_bytes": snap.free_bytes,
@@ -439,13 +526,40 @@ def startup_view(state: LiveState, refresh: bool = False) -> dict:
 
 
 def _items_with_ram(state: LiveState, items: list) -> list[dict]:
-    ram = ram_by_exe(items, state._mem.all_groups)
+    with state._lock:
+        groups_snap = dict(state._mem.all_groups)
+    ram = ram_by_exe(items, groups_snap)
     out = []
     for i in items:
         d = i.to_dict()
         d["ram"], d["ram_procs"] = ram.get(i.key, (0, 0))
         out.append(d)
     return out
+
+
+def control_action(state: LiveState, route: str, body: dict) -> tuple[int, dict]:
+    """Guarded control-plane actions for the local dashboard (pause/resume/quarantine)."""
+    from yuma.policy import pause as policy_pause, resume as policy_resume
+
+    with state._change_lock:
+        if route == "pause":
+            reason = str(body.get("reason") or "paused from dashboard")[:120]
+            policy_pause(reason)
+            state.request_sample()
+            return 200, {"ok": True, "paused": True, "reason": reason}
+        if route == "resume":
+            existed = policy_resume()
+            state.request_sample()
+            return 200, {"ok": True, "paused": False, "was_paused": existed}
+        if route == "quarantine/purge":
+            from yuma.quarantine import purge as q_purge
+            days = int(body.get("keep_days", state.policy.keep_days))
+            if days < 0 or days > 3650:
+                return 400, {"error": "keep_days must be 0-3650"}
+            runs, freed = q_purge(days)
+            state._refresh_history(time.time(), force=True)
+            return 200, {"ok": True, "runs": runs, "bytes_freed": freed}
+        return 404, {"error": "unknown control action"}
 
 
 def mem_action(state: LiveState, route: str, body: dict) -> tuple[int, dict]:
@@ -474,7 +588,8 @@ def mem_action(state: LiveState, route: str, body: dict) -> tuple[int, dict]:
                                             f"{d['rss'] // MB} MB", key=d["name"].lower(), family=d["name"])
         finally:
             store.close()
-        state._mem_at = 0.0  # resample soon so the page shows the effect
+        with state._lock:
+            state._mem_at = 0.0  # resample soon so the page shows the effect
         state.request_sample()
         state._refresh_history(time.time(), force=True)
     return 200, {"dry_run": False, "closed": done, "refused": plan["refused"], "rss": plan["rss"]}
@@ -582,10 +697,25 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def setup(self) -> None:
+        super().setup()
+        # Bound socket I/O so stalled/half-open clients cannot leak handler threads or FDs indefinitely.
+        try:
+            self.request.settimeout(30.0)
+        except OSError:
+            pass
+
     def _host_ok(self) -> bool:
-        host = (self.headers.get("Host") or "").lower()
-        name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-        name = name.strip("[]")
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return False
+        # Parse IPv6 bracketed hosts ([::1]:8766), bare IPv6 (::1), and host:port cleanly
+        if host.startswith("["):
+            name = host.split("]", 1)[0].lstrip("[")
+        elif host.count(":") == 1:
+            name = host.rsplit(":", 1)[0]
+        else:
+            name = host  # bare IPv6 (e.g. ::1) or bare hostname
         if not (name in self.allowed_hosts or host in self.allowed_hosts):
             return False
         # A loopback Host name is only believable from a loopback client: from the LAN it is a
@@ -620,6 +750,23 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(view).encode(), "application/json")
         elif url.path == "/api/status":
             self._send(200, self.state.status_bytes(), "application/json")
+        elif url.path == "/api/doctor":
+            from yuma.doctor import run_doctor
+            checks = [{"name": c.name, "status": c.status, "detail": c.detail} for c in run_doctor()]
+            self._json(200, {"checks": checks})
+        elif url.path == "/api/quarantine":
+            from yuma.quarantine import quarantine_health
+            self._json(200, quarantine_health(self.state.policy.keep_days))
+        elif url.path == "/api/policy":
+            pol = self.state.policy
+            self._json(200, {
+                "paused": is_paused(),
+                "max_gb_per_run": pol.max_gb_per_run, "keep_days": pol.keep_days,
+                "idle_minutes": pol.idle_minutes, "low_disk_gb": pol.low_disk_gb,
+                "scratch_mode": pol.scratch_mode, "caches_mode": pol.caches_mode,
+                "rules": [{"match": r.match, "age_days": r.age_days, "mode": r.mode, "reap": r.reap}
+                          for r in pol.rules],
+            })
         elif url.path == "/healthz":
             self._send(200, b"ok", "text/plain")
         elif url.path == "/stream":
@@ -653,6 +800,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         url = urlsplit(self.path)
         if not self._host_ok():
+            self._drain_body()
             self._send(403, b"forbidden host", "text/plain")
         elif not self.server.allow_changes:  # type: ignore[attr-defined]
             self._method_not_allowed()
@@ -660,6 +808,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._post_action(startup_action, url.path[len("/api/startup/"):])
         elif url.path.startswith("/api/mem/"):
             self._post_action(mem_action, url.path[len("/api/mem/"):])
+        elif url.path.startswith("/api/control/"):
+            self._post_action(control_action, url.path[len("/api/control/"):])
         else:
             self._method_not_allowed()
 
@@ -694,50 +844,66 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(code, data)
 
     def _stream(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
-        if self.command == "HEAD":
+        if not self.state._sse_sem.acquire(blocking=False):
+            self._send(503, b"too many concurrent streams", "text/plain")
             return
-        last = -1
-        last_sent = 0.0
         try:
-            while not self.state.stop.is_set():
-                keepalive_every = max(5.0, self.state._effective_interval)
-                ver = self.state.version
-                if ver != last:
-                    last = ver
-                    self.wfile.write(b"data: " + self.state.status_bytes() + b"\n\n")
-                    self.wfile.flush()
-                    last_sent = time.monotonic()
-                elif time.monotonic() - last_sent >= keepalive_every:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                    last_sent = time.monotonic()
-                with self.state._cond:
-                    if self.state.version == last and not self.state.stop.is_set():
-                        remaining = max(0.1, keepalive_every - (time.monotonic() - last_sent))
-                        self.state._cond.wait(timeout=remaining)
-        except (BrokenPipeError, ConnectionError, OSError):
-            return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            last = -1
+            last_sent = 0.0
+            try:
+                while not self.state.stop.is_set():
+                    keepalive_every = max(5.0, self.state._effective_interval)
+                    ver = self.state.version
+                    if ver != last:
+                        last = ver
+                        self.wfile.write(b"data: " + self.state.status_bytes() + b"\n\n")
+                        self.wfile.flush()
+                        last_sent = time.monotonic()
+                    elif time.monotonic() - last_sent >= keepalive_every:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_sent = time.monotonic()
+                    with self.state._cond:
+                        if self.state.version == last and not self.state.stop.is_set():
+                            remaining = max(0.1, keepalive_every - (time.monotonic() - last_sent))
+                            self.state._cond.wait(timeout=remaining)
+            except (BrokenPipeError, ConnectionError, TimeoutError, OSError):
+                return
+        finally:
+            self.state._sse_sem.release()
 
     def _report(self, analyze_now: bool) -> None:
         from yuma.report import collect_report, render_report
 
         cache = self.server.report_cache  # type: ignore[attr-defined]
         key = "analyze" if analyze_now else "plain"
-        with self.server.report_lock:  # type: ignore[attr-defined]
+        # Use separate locks for plain vs analyze so a 30s disk walk never blocks plain /report
+        lock = self.server.report_locks[key]  # type: ignore[attr-defined]
+        with lock:
             hit = cache.get(key)
             if not hit or time.time() - hit[0] > REPORT_TTL_S:
                 analysis = None
                 if analyze_now:
                     from yuma.analyze import analyze
-                    analysis = analyze(self.state.roots)
+                    from yuma.cli import _load_excludes
+                    analysis = analyze(self.state.roots, excludes=_load_excludes(None))
                 store = self.state._store_factory()
                 try:
-                    data = collect_report(store, self.state.policy, days=30, analysis=analysis)
+                    with self.state._startup_lock:
+                        scost = self.state.startup_cost
+                    with self.state._lock:
+                        mview = self.state._mem_view
+                    orphs = find_orphans(self.state._procs_fn(), self.state.roots,
+                                         grace_s=self.state.policy.reap_grace_minutes * 60)
+                    data = collect_report(store, self.state.policy, days=30, analysis=analysis,
+                                          orphans=orphs, startup_cost=scost, memory_view=mview)
                 finally:
                     store.close()
                 nonce = secrets.token_urlsafe(16)
@@ -776,7 +942,7 @@ def is_loopback(host: str) -> bool:
     return ip.is_loopback
 
 
-def make_server(state: LiveState, host: str = "127.0.0.1", port: int = 6666,
+def make_server(state: LiveState, host: str = "127.0.0.1", port: int = 8766,
                 extra_hosts: list[str] | None = None) -> ThreadingHTTPServer:
     """Writes are allowed only when state.allow_changes is set, and only on a loopback address:
     there is no login, so anyone who can reach the port could close apps or change startup.
@@ -787,7 +953,9 @@ def make_server(state: LiveState, host: str = "127.0.0.1", port: int = 6666,
     allowed = {"localhost", "127.0.0.1", "::1", host.lower(), *(h.lower() for h in extra_hosts or [])}
     handler = type("YumaHandler", (_Handler,), {"state": state, "allowed_hosts": allowed})
     srv = _Server((host, port), handler)
-    srv.report_cache, srv.report_lock = {}, threading.Lock()  # type: ignore[attr-defined]
+    srv.report_cache = {}  # type: ignore[attr-defined]
+    srv.report_lock = threading.Lock()  # type: ignore[attr-defined]
+    srv.report_locks = {"plain": threading.Lock(), "analyze": threading.Lock()}  # type: ignore[attr-defined]
     srv.token, srv.allow_changes = secrets.token_urlsafe(24), state.allow_changes  # type: ignore[attr-defined]
     return srv
 
@@ -835,6 +1003,16 @@ button:disabled{opacity:.45;cursor:not-allowed}button.pri{border-color:var(--acc
  <div class="card jump" data-target="memory-sec" tabindex="0" role="link"><div class="muted">RAM used</div><div id="ram" class="big">Loading…</div><div id="ramd" class="muted"></div></div>
  <div class="card jump" data-target="orphan-sec" tabindex="0" role="link"><div class="muted">Orphan groups</div><div id="orph" class="big">Loading…</div><div id="samp" class="muted"></div></div>
 </div>
+<section id="control-sec"><h2>Control plane: watch, doctor, quarantine &amp; policy</h2>
+<div class="bar" id="ctrl-bar">
+ <span id="ctrl-watch" class="muted">Watch: loading…</span>
+ <button id="ctrl-pause-btn" type="button" hidden>Pause watch</button>
+ <button id="ctrl-purge-btn" type="button" class="danger" hidden>Purge quarantine</button>
+ <button id="ctrl-refresh" type="button">Refresh diagnostics</button>
+ <span id="ctrl-msg" class="muted" role="status" aria-live="polite"></span>
+</div>
+<div id="ctrl-diag" class="muted" style="font-size:13px"></div>
+</section>
 <section id="memory-sec"><h2>Memory: who is eating RAM <span class="muted" id="memsub"></span></h2>
 <div id="advice" class="muted"></div>
 <div class="chart-wrap"><svg id="s2" viewBox="0 0 600 64" preserveAspectRatio="none"></svg><div id="t2" class="tip"></div></div>
@@ -937,6 +1115,8 @@ function renderMem(m){
  const ad=$('advice');ad.replaceChildren();
  m.advice.forEach(a=>{const p=document.createElement('div');p.textContent=(a.kind==='bad'?'! ':a.kind==='warn'?'* ':'- ')+a.text;p.className=a.kind==='info'?'':a.kind;ad.appendChild(p)});
  drawChart($('s2'),$('t2'),m.history.map(h=>[h.ts,h.percent]),true,v=>v.toFixed(0)+'% RAM');
+ const liveNames=new Set(m.groups.filter(g=>g.can_close).map(g=>g.name));
+ Array.from(picked).forEach(n=>{if(!liveNames.has(n))picked.delete(n)});
  syncTable($('mapps'),m.groups,g=>g.name.toLowerCase(),(tr,g)=>{
   ensureCells(tr,7);
   const c0=tr.children[0];
@@ -1006,6 +1186,32 @@ $('pause-btn').onclick=()=>{
  $('pause-btn').textContent=streamPaused?'Resume live':'Freeze display';
  if(!streamPaused&&lastData)render(lastData);
 };
+async function loadControlPlane(){
+ try{
+  const [dr,qr,pr]=await Promise.all([fetch('/api/doctor'),fetch('/api/quarantine'),fetch('/api/policy')]);
+  const [doc,q,pol]=await Promise.all([dr.json(),qr.json(),pr.json()]);
+  $('ctrl-watch').textContent='Watch: '+(pol.paused?'PAUSED':'active')+' · '+pol.rules.length+' rule(s) · quarantine '+hb(q.bytes||0)+' ('+(q.runs||[]).length+' runs)';
+  if(CHANGES){
+   const pb=$('ctrl-pause-btn');pb.hidden=false;pb.textContent=pol.paused?'Resume watch':'Pause watch';pb.dataset.paused=pol.paused?'1':'0';
+   $('ctrl-purge-btn').hidden=!(q.runs&&q.runs.length);
+  }
+  const issues=(doc.checks||[]).filter(c=>c.status!=='ok');
+  $('ctrl-diag').textContent=issues.length?'Doctor notices: '+issues.map(c=>c.name+' ('+c.status+'): '+c.detail).join(' · '):'Doctor: all '+(doc.checks||[]).length+' checks ok.';
+ }catch(e){$('ctrl-diag').textContent='Diagnostics unavailable: '+e.message}
+}
+$('ctrl-refresh').onclick=loadControlPlane;
+$('ctrl-pause-btn').onclick=async()=>{
+ const wantResume=$('ctrl-pause-btn').dataset.paused==='1';
+ const r=await fetch('/api/control/'+(wantResume?'resume':'pause'),{method:'POST',headers:{'Content-Type':'application/json','X-Yuma-Token':TOKEN},body:JSON.stringify({})});
+ const d=await r.json();$('ctrl-msg').textContent=r.ok?(d.paused?'Watch paused.':'Watch resumed.'):(d.error||'failed');
+ loadControlPlane();
+};
+$('ctrl-purge-btn').onclick=async()=>{
+ const r=await fetch('/api/control/quarantine/purge',{method:'POST',headers:{'Content-Type':'application/json','X-Yuma-Token':TOKEN},body:JSON.stringify({keep_days:0})});
+ const d=await r.json();$('ctrl-msg').textContent=r.ok?('Purged '+d.runs+' run(s), freed '+hb(d.bytes_freed||0)):(d.error||'failed');
+ loadControlPlane();
+};
+loadControlPlane();
 setInterval(()=>{
  if(!lastRecvAt)return;
  const age=Math.round((Date.now()-lastRecvAt)/1000);

@@ -74,19 +74,31 @@ def run_doctor(*, db_path: Path | None = None, q_base: Path | None = None,
     else:
         checks.append(Check("kill_switch", "ok", "active (not paused)"))
 
-    # 2. SQLite database integrity + WAL size
+    # 2. SQLite database integrity + WAL size (read-only: never creates or mutates yuma.db)
     dbp = db_path or (state_dir() / "yuma.db")
-    try:
-        with Store(dbp) as st:
-            qc = st.db.execute("PRAGMA quick_check").fetchone()[0]
-            jmode = st.db.execute("PRAGMA journal_mode").fetchone()[0]
-        db_size = dbp.stat().st_size if dbp.exists() else 0
-        wal = Path(str(dbp) + "-wal")
-        wal_size = wal.stat().st_size if wal.exists() else 0
-        status = "ok" if qc == "ok" and wal_size < 50 * 1024**2 else ("bad" if qc != "ok" else "warn")
-        checks.append(Check("database", status, f"{qc} ({jmode}), db {_hb(db_size)}, wal {_hb(wal_size)}"))
-    except (sqlite3.DatabaseError, OSError) as e:
-        checks.append(Check("database", "bad", f"error opening {dbp}: {e}"))
+    if not dbp.exists():
+        checks.append(Check("database", "ok", f"not created yet ({dbp.name})"))
+    else:
+        try:
+            with Store(dbp, readonly=True) as st:
+                qc = st.db.execute("PRAGMA quick_check").fetchone()[0]
+                jmode = st.db.execute("PRAGMA journal_mode").fetchone()[0]
+            db_size = dbp.stat().st_size
+            wal = Path(str(dbp) + "-wal")
+            wal_size = wal.stat().st_size if wal.exists() else 0
+            status = "ok" if qc == "ok" and wal_size < 50 * 1024**2 else ("bad" if qc != "ok" else "warn")
+            checks.append(Check("database", status, f"{qc} ({jmode}), db {_hb(db_size)}, wal {_hb(wal_size)}"))
+        except (sqlite3.DatabaseError, OSError) as e:
+            checks.append(Check("database", "bad", f"error opening {dbp}: {e}"))
+
+    # 2b. Watch log size check
+    wlog = app_dir() / "watch.log"
+    if wlog.exists():
+        try:
+            wsize = wlog.stat().st_size
+            checks.append(Check("watch_log", "warn" if wsize > 5 * 1024**2 else "ok", f"watch.log {_hb(wsize)}"))
+        except OSError:
+            pass
 
     # 3. Quarantine bloat
     keep_days = pol.keep_days if pol else 14

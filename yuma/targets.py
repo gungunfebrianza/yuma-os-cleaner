@@ -53,7 +53,7 @@ WINDOWS_TARGETS: dict[str, Target] = {
     ),
     "thumbnails": Target(
         name="thumbnails",
-        paths=[r"%LOCALAPPDATA%\Microsoft\Windows\Explorer"],
+        paths=[r"%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db"],
         description="Thumbnail cache (thumbcache_*.db)",
         default_enabled=False,
     ),
@@ -172,7 +172,7 @@ def resolve_targets(selector: str) -> list[Target]:
     if selector.strip().lower() == "all":
         return [t for t in TARGET_REGISTRY.values() if t.default_enabled]
 
-    names = [n.strip() for n in selector.split(",") if n.strip()]
+    names = list(dict.fromkeys(n.strip() for n in selector.split(",") if n.strip()))
     unknown = [n for n in names if n not in TARGET_REGISTRY]
     if unknown:
         raise ValueError(f"Unknown target(s): {', '.join(unknown)}. "

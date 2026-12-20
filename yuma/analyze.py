@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from yuma.cleaner import DEFAULT_EXCLUDES, Matcher, _walk, _WalkStats, is_reparse_point
+from yuma.cleaner import DEFAULT_EXCLUDES, Matcher, _walk, _WalkStats, disk_size, is_reparse_point
 from yuma.families import family_of
 from yuma.platforms import io_threads
 
@@ -76,19 +76,29 @@ def _measure_entry(args: tuple[str, str, bool, float]):
     except OSError:
         return path, name, is_dir, 0, 0, bf, bb, {}, 0
     if not is_dir:
+        sz = disk_size(path, st0)
         i = _bucket_index(max(0.0, (now - st0.st_mtime) / DAY))
-        bf[i], bb[i] = 1, st0.st_size
-        return path, name, False, 1, st0.st_size, bf, bb, {}, 0
-    for _p, rel, st in _walk(path, Matcher([]), ws, [], 1):
+        bf[i], bb[i] = 1, sz
+        return path, name, False, 1, sz, bf, bb, {}, 0
+    seen_inodes: set[tuple[int, int]] = set()
+    for fpath, rel, st in _walk(path, Matcher([]), ws, None, 1):
         files += 1
-        size += st.st_size
+        sz = disk_size(fpath, st)
+        if st.st_nlink > 1 and st.st_ino:
+            ik = (st.st_dev, st.st_ino)
+            if ik in seen_inodes:
+                sz = 0
+            else:
+                seen_inodes.add(ik)
+        size += sz
         i = _bucket_index(max(0.0, (now - st.st_mtime) / DAY))
         bf[i] += 1
-        bb[i] += st.st_size
-        top = rel.split("\\", 1)[0] if "\\" in rel else "(files in folder)"
+        bb[i] += sz
+        # _walk normalizes relative paths with "\\" across platforms
+        top = rel.split("\\", 1)[0] if "\\" in rel else (rel.split("/", 1)[0] if "/" in rel else "(files in folder)")
         c = children.setdefault(top, [0, 0])
         c[0] += 1
-        c[1] += st.st_size
+        c[1] += sz
     return path, name, True, files, size, bf, bb, children, ws.skipped_links
 
 
@@ -105,6 +115,7 @@ def analyze(roots: list[str], excludes: list[str] | None = None, workers: int = 
     out = Analysis(ts=now, roots=list(roots), ages=[AgeBucket(label) for label, _l, _h in BUCKETS])
     patterns = DEFAULT_EXCLUDES + list(excludes or [])
     matcher = Matcher(patterns)
+    per_pattern = [(p, Matcher([p])) for p in patterns]
 
     jobs, hidden = [], {}
     for root in roots:
@@ -123,14 +134,19 @@ def analyze(roots: list[str], excludes: list[str] | None = None, workers: int = 
                     continue
                 args = (e.path, e.name, statmod.S_ISDIR(st.st_mode), now)
                 if matcher.match(e.name, e.name):
-                    hidden[e.path] = next((p for p in patterns if Matcher([p]).match(e.name, e.name)), "?")
+                    hidden[e.path] = next((p for p, m in per_pattern if m.match(e.name, e.name)), "?")
                     jobs.append(args)
                 else:
                     jobs.append(args)
 
     fam_nodes: dict[str, list[tuple[str, int, int, dict]]] = {}
-    with ThreadPoolExecutor(max_workers=io_threads(workers)) as pool:
-        for path, name, is_dir, files, size, bf, bb, children, links in pool.map(_measure_entry, jobs):
+    n_workers = io_threads(workers)
+    if n_workers <= 1:
+        results = (_measure_entry(j) for j in jobs)
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            results = list(pool.map(_measure_entry, jobs))
+    for path, name, is_dir, files, size, bf, bb, children, links in results:
             out.links_skipped += links
             if path in hidden:
                 out.excluded.append(ExcludedEntry(name, size, files, hidden[path]))

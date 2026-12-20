@@ -42,6 +42,7 @@ $rows = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-P
 """
 
 _last_ingest = 0.0
+_ingest_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -64,12 +65,21 @@ def windows_boots(b) -> list[dict]:
 
 
 def ingest_windows(store, b, *, force: bool = False, now: float | None = None) -> int:
-    """Copy new event-100 boots into the table. At most once an hour unless forced. Returns boots written."""
+    """Copy new event-100 boots into the table. At most once an hour across processes unless forced.
+    Returns boots written."""
     global _last_ingest
     now = now if now is not None else time.time()
-    if not force and now - _last_ingest < 3600:
-        return 0
-    _last_ingest = now
+    with _ingest_lock:
+        persisted = 0.0
+        if hasattr(store, "meta_get"):
+            try:
+                persisted = float(store.meta_get("bootperf_last_ingest_ts") or 0.0)
+            except ValueError:
+                persisted = 0.0
+        last = max(_last_ingest, persisted)
+        if not force and last > 0 and now - last < 3600:
+            return 0
+        _last_ingest = now
     n = 0
     for e in windows_boots(b):
         if e["boot_ms"] <= 0:
@@ -77,6 +87,11 @@ def ingest_windows(store, b, *, force: bool = False, now: float | None = None) -
         store.boot_upsert(e["ts"] - e["boot_ms"] / 1000, boot_ms=e["boot_ms"], main_ms=e["main_ms"] or None,
                           post_ms=e["post_ms"] or None, win_apps=e["apps"] or None)
         n += 1
+    if hasattr(store, "meta_set"):
+        try:
+            store.meta_set("bootperf_last_ingest_ts", str(now))
+        except Exception:  # noqa: BLE001
+            pass
     return n
 
 
@@ -178,23 +193,33 @@ def record_boot(store, items: list[StartupItem], *, boot_time: float | None = No
     return store.boot_upsert(bt, **_config_fields(items))
 
 
+def _effective_boot_key(boot_time: float, desktop_at: float | None) -> float:
+    """Under Windows Fast Startup, psutil.boot_time() stays frozen at the last cold boot across
+    multiple shutdown/sign-in cycles. When desktop_at is far newer than boot_time (> 10 min),
+    key the boot on desktop_at so every Fast Startup sign-in gets its own boot row."""
+    if desktop_at is not None and desktop_at - boot_time > 600:
+        return desktop_at
+    return boot_time
+
+
 def probe(store, b=None, *, items: list[StartupItem] | None = None, boot_time: float | None = None,
           desktop_at: float | None = None, clock=time.time, sleep=time.sleep, cpu=None, disk=None,
           procs_fn=proc_table) -> dict:
     """Time this boot's settling and record what the startup programs cost. Run it right after sign-in."""
     import psutil
     b = b or WinBackend()
-    bt = boot_time if boot_time is not None else psutil.boot_time()
+    raw_bt = boot_time if boot_time is not None else psutil.boot_time()
+    desk = desktop_at if desktop_at is not None else desktop_start(raw_bt)
+    bt = _effective_boot_key(raw_bt, desk)
     items = items if items is not None else scan(b, deep=False)
     key = record_boot(store, items, boot_time=bt)
     have = next((r for r in store.boots(10) if r["boot_start"] == key), None)
     if have and have["settle_s"] is not None:
         return {"status": "already", "settle_s": have["settle_s"]}
-    desk = desktop_at if desktop_at is not None else desktop_start(bt)
     if desk is None:
         return {"status": "no-desktop"}
     late = clock() - desk
-    store.boot_upsert(bt, desktop_s=round(desk - bt, 1))
+    store.boot_upsert(bt, desktop_s=round(max(0.0, desk - bt), 1))
     if late > LATE_START_S:
         return {"status": "late", "late_s": round(late)}
     if cpu is None or disk is None:
@@ -272,14 +297,59 @@ def metric_of(row: dict) -> tuple[float, str] | None:
 
 
 def _series(rows: list[dict]) -> tuple[list[tuple[int, float]], str]:
-    """(oldest-first [(boot_start, seconds)], source) using whichever source covers more boots."""
+    """(oldest-first [(boot_start, seconds)], source) using whichever source covers more boots.
+    Excludes timed-out probes (settled == 0) so 300s timeouts don't poison medians/noise."""
     by: dict[str, list[tuple[int, float]]] = {"windows": [], "probe": []}
     for r in sorted(rows, key=lambda r: r["boot_start"]):
         m = metric_of(r)
-        if m:
-            by[m[1]].append((r["boot_start"], m[0]))
+        if not m:
+            continue
+        if m[1] == "probe" and r.get("settled") == 0:
+            continue
+        by[m[1]].append((r["boot_start"], m[0]))
     src = "windows" if len(by["windows"]) >= len(by["probe"]) and by["windows"] else "probe"
     return by[src], src
+
+
+def _robust_spread(vals: list[float]) -> float:
+    """Robust half-spread using MAD (1.4826 * median(|x - med|)), resistant to single Windows Update
+    outlier boots; falls back to half-range only for tiny 2-3 sample sets when MAD is 0."""
+    if len(vals) < 2:
+        return 0.0
+    med = statistics.median(vals)
+    mad = statistics.median(abs(v - med) for v in vals)
+    if mad > 0:
+        return 1.4826 * mad
+    return (max(vals) - min(vals)) / 2
+
+
+def diff_boots(rows: list[dict]) -> dict | None:
+    """Compare the latest measured boot against the fastest recent baseline boot, listing which
+    startup items were added or removed between them."""
+    measured = []
+    for r in rows:
+        m = metric_of(r)
+        if m and not (m[1] == "probe" and r.get("settled") == 0):
+            measured.append((r, m[0], m[1]))
+    if len(measured) < 2:
+        return None
+    latest_row, latest_s, src = measured[0]
+    same_src = [(r, s) for r, s, ms in measured[1:15] if ms == src]
+    if not same_src:
+        return None
+    fast_row, fast_s = min(same_src, key=lambda rs: rs[1])
+    cur_keys = set(latest_row.get("enabled_keys") or [])
+    prev_keys = set(fast_row.get("enabled_keys") or [])
+    return {
+        "latest_boot": latest_row["boot_start"],
+        "latest_s": round(latest_s, 1),
+        "fastest_boot": fast_row["boot_start"],
+        "fastest_s": round(fast_s, 1),
+        "delta_s": round(latest_s - fast_s, 1),
+        "source": src,
+        "added": sorted(cur_keys - prev_keys) if (cur_keys or prev_keys) else [],
+        "removed": sorted(prev_keys - cur_keys) if (cur_keys or prev_keys) else [],
+    }
 
 
 def _stats(vals: list[float]) -> dict:
@@ -306,22 +376,26 @@ def effects(store, *, items: list[StartupItem] | None = None, k: int = WINDOW_BO
             gap_s: float = BATCH_GAP_S) -> list[dict]:
     """Newest first: one verdict per batch of startup changes, from the boots either side of it."""
     series, metric = _series(store.boots(500))
-    log = [e for e in reversed(store.startup_log(2000)) if e["ok"] and not e["dry_run"] and e["action"] in CHANGE_ACTIONS]
-    batches: list[list[dict]] = []
+    log = [e for e in reversed(store.startup_log(2000))
+           if e["ok"] and not e["dry_run"] and (e.get("detail") or "") != "pending" and e["action"] in CHANGE_ACTIONS]
+    raw_batches: list[list[dict]] = []
     for e in log:
-        if batches and e["ts"] - batches[-1][-1]["ts"] <= gap_s:
-            batches[-1].append(e)
+        if raw_batches and e["ts"] - raw_batches[-1][-1]["ts"] <= gap_s:
+            raw_batches[-1].append(e)
         else:
-            batches.append([e])
+            raw_batches.append([e])
+    # Filter out net-noop batches BEFORE computing neighbor boundaries so they don't truncate windows.
+    batches: list[tuple[list[dict], list[dict]]] = []
+    for b in raw_batches:
+        ch = _net_changes(b)
+        if ch:
+            batches.append((b, ch))
     by_key = {i.key: i for i in items or []}
     out = []
-    for n, batch in enumerate(batches):
-        changes = _net_changes(batch)
-        if not changes:
-            continue
+    for n, (batch, changes) in enumerate(batches):
         t0, t1 = batch[0]["ts"], batch[-1]["ts"]
-        prev_end = batches[n - 1][-1]["ts"] if n else 0.0
-        next_start = batches[n + 1][0]["ts"] if n + 1 < len(batches) else float("inf")
+        prev_end = batches[n - 1][0][-1]["ts"] if n else 0.0
+        next_start = batches[n + 1][0][0]["ts"] if n + 1 < len(batches) else float("inf")
         before = [v for bs, v in series if prev_end < bs < t0][-k:]
         after = [v for bs, v in series if t1 < bs < next_start][:k]
         eff = {"ts": t0, "changes": changes, "metric": metric, "before": _stats(before), "after": _stats(after),
@@ -336,7 +410,7 @@ def effects(store, *, items: list[StartupItem] | None = None, k: int = WINDOW_BO
             eff["verdict"] = "waiting" if len(before) >= min_boots else "no-baseline"
         else:
             delta = statistics.median(after) - statistics.median(before)
-            noise = max(2.0, (max(before) - min(before)) / 2, (max(after) - min(after)) / 2)
+            noise = max(2.0, _robust_spread(before), _robust_spread(after))
             eff.update(delta_s=round(delta, 1), noise_s=round(noise, 1),
                        verdict="faster" if delta < -noise else "slower" if delta > noise else "unclear")
         out.append(eff)

@@ -8,15 +8,20 @@ Autonomy levels, per rule, lowest to highest:
 Anything not matched by a rule is observe. A PAUSE file is a global kill switch for all actions.
 """
 import fnmatch
+import math
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from yuma.fsio import atomic_write_text
 from yuma.paths import state_dir
 
 MODES = ("observe", "suggest", "quarantine", "delete")
 REAP_MODES = ("off", "suggest", "auto")
 CACHES_MODES = ("observe", "suggest", "clear")
+BUILD_COSTS = ("instant", "fast", "heavy")
+_RULE_KEYS = frozenset({"match", "age_days", "mode", "reap"})
+_TOP_SECTIONS = frozenset({"general", "rule", "stale", "builds", "memory", "quarantine"})
 
 
 class PolicyError(ValueError):
@@ -77,6 +82,17 @@ class Policy:
     caches_every_days: float = 7.0  # at most one automatic clear per this many days
     # hiberfil.sys: only ever suggested (changing it needs admin), see hibernate.py
     hibernate_alerts: bool = True  # on low disk, suggest turning hibernation off or reduced
+    # declarative extensions (all observe/disabled by default so existing policy.toml stays identical)
+    stale_mode: str = "observe"  # observe | suggest | quarantine | delete
+    stale_idle_hours: float = 6.0
+    builds_mode: str = "observe"  # observe | suggest | quarantine | delete
+    builds_idle_minutes: float = 30.0
+    builds_max_cost: str = "fast"  # instant | fast | heavy
+    builds_paths: list[str] = field(default_factory=list)
+    quarantine_max_gb: float = 0.0  # 0 = unlimited (only keep_days applies)
+    memory_alert_pct: float = 90.0
+    memory_commit_alert_pct: float = 90.0
+    dnd_defer_processes: bool = True  # defer automatic cache clears while heavy build tools run
     rules: list[Rule] = field(default_factory=list)
 
     def rule_for(self, name: str) -> Rule | None:
@@ -94,20 +110,102 @@ def policy_path() -> Path:
     return state_dir() / "policy.toml"
 
 
+_GENERAL_FIELDS = {f.name: f for f in fields(Policy) if f.name not in ("rules", "builds_paths")}
+_POSITIVE_FIELDS = frozenset({"max_gb_per_run", "interval_minutes", "full_every_minutes", "keep_days",
+                              "temp_gb", "rate_mb_per_hour", "rate_entries_per_hour", "spike_sigma",
+                              "caches_gb", "caches_every_days", "stale_idle_hours", "builds_idle_minutes"})
+_NONNEG_FIELDS = frozenset({"idle_minutes", "low_disk_gb", "emergency_age_days", "min_gain_mb",
+                            "new_family_min_entries", "new_family_min_mb", "alert_cooldown_hours",
+                            "health_min_score", "startup_unused_days", "reap_grace_minutes",
+                            "reap_max_cpu_percent", "scratch_age_days", "scratch_emergency_idle_hours",
+                            "disk_drop_gb_per_day", "quarantine_max_gb", "memory_alert_pct",
+                            "memory_commit_alert_pct"})
+
+
+def _coerce_field(section: str, key: str, val, expected_val):
+    if isinstance(expected_val, bool):
+        if not isinstance(val, bool):
+            raise PolicyError(f"[{section}] {key} must be a boolean (true/false), got {val!r}")
+        return val
+    if isinstance(expected_val, int):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise PolicyError(f"[{section}] {key} must be an integer, got {val!r}")
+        return val
+    if isinstance(expected_val, float):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise PolicyError(f"[{section}] {key} must be a number, got {val!r}")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise PolicyError(f"[{section}] {key} must be finite, got {val!r}")
+        return fval
+    if isinstance(expected_val, str):
+        if not isinstance(val, str):
+            raise PolicyError(f"[{section}] {key} must be a string, got {val!r}")
+        return val
+    return val
+
+
+def _apply_section(pol: Policy, section: str, mapping: dict, prefix: str = "") -> None:
+    if not isinstance(mapping, dict):
+        raise PolicyError(f"[{section}] must be a table")
+    for key, val in mapping.items():
+        attr = f"{prefix}{key}"
+        if attr == "builds_paths":
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise PolicyError(f"[{section}] {key} must be a list of paths")
+            pol.builds_paths = list(val)
+            continue
+        if attr not in _GENERAL_FIELDS:
+            raise PolicyError(f"unknown setting [{section}] {key}")
+        cur = getattr(pol, attr)
+        coerced = _coerce_field(section, key, val, cur)
+        if attr in _POSITIVE_FIELDS and coerced <= 0:
+            raise PolicyError(f"[{section}] {key} must be > 0, got {coerced!r}")
+        if attr in _NONNEG_FIELDS and coerced < 0:
+            raise PolicyError(f"[{section}] {key} must be >= 0, got {coerced!r}")
+        setattr(pol, attr, coerced)
+
+
 def _parse(data: dict) -> Policy:
+    unknown_top = set(data) - _TOP_SECTIONS
+    if unknown_top:
+        raise PolicyError(f"unknown top-level section(s): {', '.join(sorted(unknown_top))}")
     pol = Policy()
-    for key, val in data.get("general", {}).items():
-        if not hasattr(pol, key) or key == "rules":
-            raise PolicyError(f"unknown setting [general] {key}")
-        setattr(pol, key, type(getattr(pol, key))(val))
-    if pol.scratch_mode not in MODES:
-        raise PolicyError(f"[general] scratch_mode must be one of {', '.join(MODES)}")
+    _apply_section(pol, "general", data.get("general", {}))
+    if "stale" in data:
+        _apply_section(pol, "stale", data["stale"], prefix="stale_")
+    if "builds" in data:
+        _apply_section(pol, "builds", data["builds"], prefix="builds_")
+    if "memory" in data:
+        _apply_section(pol, "memory", data["memory"], prefix="memory_")
+    if "quarantine" in data:
+        qsec = dict(data["quarantine"])
+        if "keep_days" in qsec:
+            _apply_section(pol, "quarantine", {"keep_days": qsec.pop("keep_days")})
+        if qsec:
+            _apply_section(pol, "quarantine", qsec, prefix="quarantine_")
+    for mode_key in ("scratch_mode", "stale_mode", "builds_mode"):
+        if getattr(pol, mode_key) not in MODES:
+            raise PolicyError(f"{mode_key} must be one of {', '.join(MODES)}")
     if pol.caches_mode not in CACHES_MODES:
         raise PolicyError(f"[general] caches_mode must be one of {', '.join(CACHES_MODES)}")
-    for raw in data.get("rule", []):
-        if "match" not in raw:
-            raise PolicyError("every [[rule]] needs a 'match' glob")
-        rule = Rule(match=str(raw["match"]), age_days=float(raw.get("age_days", 7)),
+    if pol.builds_max_cost not in BUILD_COSTS:
+        raise PolicyError(f"builds_max_cost must be one of {', '.join(BUILD_COSTS)}")
+    raw_rules = data.get("rule", [])
+    if not isinstance(raw_rules, list):
+        raise PolicyError("[[rule]] must be an array of tables")
+    for raw in raw_rules:
+        if not isinstance(raw, dict):
+            raise PolicyError("every [[rule]] entry must be a table")
+        unknown_rule = set(raw) - _RULE_KEYS
+        if unknown_rule:
+            raise PolicyError(f"unknown key(s) in [[rule]]: {', '.join(sorted(unknown_rule))}")
+        if "match" not in raw or not isinstance(raw["match"], str) or not raw["match"].strip():
+            raise PolicyError("every [[rule]] needs a non-empty string 'match' glob")
+        age_raw = raw.get("age_days", 7.0)
+        if isinstance(age_raw, bool) or not isinstance(age_raw, (int, float)) or not math.isfinite(float(age_raw)):
+            raise PolicyError(f"rule '{raw['match']}': age_days must be a finite number")
+        rule = Rule(match=raw["match"], age_days=float(age_raw),
                     mode=raw.get("mode", "observe"), reap=raw.get("reap", "suggest"))
         if rule.mode not in MODES:
             raise PolicyError(f"rule '{rule.match}': mode must be one of {', '.join(MODES)}")
@@ -190,7 +288,7 @@ def write_starter(path: Path | None = None, force: bool = False) -> Path:
     path = path or policy_path()
     if path.exists() and not force:
         raise FileExistsError(str(path))
-    path.write_text(STARTER, encoding="utf-8")
+    atomic_write_text(path, STARTER)
     return path
 
 
@@ -205,7 +303,7 @@ def is_paused() -> bool:
 
 
 def pause(reason: str = "") -> None:
-    pause_file().write_text(reason or "paused", encoding="utf-8")
+    atomic_write_text(pause_file(), reason or "paused")
 
 
 def resume() -> bool:

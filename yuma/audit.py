@@ -50,11 +50,15 @@ class AuditLogger:
     def __exit__(self, *_exc) -> None:
         self.flush()
 
-    def log_delete(self, target: str, path: str, size: int) -> None:
+    def log_delete(self, target: str, path: str, size: int, *, quarantined: bool = False) -> None:
         with self._lock:
-            agg = self._pending.setdefault(target, {"files": 0, "size": 0, "folders": {}})
-            agg["files"] += 1
-            agg["size"] += size
+            agg = self._pending.setdefault(target, {"files": 0, "size": 0, "q_files": 0, "q_size": 0, "folders": {}})
+            if quarantined:
+                agg["q_files"] += 1
+                agg["q_size"] += size
+            else:
+                agg["files"] += 1
+                agg["size"] += size
             folder = _top_folder(path)
             folders = agg["folders"]
             folders[folder] = folders.get(folder, 0) + size
@@ -65,30 +69,63 @@ class AuditLogger:
             if self._detail is None:
                 self.runs_dir.mkdir(parents=True, exist_ok=True)
                 self._detail = gzip.open(self.runs_dir / f"{self.run_id}.jsonl.gz", "at", encoding="utf-8")
-            self._detail.write(json.dumps({"target": target, "path": path, "size": size}) + "\n")
+            rec = {"target": target, "path": path, "size": size}
+            if quarantined:
+                rec["quarantined"] = True
+            self._detail.write(json.dumps(rec) + "\n")
             if not self._registered:
                 atexit.register(self._flush_at_exit)  # a caller that forgets flush() still gets its summary
                 self._registered = True
+
+    def log_event(self, target: str, files: int, size: int, *, action: str = "delete") -> None:
+        """Record a non-file summary event (e.g. quarantine purge freeing bytes, or restore reversing)."""
+        ts = datetime.now().isoformat(timespec="seconds")
+        rec = {"ts": ts, "target": target, "files": int(files), "size": int(size),
+               "run": self.run_id, "action": action, "top": []}
+        with self._lock:
+            from yuma.fsio import ProcessLock
+            lock = ProcessLock(self.log_dir / "audit.lock")
+            lock.acquire()
+            try:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+                self._rotate()
+            finally:
+                lock.release()
 
     def flush(self) -> None:
         """Write one summary line per target and close the detail file. Safe to call repeatedly."""
         with self._lock:
             if self._detail is not None:
-                self._detail.close()
-                self._detail = None
+                try:
+                    self._detail.close()
+                finally:
+                    self._detail = None
             if self._registered:
                 atexit.unregister(self._flush_at_exit)
                 self._registered = False
             if not self._pending:
                 return
             ts = datetime.now().isoformat(timespec="seconds")
-            with open(self.path, "a", encoding="utf-8") as f:
-                for target, agg in self._pending.items():
-                    top = sorted(agg["folders"].items(), key=lambda kv: -kv[1])[:TOP_FOLDERS]
-                    f.write(json.dumps({"ts": ts, "target": target, "files": agg["files"], "size": agg["size"],
-                                        "run": self.run_id, "top": [[p, b] for p, b in top]}) + "\n")
-            self._pending.clear()
-            self._rotate()
+            from yuma.fsio import ProcessLock
+            lock = ProcessLock(self.log_dir / "audit.lock")
+            lock.acquire()
+            try:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    for target, agg in self._pending.items():
+                        top = sorted(agg["folders"].items(), key=lambda kv: -kv[1])[:TOP_FOLDERS]
+                        top_list = [[p, b] for p, b in top]
+                        if agg["files"]:
+                            f.write(json.dumps({"ts": ts, "target": target, "files": agg["files"], "size": agg["size"],
+                                                "run": self.run_id, "action": "delete", "top": top_list}) + "\n")
+                        if agg["q_files"]:
+                            f.write(json.dumps({"ts": ts, "target": target, "files": agg["q_files"],
+                                                "size": agg["q_size"], "run": self.run_id, "quarantined": True,
+                                                "action": "quarantine", "top": top_list}) + "\n")
+                self._pending.clear()
+                self._rotate()
+            finally:
+                lock.release()
 
     def _flush_at_exit(self) -> None:
         try:

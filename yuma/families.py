@@ -7,9 +7,11 @@ import re
 from functools import lru_cache
 
 _GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-_EXT = re.compile(r"^(.+?)(\.[A-Za-z0-9]{1,5})$")
+# Require at least one letter in extensions so numeric suffixes like `tmp.12345` collapse to `tmp.#`
+_EXT = re.compile(r"^(.+?)(\.(?=[A-Za-z0-9]{1,5}$)(?![0-9]+$)[A-Za-z0-9]{1,5})$")
 _SEP = re.compile(r"([-_ .])")
 _WORD_DIGITS = re.compile(r"^[A-Za-z]+\d+$")
+_DIGITS = re.compile(r"\d+")
 
 
 def _segment(s: str) -> str:
@@ -21,11 +23,11 @@ def _segment(s: str) -> str:
     has_alpha = any(c.isalpha() for c in s)
     if has_digit and has_alpha:
         if _WORD_DIGITS.match(s):  # dir1234 -> dir#
-            return re.sub(r"\d+", "#", s)
+            return _DIGITS.sub("#", s)
         if len(s) >= 5:
             return "<rnd>"
     if has_digit:
-        return re.sub(r"\d+", "#", s)
+        return _DIGITS.sub("#", s)
     # mixed-case gibberish such as zrZvbK
     if len(s) >= 5 and s.isalpha() and any(c.isupper() for c in s[1:]) and any(c.islower() for c in s):
         return "<rnd>"

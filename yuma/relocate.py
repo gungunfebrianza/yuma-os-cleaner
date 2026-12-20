@@ -118,7 +118,11 @@ class Change:
 
     @property
     def done(self) -> bool:
-        return os.path.normcase(os.path.expandvars(self.current)) == os.path.normcase(self.target)
+        if not self.current:
+            return False
+        cur = os.path.normcase(os.path.normpath(os.path.expandvars(self.current)))
+        tgt = os.path.normcase(os.path.normpath(self.target))
+        return cur == tgt
 
 
 def plan(base: str, groups: list[str], reg: RegEnv) -> list[Change]:
@@ -133,41 +137,53 @@ def plan(base: str, groups: list[str], reg: RegEnv) -> list[Change]:
 
 def apply(changes: list[Change], reg: RegEnv) -> list[Change]:
     """Write-ahead save of original values, then mutate HKCU\\Environment. Returns what changed."""
-    saved = _saved()
-    todo = [c for c in changes if not c.done]
-    if not todo:
-        return []
-    for c in todo:
-        os.makedirs(c.target, exist_ok=True)
-        if c.var not in saved:
-            cur = reg.get(c.var)
-            saved[c.var] = {"value": cur[0], "kind": cur[1]} if cur else None
-    # Persist originals atomically BEFORE touching the registry so a mid-loop error never loses undo.
-    _save_atomic(saved)
-    applied = []
-    for c in todo:
-        reg.set(c.var, c.target)
-        applied.append(c)
-    if applied:
-        broadcast()
-    return applied
+    from yuma.cleaner import check_sandbox
+    from yuma.fsio import state_lock
+
+    with state_lock("relocate"):
+        saved = _saved()
+        todo = [c for c in changes if not c.done]
+        if not todo:
+            return []
+        for c in todo:
+            if not os.path.isabs(c.target):
+                raise ValueError(f"relocate target must be an absolute path: {c.target!r}")
+            check_sandbox(c.target)
+            os.makedirs(c.target, exist_ok=True)
+            if c.var not in saved:
+                cur = reg.get(c.var)
+                saved[c.var] = {"value": cur[0], "kind": cur[1]} if cur else None
+        # Persist originals atomically BEFORE touching the registry so a mid-loop error never loses undo.
+        _save_atomic(saved)
+        applied = []
+        for c in todo:
+            reg.set(c.var, c.target)
+            applied.append(c)
+        if applied:
+            broadcast()
+        return applied
 
 
 def undo(reg: RegEnv) -> list[tuple[str, str]]:
     """Put back every saved original. Returns (variable, restored value or "(removed)")."""
-    saved = _saved()
-    done = []
-    for var, orig in saved.items():
-        if orig is None:
-            reg.delete(var)
-            done.append((var, "(removed)"))
-        else:
-            reg.set(var, orig["value"], orig["kind"])
-            done.append((var, orig["value"]))
-    try:
-        saved_path().unlink()
-    except OSError:
-        pass
-    if done:
-        broadcast()
-    return done
+    from yuma.fsio import state_lock
+
+    with state_lock("relocate"):
+        saved = _saved()
+        done = []
+        for var, orig in saved.items():
+            if orig is None:
+                reg.delete(var)
+                done.append((var, "(removed)"))
+            else:
+                reg.set(var, orig["value"], orig["kind"])
+                done.append((var, orig["value"]))
+        p = saved_path()
+        for target in (p, p.with_name(p.name + ".bak")):
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        if done:
+            broadcast()
+        return done

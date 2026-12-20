@@ -26,17 +26,36 @@ MB = 1024**2
 GB = 1024**3
 
 # Not "apps" the user can close. Shown, but never suggested as something to quit.
-SYSTEM_NAMES = {"system", "registry", "memory compression", "memcompression", "secure system", "smss.exe",
-                "csrss.exe", "wininit.exe", "services.exe", "lsass.exe", "svchost.exe", "dwm.exe",
-                "winlogon.exe", "fontdrvhost.exe", "msmpeng.exe", "nissrv.exe", "searchindexer.exe",
-                "sihost.exe", "ctfmon.exe", "audiodg.exe", "wudfhost.exe", "spoolsv.exe", "system idle process",
-                "vmmem", "vmmemwsl"}
+SYSTEM_NAMES = {
+    # Windows
+    "system", "registry", "memory compression", "memcompression", "secure system", "smss.exe",
+    "csrss.exe", "wininit.exe", "services.exe", "lsass.exe", "svchost.exe", "dwm.exe",
+    "winlogon.exe", "fontdrvhost.exe", "msmpeng.exe", "nissrv.exe", "searchindexer.exe",
+    "sihost.exe", "ctfmon.exe", "audiodg.exe", "wudfhost.exe", "spoolsv.exe", "system idle process",
+    "vmmem", "vmmemwsl",
+    # Linux
+    "systemd", "init", "kthreadd", "systemd-journald", "systemd-udevd", "systemd-logind",
+    "systemd-resolved", "systemd-networkd", "dbus-daemon", "dbus-broker", "polkitd",
+    "networkmanager", "wpa_supplicant", "udevd", "cron", "rsyslogd", "snapd", "containerd",
+    "dockerd", "pipewire", "wireplumber", "pulseaudio", "gdm", "gdm3", "sddm", "lightdm",
+    # macOS
+    "kernel_task", "launchd", "logd", "coreaudiod", "mds", "mds_stores", "opendirectoryd",
+    "configd", "powerd", "distnoted", "cfprefsd", "trustd", "securityd", "notifyd", "diskarbitrationd",
+}
 # Closing these breaks the desktop or the session that is running this tool.
-NEVER_CLOSE = SYSTEM_NAMES | {"explorer.exe", "yuma.exe", "python.exe", "pythonw.exe", "cmd.exe", "powershell.exe",
-                              "pwsh.exe", "windowsterminal.exe", "conhost.exe", "claude.exe", "taskmgr.exe",
-                              "startmenuexperiencehost.exe", "shellexperiencehost.exe", "searchhost.exe",
-                              "runtimebroker.exe", "taskhostw.exe", "dllhost.exe", "lockapp.exe", "logonui.exe"}
-BROWSERS = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe"}
+NEVER_CLOSE = SYSTEM_NAMES | {
+    # Windows
+    "explorer.exe", "yuma.exe", "python.exe", "pythonw.exe", "cmd.exe", "powershell.exe",
+    "pwsh.exe", "windowsterminal.exe", "conhost.exe", "claude.exe", "taskmgr.exe",
+    "startmenuexperiencehost.exe", "shellexperiencehost.exe", "searchhost.exe",
+    "runtimebroker.exe", "taskhostw.exe", "dllhost.exe", "lockapp.exe", "logonui.exe",
+    # Linux & macOS shells / compositors / session managers
+    "xorg", "xwayland", "gnome-shell", "kwin_wayland", "kwin_x11", "mutter", "sway", "hyprland",
+    "sshd", "login", "bash", "zsh", "fish", "sh", "tmux", "screen", "python", "python3", "yuma",
+    "windowserver", "loginwindow", "finder", "dock", "systemuiserver", "controlcenter",
+}
+BROWSERS = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe",
+            "chrome", "chromium", "chromium-browser", "firefox", "google chrome", "microsoft edge", "safari"}
 
 MIN_TRACK_BYTES = 40 * MB  # groups smaller than this are not tracked for growth
 LEAK_MIN_SAMPLES = 20
@@ -85,8 +104,12 @@ class SysMem:
     boot_time: float = 0.0
     commit_total: int = 0
     commit_limit: int = 0
+    commit_peak: int = 0
     nonpaged: int = 0
     paged: int = 0
+    system_cache: int = 0
+    handle_count: int = 0
+    thread_count: int = 0
 
     @property
     def used(self) -> int:
@@ -114,14 +137,17 @@ class Spike:
 def sample_processes() -> list[ProcMem]:
     import psutil
 
-    out = []
+    out: list[ProcMem] = []
+    ps_by_key: dict[tuple[int, float], object] = {}
     for p in psutil.process_iter(["pid", "name", "memory_info", "create_time"]):
         i = p.info
         mi = i.get("memory_info")
         if mi is None:  # access denied (protected process) or already gone
             continue
-        out.append(ProcMem(i["pid"], i.get("name") or "?", int(mi.rss), int(getattr(mi, "private", 0) or 0),
-                           i.get("create_time") or 0.0))
+        ct = i.get("create_time") or 0.0
+        pm = ProcMem(i["pid"], i.get("name") or "?", int(mi.rss), int(getattr(mi, "private", 0) or 0), ct)
+        out.append(pm)
+        ps_by_key[(pm.pid, ct)] = p
     counts: dict[str, int] = {}
     live_keys: set[tuple[int, float]] = set()
     for p in out:
@@ -140,12 +166,22 @@ def sample_processes() -> list[ProcMem]:
             if cached is not None:
                 p.cmdline = cached
                 continue
+            ps_obj = ps_by_key.get(key)
             try:
-                cmd = psutil.Process(p.pid).cmdline()
+                # Re-use the yielded Process object and verify create_time to guard against PID reuse.
+                if ps_obj is None:
+                    ps_obj = psutil.Process(p.pid)
+                if p.create_time and abs(ps_obj.create_time() - p.create_time) >= 0.5:
+                    continue
+                cmd = ps_obj.cmdline()
                 p.cmdline = cmd
                 with _CMDLINE_LOCK:
                     _CMDLINE_CACHE[key] = cmd
-            except Exception:  # noqa: BLE001 - gone or denied
+            except psutil.AccessDenied:
+                # Negative-cache AccessDenied so protected multi-process apps aren't re-queried every tick.
+                with _CMDLINE_LOCK:
+                    _CMDLINE_CACHE[key] = []
+            except Exception:  # noqa: BLE001 - gone
                 pass
     return out
 
@@ -394,6 +430,8 @@ class MemTracker:
             "ts": ts, "total": system.total, "available": system.available, "used": system.used,
             "percent": system.percent, "swap_used": system.swap_used, "swap_total": system.swap_total,
             "commit_total": system.commit_total, "commit_limit": system.commit_limit,
+            "commit_peak": system.commit_peak, "system_cache": system.system_cache,
+            "handle_count": system.handle_count, "thread_count": system.thread_count,
             "nonpaged": system.nonpaged, "paged": system.paged, "unowned": unowned, "boot_time": system.boot_time,
             "groups": rows, "procs": proc_rows, "proc_count": len(procs),
             "leaks": [{"name": self._names.get(k, k), "per_hour": int(v.rate_per_h), "growth": v.growth,
@@ -496,6 +534,16 @@ def advise(snap: dict) -> list[dict]:
                                             "service names, Defender scans and indexing are common causes."})
     if snap["swap_total"] and snap["swap_used"] / snap["swap_total"] >= 0.6:
         out.append({"kind": "warn", "text": "Page file is over 60% used: RAM is too small for this workload."})
+    # Zero-cost kernel handle-count and commit-peak alerts from GetPerformanceInfo
+    handles = snap.get("handle_count") or 0
+    if handles >= 300_000:
+        out.append({"kind": "warn", "text": f"System has {handles:,} open kernel handles: an app or driver may be "
+                                            f"leaking handles."})
+    cpeak = snap.get("commit_peak") or 0
+    clim = snap.get("commit_limit") or 0
+    if clim and cpeak / clim >= 0.90 and (snap.get("commit_total") or 0) / clim < 0.85:
+        out.append({"kind": "info", "text": f"Commit charge peaked at {cpeak / clim:.0%} since boot: avoid shrinking "
+                                            f"the page file."})
     return out
 
 
@@ -540,6 +588,11 @@ def baseline_for(store, procs: list[ProcMem], system: SysMem, now: float) -> dic
         return None
     base = store.mem_boot_get(boot)
     if base is None:
+        # Handle ±5s psutil.boot_time() jitter across ticks without resetting session drift.
+        for delta in (-1, 1, -2, 2, -3, 3, -4, 4, -5, 5):
+            base = store.mem_boot_get(boot + delta)
+            if base is not None:
+                return base
         unowned = max(0, system.used - _accounted_ram(procs))
         store.mem_boot_set(boot, now, system.used, unowned, system.nonpaged, system.paged, system.commit_total)
         base = store.mem_boot_get(boot)

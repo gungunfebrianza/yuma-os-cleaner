@@ -13,7 +13,7 @@ from yuma.analyze import Analysis
 from yuma.digest import Digest, build_digest
 from yuma.forecast import Forecast, forecast_disk
 from yuma.health import Health, compute_health
-from yuma.owners import owners_of
+from yuma.owners import owners_map
 from yuma.policy import Policy
 from yuma.quarantine import quarantine_health
 from yuma.snapshot import Snapshot
@@ -143,33 +143,46 @@ def new_entries_per_day(snaps: list[Snapshot], top: int = 5) -> dict[str, dict[s
 
 def collect_report(store: Store, policy: Policy, *, days: int = 30, analysis: Analysis | None = None,
                    orphans: list | None = None, min_age_days: float = 7.0, quarantine_base=None,
-                   lookup_owners: bool = True, now: float | None = None) -> ReportData:
+                   lookup_owners: bool = True, now: float | None = None,
+                   startup_cost: dict | None = None, memory_view: dict | None = None) -> ReportData:
     now = now if now is not None else time.time()
     since = now - days * DAY
     snaps = store.snapshots(since=since)
     runs = store.runs(since=since, include_dry=True)
     real_runs = [r for r in runs if not r["dry_run"]]
     orphans = orphans or []
+    mem_hist = memory_summary(store, since)
+    if memory_view is None and mem_hist.get("hod"):
+        vals = [v for v in mem_hist["hod"] if v is not None]
+        if vals:
+            memory_view = {"percent": sum(vals) / len(vals), "commit_total": 0, "commit_limit": 0,
+                           "leaks": [], "spikes": []}
     data = ReportData(
-        days=days, generated=now, health=compute_health(policy, snaps, len(orphans), real_runs, now),
-        digest=build_digest(store, days, now), forecast=forecast_disk(snaps), snaps=snaps,
+        days=days, generated=now,
+        health=compute_health(policy, snaps, len(orphans), real_runs, now, startup=startup_cost, memory=memory_view),
+        digest=build_digest(store, days, now, snaps=snaps), forecast=forecast_disk(snaps), snaps=snaps,
         per_day=per_day_flow(snaps, runs), series=family_series(snaps),
         new_per_day=new_entries_per_day(snaps), runs=real_runs, analysis=analysis,
         min_age_days=min_age_days, keep_days=policy.keep_days,
         quarantine=quarantine_health(policy.keep_days, quarantine_base, now),
-        restore_events=len(store.events(since=since, kind="restore")), memory=memory_summary(store, since))
+        restore_events=len(store.events(since=since, kind="restore")), memory=mem_hist)
     data.orphans = [{"name": o.name, "procs": [f"{p.name} ({p.pid})" for p in o.procs[:6]],
                      "count": len(o.procs), "age_h": o.age_s / 3600, "entry": o.entry_path} for o in orphans]
 
     seen: set[str] = set()
+    candidates: list[tuple[dict, dict]] = []
     for r in reversed(real_runs):  # newest run first, each path once
         for item in r["locked_top"]:
-            if item["path"] in seen or len(data.locked) >= OWNER_LOOKUPS:
+            if item["path"] in seen or len(candidates) >= OWNER_LOOKUPS:
                 continue
             seen.add(item["path"])
-            owners = owners_of(item["path"]) if lookup_owners else []
-            data.locked.append({**item, "owners": [f"{n} ({p})" for p, n in owners], "target": r["target"],
-                                "ts": r["ts"]})
+            candidates.append((item, r))
+    # Batch owner lookups in ONE system query instead of N+1 /proc scans or lsof spawns!
+    om = owners_map([it["path"] for it, _r in candidates]) if (lookup_owners and candidates) else {}
+    for item, r in candidates:
+        owners = om.get(item["path"], [])
+        data.locked.append({**item, "owners": [f"{n} ({p})" for p, n in owners], "target": r["target"],
+                            "ts": r["ts"]})
     return data
 
 
@@ -215,7 +228,12 @@ def _line_chart(series: dict[str, list[tuple[float, int]]], w: int = 760, h: int
                  f'{datetime.fromtimestamp(x):%m-%d %H:%M}</text>')
     lines, legend, dots = [], [], []
     for i, (fam, s) in enumerate(series.items()):
-        d = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in s)
+        # Downsample polylines to <= 160 points so 30-day reports don't emit bloated SVG DOM strings
+        step_line = max(1, len(s) // 160)
+        sampled = s[::step_line]
+        if sampled and sampled[-1] != s[-1]:
+            sampled.append(s[-1])
+        d = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in sampled)
         lines.append(f'<polyline class="s{i % 8}" fill="none" stroke-width="2" points="{d}"/>')
         step_pt = max(1, len(s) // 40)
         for x, y in s[::step_pt]:
@@ -470,7 +488,7 @@ def _treemap_section(d: ReportData) -> str:
     a = d.analysis
     if a is None or not a.tree.get("children"):
         return '<p class="muted">Not measured (report ran with --no-analyze).</p>'
-    data = json.dumps(a.tree, separators=(",", ":")).replace("</", "<\\/")
+    data = json.dumps(a.tree, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e")
     return ('<div id="crumbs" class="muted"></div><svg id="tm" viewBox="0 0 760 380" role="img" aria-label="temp treemap">'
             '</svg><p class="muted">Click a block to drill in, click the path above to go back. Size is bytes on disk.</p>'
             f'<script>const TREE={data};{_TREEMAP_JS}</script>')
@@ -565,31 +583,30 @@ rect.tm.s4{fill:var(--s4)}rect.tm.s5{fill:var(--s5)}rect.tm.s6{fill:var(--s6)}re
 
 
 def render_report(d: ReportData) -> str:
+    has_full = any(s.full for s in d.snaps)
     secs = [
-        ("Health", _health_section(d)),
-        ("RAM by hour of day", _memory_section(d)),
-        ("Who bloats me: temp by family", _family_section(d)),
-        ("Growth per family", _growth_section(d)),
-        ("Leaked versus freed per day", _flow_section(d)),
-        ("Where the space is: treemap", _treemap_section(d)),
-        ("Age of files", _age_section(d)),
-        ("Locked files and orphan processes", _locked_section(d)),
-        ("Cleanup effectiveness", _effect_section(d)),
-        ("Quarantine health", _quarantine_section(d)),
-        ("Excluded and skipped", _excluded_section(d)),
+        ("Health", _health_section(d), False),
+        ("RAM by hour of day", _memory_section(d), not d.memory.get("hours")),
+        ("Who bloats me: temp by family", _family_section(d), not d.series),
+        ("Growth per family", _growth_section(d), not (d.digest.offenders or d.new_per_day)),
+        ("Leaked versus freed per day", _flow_section(d), not (has_full or d.runs)),
+        ("Where the space is: treemap", _treemap_section(d), d.analysis is None or not d.analysis.tree.get("children")),
+        ("Age of files", _age_section(d), d.analysis is None or not d.analysis.total_files),
+        ("Locked files and orphan processes", _locked_section(d), not (d.locked or d.orphans)),
+        ("Cleanup effectiveness", _effect_section(d), not d.runs),
+        ("Quarantine health", _quarantine_section(d), not d.quarantine.get("runs")),
+        ("Excluded and skipped", _excluded_section(d), d.analysis is None or not (d.analysis.excluded or d.analysis.links_skipped)),
     ]
     rendered = []
-    for i, (title, content) in enumerate(secs):
+    for i, (title, content, empty) in enumerate(secs):
         sid, bid = f"section-{i}", f"section-body-{i}"
-        empty = any(x in content for x in ("Nothing to show", "No history yet", "Not measured", "Needs at least",
-                                           "No RAM history", "No full snapshot", "No real clean", "Quarantine is empty"))
         rendered.append(f'<section id="{sid}" class="{"empty" if empty else ""}"><div class="section-head">'
                         f'<h2>{_e(title)}</h2><button class="section-toggle" aria-controls="{bid}" '
                         f'aria-expanded="{"false" if empty else "true"}" aria-label="Toggle {_e(title)}">'
                         f'{"+" if empty else "−"}</button></div><div id="{bid}"{" hidden" if empty else ""}>{content}</div></section>')
     body = "".join(rendered)
     toc = '<nav class="toc" aria-label="Report sections">' + "".join(
-        f'<a href="#section-{i}">{_e(title)}</a>' for i, (title, _content) in enumerate(secs)) + '</nav>'
+        f'<a href="#section-{i}">{_e(title)}</a>' for i, (title, _content, _empty) in enumerate(secs)) + '</nav>'
     dg = d.digest
     summary = (f"{len(d.snaps)} snapshots, {_e(hb(dg.freed_bytes))} freed by automatic actions, "
                f"{dg.reaped_groups} orphan group(s) reaped, {dg.alerts} alert(s)")

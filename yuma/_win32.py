@@ -5,8 +5,15 @@ HWND, and PDWORD_PTR arguments are never truncated or mis-sized on x64 Windows.
 """
 import ctypes
 import sys
+import threading
 
 IS_WIN32 = sys.platform == "win32"
+_TLS = threading.local()
+_ERR_INVALID_FUNCTION = 1
+_ERR_ACCESS_DENIED = 5
+_ERR_NOT_SUPPORTED = 50
+_ERR_INVALID_PARAMETER = 87
+_DISPOSITION_EX_UNSUPPORTED = frozenset({_ERR_INVALID_FUNCTION, _ERR_NOT_SUPPORTED, _ERR_INVALID_PARAMETER})
 
 if IS_WIN32:
     from ctypes import wintypes
@@ -176,8 +183,12 @@ def performance_info() -> dict[str, int]:
     return {
         "commit_total": pi.CommitTotal * ps,
         "commit_limit": pi.CommitLimit * ps,
+        "commit_peak": pi.CommitPeak * ps,
         "nonpaged": pi.KernelNonpaged * ps,
         "paged": pi.KernelPaged * ps,
+        "system_cache": pi.SystemCache * ps,
+        "handle_count": int(pi.HandleCount),
+        "thread_count": int(pi.ThreadCount),
     }
 
 
@@ -210,22 +221,35 @@ def visible_window_pids() -> set[int]:
     return pids
 
 
-def restart_manager_owners(paths: list[str]) -> list[tuple[int, str]]:
+def restart_manager_owners(paths: list[str], *, strict: bool = False) -> list[tuple[int, str]]:
+    """Processes holding any of `paths` via Windows Restart Manager.
+    When `strict=True`, raises OSError if Restart Manager fails (e.g., 64-session limit or truncated
+    list) so callers can fail-closed instead of treating the error as 'no owners'."""
     if not IS_WIN32 or _rm is None or not paths:
         return []
     session = wintypes.DWORD(0)
     key = ctypes.create_unicode_buffer(CCH_RM_SESSION_KEY + 1)
-    if _rm.RmStartSession(ctypes.byref(session), 0, key) != 0:
+    rc = _rm.RmStartSession(ctypes.byref(session), 0, key)
+    if rc != 0:
+        if strict:
+            raise OSError(f"RmStartSession failed with code {rc}")
         return []
     try:
         files = (wintypes.LPCWSTR * len(paths))(*paths)
-        if _rm.RmRegisterResources(session, len(paths), files, 0, None, 0, None) != 0:
+        rc = _rm.RmRegisterResources(session, len(paths), files, 0, None, 0, None)
+        if rc != 0:
+            if strict:
+                raise OSError(f"RmRegisterResources failed with code {rc}")
             return []
         needed, count, reasons = wintypes.UINT(0), wintypes.UINT(0), wintypes.DWORD(0)
         code = _rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), None, ctypes.byref(reasons))
-        if code == 0 or code != ERROR_MORE_DATA:
+        if code == 0:
             return []
-        for _ in range(3):
+        if code != ERROR_MORE_DATA:
+            if strict:
+                raise OSError(f"RmGetList failed with code {code}")
+            return []
+        for _ in range(4):
             count = wintypes.UINT(needed.value)
             arr = (_RM_PROCESS_INFO * count.value)()
             code = _rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), arr, ctypes.byref(reasons))
@@ -233,8 +257,12 @@ def restart_manager_owners(paths: list[str]) -> list[tuple[int, str]]:
                 return [(a.Process.dwProcessId, a.strAppName) for a in arr[:count.value]]
             if code != ERROR_MORE_DATA:
                 break
+        if strict:
+            raise OSError(f"RmGetList incomplete (code {code})")
         return []
     except (OSError, ValueError):
+        if strict:
+            raise
         return []
     finally:
         _rm.RmEndSession(session)
@@ -294,12 +322,34 @@ def _strip_long_prefix(p: str) -> str:
     return p[4:] if p.startswith("\\\\?\\") else p
 
 
+def _final_path_by_handle(h) -> str:
+    """Thread-local reusable buffer for GetFinalPathNameByHandleW (avoids 64 KB alloc per file)."""
+    buf = getattr(_TLS, "path_buf", None)
+    if buf is None:
+        buf = ctypes.create_unicode_buffer(1024)
+        _TLS.path_buf = buf
+    n = _kd.GetFinalPathNameByHandleW(h, buf, len(buf), 0)
+    if n == 0:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if n >= len(buf):
+        size = min(max(n + 1, len(buf) * 2), 32768)
+        buf = ctypes.create_unicode_buffer(size)
+        _TLS.path_buf = buf
+        n = _kd.GetFinalPathNameByHandleW(h, buf, len(buf), 0)
+        if n == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if n >= len(buf):
+            raise OSError(f"Final path exceeds {len(buf)} characters")
+    return buf.value
+
+
 def delete_file_no_follow(path: str, expect_parent: str | None) -> bool:
     """Delete one file on Windows without a window for a junction swap: open it without following
     reparse points, check where the handle really is (GetFinalPathNameByHandle) is still inside
-    expect_parent, then mark that same handle for deletion (read-only flag ignored). Returns False,
-    deleting nothing, when the file moved or is a reparse point. Raises OSError (with winerror)
-    like os.remove otherwise: sharing violation, access denied, not found."""
+    expect_parent (compared against its canonical path WITHOUT re-resolving junctions), then mark
+    that same handle for deletion (read-only flag ignored). Returns False, deleting nothing, when
+    the file moved or is a reparse point. Raises OSError (with winerror) like os.remove otherwise:
+    sharing violation, access denied, not found."""
     import os
 
     if not IS_WIN32:  # the bindings are not loaded (fake-macOS tests run on Windows): plain remove
@@ -309,8 +359,14 @@ def delete_file_no_follow(path: str, expect_parent: str | None) -> bool:
             os.chmod(path, stat.S_IWRITE)  # Windows refuses to remove a read-only file
         os.remove(path)
         return True
-    h = _kd.CreateFileW(path, _DELETE | _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES, _SHARE_ALL, None,
+    access = _DELETE | _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES
+    h = _kd.CreateFileW(path, access, _SHARE_ALL, None,
                         _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS, None)
+    has_write_attr = True
+    if h in (None, _INVALID_HANDLE) and ctypes.get_last_error() == _ERR_ACCESS_DENIED:
+        h = _kd.CreateFileW(path, _DELETE | _FILE_READ_ATTRIBUTES, _SHARE_ALL, None,
+                            _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS, None)
+        has_write_attr = False
     if h in (None, _INVALID_HANDLE):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -320,20 +376,22 @@ def delete_file_no_follow(path: str, expect_parent: str | None) -> bool:
         if info.dwFileAttributes & (_FILE_ATTRIBUTE_REPARSE_POINT | _FILE_ATTRIBUTE_DIRECTORY):
             return False
         if expect_parent is not None:
-            buf = ctypes.create_unicode_buffer(32768)
-            n = _kd.GetFinalPathNameByHandleW(h, buf, len(buf), 0)
-            if not n or n >= len(buf):
-                raise ctypes.WinError(ctypes.get_last_error())
-            real_parent = os.path.dirname(_strip_long_prefix(buf.value))
-            want = os.path.realpath(expect_parent)
-            if os.path.normcase(real_parent) != os.path.normcase(want):
+            real_parent = os.path.dirname(_strip_long_prefix(_final_path_by_handle(h)))
+            want = _strip_long_prefix(os.path.abspath(expect_parent)).rstrip("\\")
+            if os.path.normcase(real_parent.rstrip("\\")) != os.path.normcase(want):
                 return False
         flags = wintypes.DWORD(_FILE_DISPOSITION_DELETE | _FILE_DISPOSITION_POSIX_SEMANTICS
                                | _FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
         if _kd.SetFileInformationByHandle(h, _FileDispositionInfoEx, ctypes.byref(flags), ctypes.sizeof(flags)):
             return True
-        # Older Windows or a file system without the Ex class (FAT): clear read-only, then the classic call.
+        err = ctypes.get_last_error()
+        # Only fall back when FileDispositionInfoEx is unsupported (older Windows / FAT); never
+        # strip FILE_ATTRIBUTE_READONLY from a file that failed due to a sharing/lock violation.
+        if err not in _DISPOSITION_EX_UNSUPPORTED:
+            raise ctypes.WinError(err)
         if info.dwFileAttributes & _FILE_ATTRIBUTE_READONLY:
+            if not has_write_attr:
+                raise ctypes.WinError(_ERR_ACCESS_DENIED)
             basic = _FILE_BASIC_INFO(0, 0, 0, 0, (info.dwFileAttributes & ~_FILE_ATTRIBUTE_READONLY)
                                      or _FILE_ATTRIBUTE_NORMAL)
             if not _kd.SetFileInformationByHandle(h, _FileBasicInfo, ctypes.byref(basic), ctypes.sizeof(basic)):

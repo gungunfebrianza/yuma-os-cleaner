@@ -24,6 +24,16 @@ def atomic_write_text(path: Path | str, text: str, encoding: str = "utf-8") -> N
                 pass
         os.replace(tmp_path, target)
         tmp_path = None
+        # Ensure directory entry rename is durable on POSIX
+        if os.name != "nt":
+            try:
+                dfd = os.open(str(target.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
     finally:
         if tmp_path is not None:
             try:
@@ -47,7 +57,8 @@ class ProcessLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(self.path, "a+b")
         try:
-            fh.seek(0)
+            # Check actual file size via SEEK_END so we only seed 1 byte once instead of growing forever
+            fh.seek(0, os.SEEK_END)
             if fh.tell() == 0:
                 fh.write(b"\x00")
                 fh.flush()
@@ -124,6 +135,18 @@ class ProcessLock:
             except OSError:
                 pass
 
+    def acquire_wait(self, timeout_s: float = 10.0, poll_s: float = 0.05) -> bool:
+        """Retry non-blocking acquire() until acquired or `timeout_s` elapses."""
+        import time
+
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            if self.acquire():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(min(poll_s, max(0.01, deadline - time.monotonic())))
+
     def __enter__(self) -> bool:
         return self.acquire()
 
@@ -137,6 +160,13 @@ class CorruptStateError(RuntimeError):
     it held, so yuma stops instead."""
 
 
+def state_lock(name: str = "state") -> ProcessLock:
+    """Return a ProcessLock under state_dir() for cross-process coordination."""
+    from yuma.paths import state_dir
+
+    return ProcessLock(state_dir() / f"{name}.lock")
+
+
 def load_json_state(path: Path | str, default=None):
     """Parsed JSON at path. Missing file: `default` (a fresh {} when None). Unreadable or corrupt:
     its .bak copy (written by save_json_state) if that parses, else CorruptStateError."""
@@ -147,14 +177,17 @@ def load_json_state(path: Path | str, default=None):
         text = target.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {} if default is None else default
-    try:
-        return json.loads(text)
-    except ValueError:
-        pass
+    except (UnicodeDecodeError, OSError):
+        text = None
+    if text is not None:
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
     bak = target.with_name(target.name + ".bak")
     try:
         return json.loads(bak.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError):
         raise CorruptStateError(f"{target} is corrupt and has no usable backup; fix or move it away "
                                 f"(yuma will not overwrite it)") from None
 

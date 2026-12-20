@@ -43,11 +43,19 @@ class PageInfo:
     auto: bool | None
     files: list[PageFile] = field(default_factory=list)
     ram: int = 0
+    measured: bool = True  # False when WMI/PowerShell usage query failed (peak=0 is unknown, not zero)
+    uptime_s: float | None = None
 
-    def suggestion(self) -> tuple[int, int] | None:
+    def suggestion(self, *, max_commit_pct: float | None = None) -> tuple[int, int] | None:
         """(suggested size, bytes it would give back) when the files are much bigger than the
-        peak use since boot, else None. Peak since boot is a short history: the suggestion keeps
-        twice that, and at least 4 GB."""
+        peak use since boot, else None. Refuses to recommend shrinking when usage wasn't measured,
+        the machine was just booted (< 6h uptime), or recent commit pressure was high (>= 85%)."""
+        if not self.measured or not self.files:
+            return None
+        if self.uptime_s is not None and self.uptime_s < 6 * 3600:
+            return None
+        if max_commit_pct is not None and max_commit_pct >= 85.0:
+            return None
         total = sum(f.bytes for f in self.files)
         peak = sum(f.peak for f in self.files)
         size = max(MIN_SUGGEST, 2 * peak)
@@ -90,19 +98,29 @@ def _sys_files(names=("pagefile.sys",)) -> list[tuple[str, int]]:
 def _query() -> dict:
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-Command", PS_QUERY], capture_output=True, text=True,
-                           timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                           errors="replace", stdin=subprocess.DEVNULL, timeout=60,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return json.loads(r.stdout or "{}")
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
 
 
 def info(query=_query, files=_sys_files) -> PageInfo:
+    import time
     import psutil
 
     q = query()
     usage = {u.get("Name", "").lower(): u for u in q.get("usage") or [] if isinstance(u, dict)}
-    pi = PageInfo(auto=q.get("auto"), ram=psutil.virtual_memory().total)
-    for path, size in files():
+    found_files = files()
+    matched = sum(1 for path, _sz in found_files if path.lower() in usage)
+    measured = bool(found_files) and (matched > 0)
+    try:
+        boot = psutil.boot_time()
+        uptime_s = max(0.0, time.time() - boot) if boot else None
+    except Exception:  # noqa: BLE001
+        uptime_s = None
+    pi = PageInfo(auto=q.get("auto"), ram=psutil.virtual_memory().total, measured=measured, uptime_s=uptime_s)
+    for path, size in found_files:
         u = usage.get(path.lower(), {})
         pi.files.append(PageFile(path, size, (u.get("AllocatedBaseSize") or 0) * MB,
                                  (u.get("CurrentUsage") or 0) * MB, (u.get("PeakUsage") or 0) * MB))

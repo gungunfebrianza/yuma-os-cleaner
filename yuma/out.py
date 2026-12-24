@@ -26,7 +26,7 @@ SUPPORTED = {"scan", "clean", "scratch", "caches", "hibernate", "stats", "purge"
              "rescue", "stale", "builds", "recent", "relocate", "pagefile", "restore", "mem", "events",
              "digest", "why", "reap", "health", "locked", "doctor", "snapshot", "policy", "sweep",
              "pause", "resume", "history", "undo", "optimize", "report", "home", "space", "trash", "downloads",
-             "projects", "budget", "diff", "dupes", "hooks"}
+             "projects", "budget", "diff", "dupes", "hooks", "app"}
 
 class _NullStatus:
     """What console.status() gives while the console is quiet: a spinner nobody sees."""

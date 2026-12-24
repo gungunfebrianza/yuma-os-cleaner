@@ -817,3 +817,99 @@ def test_adaptive_tick_runs_when_the_system_drive_is_low(env, tmp_path, monkeypa
 def test_simulators_hidden_without_their_folder(tmp_path):
     c = devcache.DevCache("simulators", sys.executable, [], str(tmp_path / "nope"), needs_dir=True)
     assert devcache._measure_cache(c) is None
+
+
+# --- app launcher ---------------------------------------------------------------------------------
+
+def test_icon_assets_exist_and_parse():
+    import struct
+
+    from yuma import launcher
+
+    png = (launcher.ASSETS / "yuma.png").read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png[16:24]) == (512, 512)
+    ico = (launcher.ASSETS / "yuma.ico").read_bytes()
+    assert struct.unpack("<HHH", ico[:6]) == (0, 1, 6)
+    icns = (launcher.ASSETS / "yuma.icns").read_bytes()
+    assert icns[:4] == b"icns" and struct.unpack(">I", icns[4:8])[0] == len(icns)
+
+
+@pytest.mark.skipif(not MAC, reason="the .app bundle is macOS")
+def test_mac_app_bundle_is_written_and_removed(tmp_path, monkeypatch):
+    import plistlib
+
+    from yuma import launcher
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: None)  # no Launch Services / Spotlight calls
+    launcher.install()
+    app = tmp_path / "Applications" / "Yuma.app"
+    info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
+    assert info["CFBundleIdentifier"] == launcher.BUNDLE_ID and info["CFBundleIconFile"] == "yuma.icns"
+    script = app / "Contents" / "MacOS" / "yuma-launch"
+    assert os.access(script, os.X_OK) and "'-m' 'yuma' 'app' 'open'" in script.read_text()
+    assert (app / "Contents" / "Resources" / "yuma.icns").exists() and launcher.is_installed()
+    assert launcher.uninstall() == [str(app)] and not app.exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the .desktop entry is Linux")
+def test_linux_desktop_entry_is_written_and_removed(tmp_path, monkeypatch):
+    from yuma import launcher
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "share"))
+    launcher.install()
+    desk = tmp_path / "share" / "applications" / "yuma.desktop"
+    text = desk.read_text()
+    assert "Name=Yuma" in text and "Icon=yuma" in text and "app open" in text
+    assert (tmp_path / "share" / "icons" / "hicolor" / "512x512" / "apps" / "yuma.png").exists()
+    assert len(launcher.uninstall()) == 2 and not desk.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Start menu shortcut is Windows")
+def test_windows_start_menu_shortcut(tmp_path, monkeypatch):
+    from yuma import launcher
+
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    launcher.install()
+    lnk = launcher.windows_start_menu_lnk()
+    assert lnk.exists() and lnk.read_bytes()[:4] == b"L\x00\x00\x00"  # a shell link
+    assert str(lnk) in launcher.uninstall() and not lnk.exists()
+
+
+def test_desktop_exec_quoting():
+    from yuma import launcher
+
+    line = launcher._desktop_exec(["/opt/my env/python", "-m", "yuma", "100%"])
+    assert line == '"/opt/my env/python" -m yuma 100%%'
+
+
+def test_open_dashboard_reuses_a_running_one_and_starts_one_otherwise(env, monkeypatch):
+    from yuma import launcher
+
+    opened, started = [], []
+    monkeypatch.setattr("yuma.platforms.open_in_default_app", lambda url: opened.append(url))
+    monkeypatch.setattr(launcher, "_probe", lambda port, timeout=1.0: "yuma" if port == 8767 else "other")
+    assert launcher.open_dashboard() == "http://localhost:8767/" and opened == ["http://localhost:8767/"]
+    states = {8766: ["free", "yuma"]}
+
+    def probe(port, timeout=1.0):
+        seq = states.get(port, ["other"])
+        return seq.pop(0) if len(seq) > 1 else seq[0]
+
+    monkeypatch.setattr(launcher, "_probe", probe)
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
+    assert launcher.open_dashboard(browser=False) == "http://localhost:8766/"
+    assert started and "--idle-exit" in started[0] and started[0][-2:] == ["--idle-exit", "30"]
+
+
+def test_serve_idle_clock(tmp_path):
+    from yuma.serve import LiveState
+
+    state = LiveState(Policy(), roots=[str(tmp_path)], interval=60, store_factory=lambda: Store(tmp_path / "i.db"))
+    try:
+        state.last_activity -= 120
+        assert state.idle_for() >= 120
+        state.open_streams = 1
+        assert state.idle_for() == 0.0
+    finally:
+        state.shutdown()

@@ -22,6 +22,21 @@ python3 -m venv .venv
 
 This also installs a `yuma` command inside the venv.
 
+### As an app (icon in Spotlight, the Start menu, the app launcher)
+
+```
+yuma app install          # macOS: ~/Applications/Yuma.app · Windows: Start menu (--desktop: also the desktop)
+                          # Linux: ~/.local/share/applications/yuma.desktop
+yuma app uninstall        # removes exactly that
+```
+
+Search for "Yuma" and open it: the dashboard (`yuma serve`) opens in your browser. If it is not running yet it is
+started in the background on the first free port from 8766, read-only (`yuma app install --allow-changes` for a
+dashboard that may close apps and toggle startup entries), and stops by itself 30 minutes after the last page
+closes (`yuma serve --idle-exit 30`). No admin rights: every file goes into your own folders. The launcher runs
+the Python of the environment you installed from: run `yuma app install` again after moving or recreating it.
+The icon is drawn by `tools/make_icon.py` (pure Python, writes `yuma/assets/yuma.png`, `.ico` and `.icns`).
+
 ## Windows, macOS and Linux
 
 One codebase, the same commands and target names on all three. What differs:
@@ -116,6 +131,7 @@ yuma dupes --path DIR           identical big files (hard links and APFS clones 
 yuma budget add DIR 5G          a space budget: `watch` alerts when DIR is over and names what grew
 yuma diff [--since 24h]         what changed in temp since then: new families, growth, what got cleaned
 yuma hooks claude --install     Claude Code: quarantine a session's scratch when it ends; --statusline too
+yuma app install                Yuma with its icon in Spotlight / the Start menu / the app launcher
 yuma stale [--idle-hours 6] [--execute]       temp folders nobody wrote to for N hours, removed whole
 yuma builds [--path DIR] [--execute]          rebuildable output (Cargo target, .next, ...) and big task outputs
 yuma recent [--drive D:] [--hours 24]         what was written on a drive lately: new files vs changed ones

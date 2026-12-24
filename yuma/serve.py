@@ -112,6 +112,12 @@ class LiveState:
         self._policy_mtime: float = self._read_policy_mtime()
         self._toast_sem = threading.Semaphore(2)
         self._sse_sem = threading.Semaphore(16)
+        self.last_activity = time.monotonic()  # any request; `serve --idle-exit` stops after a quiet spell
+        self.open_streams = 0  # live pages connected right now
+
+    def idle_for(self) -> float:
+        """Seconds since the last request, 0 while a live page is connected."""
+        return 0.0 if self.open_streams > 0 else time.monotonic() - self.last_activity
 
     @staticmethod
     def _read_policy_mtime() -> float:
@@ -753,6 +759,7 @@ class _Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self) -> None:  # noqa: N802
+        self.state.last_activity = time.monotonic()
         if not self._host_ok():
             self._send(403, b"forbidden host", "text/plain")
             return
@@ -826,6 +833,7 @@ class _Handler(BaseHTTPRequestHandler):
     do_PUT = do_DELETE = do_PATCH = _method_not_allowed  # noqa: N815
 
     def do_POST(self) -> None:  # noqa: N802
+        self.state.last_activity = time.monotonic()
         url = urlsplit(self.path)
         if not self._host_ok():
             self._drain_body()
@@ -875,6 +883,8 @@ class _Handler(BaseHTTPRequestHandler):
         if not self.state._sse_sem.acquire(blocking=False):
             self._send(503, b"too many concurrent streams", "text/plain")
             return
+        with self.state._lock:
+            self.state.open_streams += 1
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -914,6 +924,9 @@ class _Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionError, TimeoutError, OSError):
                 return
         finally:
+            with self.state._lock:
+                self.state.open_streams -= 1
+                self.state.last_activity = time.monotonic()
             self.state._sse_sem.release()
 
     def _report(self, analyze_now: bool) -> None:

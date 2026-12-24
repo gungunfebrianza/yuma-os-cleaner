@@ -795,6 +795,9 @@ def register(app: typer.Typer, console: Console) -> None:
                                            help="Let the /startup page turn startup apps on and off and the live "
                                                 "page close apps (default: read-only)"),
         notify: bool = typer.Option(False, "--notify", help="Windows toast for RAM pressure, leaks, spikes and kernel growth"),
+        idle_exit: float = typer.Option(0.0, "--idle-exit", min=0.0,
+                                        help="Stop after this many minutes with no page open and no request "
+                                             "(0 = run until Ctrl+C; the app launcher uses 30)"),
     ):
         """Live monitor over HTTP: health, temp growth per family, orphans, events, startup apps.
         Read-only unless --allow-changes is given."""
@@ -834,6 +837,14 @@ def register(app: typer.Typer, console: Console) -> None:
         if show:
             # Launch browser shortly AFTER serve_forever() enters accept() so it never races startup.
             threading.Timer(0.2, open_in_default_app, args=(url,)).start()
+        if idle_exit > 0:
+            def watchdog() -> None:
+                while not state.stop.wait(15.0):
+                    if state.idle_for() >= idle_exit * 60:
+                        srv.shutdown()  # serve_forever() returns; the finally below cleans up
+                        return
+
+            threading.Thread(target=watchdog, daemon=True).start()
         try:
             srv.serve_forever()
         except KeyboardInterrupt:

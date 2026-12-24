@@ -467,6 +467,79 @@ def register(app: typer.Typer, console: Console) -> None:
         out.done(summary, wasted=wasted, groups=[{"size": g.size, "paths": g.paths, "clones": g.clones,
                                                   "wasted": g.wasted} for g in groups])
 
+    # --- app launcher ---------------------------------------------------------------------
+    app_cmds = typer.Typer(help="yuma as an app with an icon in Spotlight / the Start menu / the app launcher")
+    app.add_typer(app_cmds, name="app")
+
+    @app_cmds.callback(invoke_without_command=True)
+    def app_status(ctx: typer.Context):
+        """Is the launcher installed, and where."""
+        if ctx.invoked_subcommand is not None:
+            return
+        from yuma import launcher
+
+        paths = [p for p in launcher.installed_paths() if p.exists()]
+        if paths:
+            console.print("Installed: " + ", ".join(str(p) for p in paths), markup=False, highlight=False)
+        else:
+            console.print("Not installed. `yuma app install` adds Yuma to your system's app search.")
+        out.done("app: " + ("installed" if paths else "not installed"), installed=[str(p) for p in paths])
+
+    @app_cmds.command("install")
+    def app_install(
+        allow_changes: bool = typer.Option(False, "--allow-changes",
+                                           help="The dashboard it opens may close apps and toggle startup entries"),
+        desktop: bool = typer.Option(False, "--desktop", help="Windows: also put a shortcut on the desktop"),
+    ):
+        """Add Yuma (with its icon) where app search finds it: ~/Applications on macOS, the Start menu on
+        Windows, ~/.local/share/applications on Linux. Opening it shows the dashboard."""
+        from yuma import launcher
+
+        try:
+            done = launcher.install(allow_changes=allow_changes, desktop=desktop)
+        except OSError as e:
+            out.fail(f"app install: {e}")
+        for d in done:
+            console.print(f"[green]added[/green] {d}", highlight=False)
+        console.print("[dim]Search for \"Yuma\" to open the dashboard; `yuma app uninstall` removes it. It runs "
+                      f"{launcher.python_exe()}: reinstall if you move or recreate that environment.[/dim]")
+        _record_action("app", "installed the app launcher", target="; ".join(done))
+        out.done("app: installed " + "; ".join(done), installed=done)
+
+    @app_cmds.command("uninstall")
+    def app_uninstall():
+        """Remove what `yuma app install` added."""
+        from yuma import launcher
+
+        removed = launcher.uninstall()
+        for r in removed:
+            console.print(f"removed {r}", markup=False, highlight=False)
+        if not removed:
+            console.print("Nothing to remove.")
+        out.done(f"app: removed {len(removed)} item(s)", removed=removed)
+
+    @app_cmds.command("open")
+    def app_open(
+        allow_changes: bool = typer.Option(False, "--allow-changes", help="Start the dashboard with changes allowed"),
+        no_browser: bool = typer.Option(False, "--no-browser", help="Only make sure the dashboard runs; print its URL"),
+    ):
+        """What the app icon runs: the dashboard in the browser, started in the background when it is not
+        running (it stops itself 30 minutes after the last page closes)."""
+        from yuma import launcher
+
+        try:
+            url = launcher.open_dashboard(allow_changes=allow_changes, browser=not no_browser)
+        except OSError as e:
+            try:
+                from yuma.notify import toast
+
+                toast("yuma: could not open the dashboard", str(e))
+            except Exception:  # noqa: BLE001
+                pass
+            out.fail(str(e))
+        console.print(url, markup=False, highlight=False)
+        out.done(f"app: dashboard at {url}", url=url)
+
     # --- Claude Code hooks ----------------------------------------------------------------
     hooks_app = typer.Typer(help="Integrations: `yuma hooks claude` tidies Claude Code session scratch when a "
                                  "session ends")

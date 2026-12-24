@@ -10,7 +10,9 @@ file list is the same as last time. Kept per top-level temp folder:
 
 A lookup re-checks each remembered sub-folder with one lstat (a few hundred instead of 100k
 files) and answers only when all still match. ctime is compared too: on macOS and Linux it moves
-with every change and, unlike mtime, cannot be set back by anyone. What it cannot see is a file that grew or was
+with every change and, unlike mtime, cannot be set back by anyone. (Windows has no change time,
+st_ctime is when the folder was created, so there a folder whose mtime someone set back after
+adding a file would pass; the TTL below still bounds how long.) What it cannot see is a file that grew or was
 rewritten in place without any entry changing, so only folders that were already idle when
 measured (nothing written for IDLE_S) are remembered, answers expire after TTL_S, and nothing
 that deletes trusts this: every clean walks and checks each file itself. It is an estimate for

@@ -102,6 +102,11 @@ def find(roots: list[str], min_bytes: int = 50 * 1024**2, *, progress=None) -> l
                     if e.name not in SKIP_DIRS:
                         stack.append(e.path)
                 elif statmod.S_ISREG(st.st_mode) and st.st_size >= min_bytes and not is_cloud_placeholder(st):
+                    if not st.st_ino:  # Windows: the folder listing has no file ids, ask the file itself
+                        try:
+                            st = os.stat(e.path, follow_symlinks=False)
+                        except OSError:
+                            continue
                     by_size.setdefault(st.st_size, []).append((e.path, (st.st_dev, st.st_ino)))
     groups: list[Group] = []
     for size, files in by_size.items():

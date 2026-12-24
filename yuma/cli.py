@@ -964,7 +964,7 @@ def history_cmd(
     limit: int = typer.Option(25, "--limit", help="Number of recent actions to show"),
     reversible: bool = typer.Option(False, "--reversible", help="Show only actions that can still be undone"),
 ):
-    """Unified action history across clean, rescue, quarantine, startup, relocate, and hibernate."""
+    """Unified action history: every clean, rescue, quarantine, purge and setting yuma changed, newest first."""
     with Store() as store:
         rows = store.list_actions(limit=limit, reversible_only=reversible)
     if not rows:

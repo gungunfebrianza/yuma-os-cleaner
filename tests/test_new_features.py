@@ -174,7 +174,9 @@ def test_folder_cache_answers_unchanged_idle_folders_only(tmp_path):
     assert again == first and c2.hits == 1 and c2.misses == 1  # busy folders are never remembered
     c2.save()
     _mk(idle / "a" / "new.bin", "z" * 7)  # a new entry changes the sub-folder's mtime and ctime...
-    _age_tree(idle)  # ...and setting the mtime back does not fool the cache: ctime cannot be set back
+    if sys.platform != "win32":
+        _age_tree(idle)  # ...and setting the mtime back does not fool it: ctime cannot be set back
+    # (Windows has no change time, st_ctime is the creation time: there a backdated mtime would pass)
     c3 = foldercache.FolderCache(cache_file)
     third = {f.name: f.bytes for f in stale.find_folders([str(root)], cache=c3)}
     assert c3.hits == 0 and third["idle-run"] == first["idle-run"] + 7

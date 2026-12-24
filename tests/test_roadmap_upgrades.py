@@ -140,9 +140,10 @@ def test_memory_never_close_protects_linux_and_macos_daemons():
 
 
 def test_procs_boundary_and_zero_create_time_guard():
-    aliases = [("/tmp", "/tmp")]
-    assert procs._entry_in_key("/home/user/tmp/data.json", aliases) is None
-    assert procs._entry_in_key("--user-data-dir=/tmp/profile-1/sub", aliases) == "/tmp/profile-1"
+    s = os.sep  # held keys use the OS separator (backslashes on Windows)
+    aliases = [(f"{s}tmp", f"{s}tmp")]
+    assert procs._entry_in_key(f"{s}home{s}user{s}tmp{s}data.json", aliases) is None
+    assert procs._entry_in_key(f"--user-data-dir={s}tmp{s}profile-1{s}sub", aliases) == f"{s}tmp{s}profile-1"
 
     p_zero = procs.ProcInfo(999, 12345, 0.0, "mystery", ["--dir=/tmp/x"])
     assert procs.find_orphans([p_zero], ["/tmp"]) == []

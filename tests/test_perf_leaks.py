@@ -20,7 +20,7 @@ from yuma.watch import rotate_log, tick
 
 DAY = 86400
 OLD = time.time() - 10 * DAY
-LINUX_PROC = owners.IS_LINUX and cleaner.IS_LINUX
+LINUX_PROC = owners.IS_LINUX
 ROUNDS = 30
 
 
@@ -218,7 +218,11 @@ def test_prune_thins_old_snapshots_and_keeps_recent_detail(tmp_path):
         old = [s for s in store.snapshots(since=0) if s.ts < now - Store.DETAIL_DAYS * DAY]
         assert len(recent) >= Store.DETAIL_DAYS * 96 - 2
         buckets = {int(s.ts // Store.THIN_S) for s in old}
-        assert len(old) == len(buckets) and all(s.full for s in old)
+        assert len(old) == len(buckets)
+        # a full snapshot is kept wherever its 6-hour bucket had one; only a bucket the series cuts short
+        # (the oldest, depending on when the test runs) can lack one and keeps a quick tick instead
+        had_full = {int((now - k * 900) // Store.THIN_S) for k in range(0, 20 * 96, 4)}
+        assert all(s.full for s in old if int(s.ts // Store.THIN_S) in had_full)
         assert all(len(s.families) == 3 for s in old)
         rows = store.db.execute("SELECT COUNT(*) FROM family_stats").fetchone()[0]
         assert rows == 3 * store.db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]

@@ -352,6 +352,7 @@ def test_pagefile_suggests_from_peak_use():
         {"Name": r"D:\pagefile.sys", "AllocatedBaseSize": 26000, "CurrentUsage": 2400, "PeakUsage": 4400}]},
         files=lambda: [(r"D:\pagefile.sys", 26 * GB)])
     assert pi.files[0].peak == 4400 * pagefile.MB
+    pi.uptime_s = 2 * 86400  # a CI runner booted minutes ago, and suggestion() waits 6 h after a boot
     size, gain = pi.suggestion()
     assert size == 2 * 4400 * pagefile.MB and gain == 26 * GB - size
     small = pagefile.info(query=lambda: {}, files=lambda: [(r"C:\pagefile.sys", 4 * GB)])

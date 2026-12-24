@@ -463,9 +463,14 @@ Before a build or a backup: `yuma run --ensure-free 20G -- <command>` frees spac
   automatic actions are safe" panel listing these guards.
 - On macOS and Linux a file some process has open or maps into memory is never deleted, though both systems
   would allow it: the delete step checks an index built from libproc (macOS) or /proc (Linux). If that index
-  cannot be built, every file counts as possibly in use and stays. Folders a process works in are protected one
-  level up: `stale`, `scratch`, `builds`, `projects` and `downloads` skip a folder some process uses (working
+  cannot be built, every file counts as possibly in use and stays (and no empty folder is pruned). An empty
+  folder that is some process's working directory is not pruned either. Whole folders are protected one level
+  up: `stale`, `scratch`, `builds`, `projects` and `downloads` skip a folder some process uses (working
   directory, an argument, an open file among its newest), and `clean` only removes old files.
+- The Claude Code `SessionEnd` hook leaves a session alone when another process still names its id on the
+  command line (the same session resumed in a second terminal).
+- Sizes are what a file holds on disk: a sparse or compressed file (a VM disk image such as `Docker.raw`) counts
+  its allocated blocks on macOS and Linux, as NTFS sparse and compressed files already did on Windows.
 - The folder cache sizes idle temp folders for `status` and for a rescue plan. A saved plan is executed only
   after each of its folders, sessions and build outputs is asked again whether a process uses it and whether it
   (or its newest files, or a session's transcript) was written since the plan; `--skip` given at execute time

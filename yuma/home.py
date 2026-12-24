@@ -105,7 +105,8 @@ def gather(now: float | None = None) -> dict:
 
     temp_drive = next((d for d in drives if d["temp"]), drives[0] if drives else None)
     low = bool(temp_drive and temp_drive["free"] < low_gb * 1024**3)
-    if last and isinstance(last, dict) and 0 <= now - last.get("ts", 0) <= STATUS_FRESH_S:
+    fresh = bool(last and isinstance(last, dict) and 0 <= now - last.get("ts", 0) <= STATUS_FRESH_S)
+    if fresh:
         parts = {k: v for k, v in (last.get("parts") or {}).items() if v}
         rescue_b = int(last.get("rescue_bytes") or 0)
         if rescue_b >= 100 * 1024**2:
@@ -116,14 +117,19 @@ def gather(now: float | None = None) -> dict:
         actions.append(Action("yuma status", 0, "measure temp, sessions and caches (then this screen can say what "
                                                 "a rescue would give back)", urgency=2 if low else 0))
     try:
-        from yuma.quarantine import quarantine_health
+        # Sizes come from the last `status` (measuring every quarantine run would make this screen
+        # as slow as the quarantine is big); the run folders' times alone say when one purges.
+        from yuma.quarantine import list_runs
 
-        qh = quarantine_health(pol.keep_days if pol else 14)
-        if qh["bytes"] >= 50 * 1024**2:
-            nxt = qh.get("next_purge_days")
-            when = f"; the oldest run purges itself in {max(0, nxt):.0f} d" if nxt is not None else ""
-            actions.append(Action("yuma purge", qh["bytes"], f"{len(qh['runs'])} quarantine run(s) still hold the "
-                                                              f"space{when}", urgency=1 if low else 0))
+        keep = pol.keep_days if pol else 14
+        runs = list_runs()
+        q_bytes = int((last.get("parts") or {}).get("quarantine", 0)) if fresh else 0
+        if runs and q_bytes >= 50 * 1024**2:
+            oldest = min(r.stat().st_mtime for r in runs)
+            nxt = keep - (now - oldest) / 86400
+            actions.append(Action("yuma purge", q_bytes, f"{len(runs)} quarantine run(s) still hold the space; the "
+                                                          f"oldest purges itself in {max(0, nxt):.0f} d",
+                                  urgency=1 if low else 0))
     except Exception:  # noqa: BLE001
         pass
     if temp_drive and temp_drive["days_to_full"] is not None and temp_drive["days_to_full"] < 30:

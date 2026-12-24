@@ -34,13 +34,14 @@ ATTR_CMN_RETURNED_ATTRS = 0x80000000
 ATTR_DIR_LINKCOUNT = 0x00000001
 ATTR_DIR_DATALENGTH = 0x00000020
 ATTR_FILE_LINKCOUNT = 0x00000001
+ATTR_FILE_ALLOCSIZE = 0x00000004
 ATTR_FILE_DATALENGTH = 0x00000200
 
 COMMON = (ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE
           | ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_OWNERID | ATTR_CMN_ACCESSMASK
           | ATTR_CMN_FILEID)
 DIR = ATTR_DIR_LINKCOUNT | ATTR_DIR_DATALENGTH
-FILE = ATTR_FILE_LINKCOUNT | ATTR_FILE_DATALENGTH
+FILE = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH
 # vnode types (sys/vnode.h)
 _TYPE_BITS = {1: statmod.S_IFREG, 2: statmod.S_IFDIR, 3: statmod.S_IFBLK, 4: statmod.S_IFCHR, 5: statmod.S_IFLNK,
               6: statmod.S_IFSOCK, 7: statmod.S_IFIFO}
@@ -56,7 +57,7 @@ _OFF = struct.Struct("=q")
 # it): unpacked in one call; the slow path below handles anything else. Length, returned attrs x5,
 # name ref, dev, type, crtime, mtime, ctime, uid, access mask, file id, then the file's link
 # count and size (a folder's size only). The name itself follows, inside the record's length.
-_FAST = struct.Struct("=I5IiIIIqqqqqqIIQIq")
+_FAST = struct.Struct("=I5IiIIIqqqqqqIIQIqq")  # ... link count, allocated size, size
 _FAST_DIR = struct.Struct("=I5IiIIIqqqqqqIIQq")
 COMMON_OK = COMMON & ~ATTR_CMN_ERROR
 
@@ -90,7 +91,7 @@ class AttrList(ctypes.Structure):
 
 class BulkStat:
     """What lstat would say about one entry, from its getattrlistbulk record."""
-    __slots__ = ("st_mode", "st_dev", "st_ino", "st_nlink", "st_uid", "st_size", "st_mtime", "st_mtime_ns",
+    __slots__ = ("st_mode", "st_dev", "st_ino", "st_nlink", "st_uid", "st_size", "st_mtime", "st_mtime_ns", "st_blocks",
                  "st_ctime", "st_ctime_ns", "st_birthtime")
 
     def __repr__(self) -> str:
@@ -185,10 +186,10 @@ def listdir_stat(path: str) -> list[tuple[str, str, BulkStat]]:
                 r = None
                 if cmn == COMMON_OK and fil == FILE and not dra and length >= fsize:
                     r = fast(raw, pos)
-                    nlink, size = r[19], r[20]
+                    nlink, blocks, size = r[19], r[20] // 512, r[21]
                 elif cmn == COMMON_OK and dra == ATTR_DIR_DATALENGTH and not fil and length >= dsize:
                     r = fast_dir(raw, pos)
-                    nlink, size = 1, r[19]
+                    nlink, blocks, size = 1, 0, r[19]
                 if r is not None:
                     na = pos + 24 + r[6]
                     name = raw[na:na + r[7] - 1].decode("utf-8", "surrogateescape")
@@ -200,6 +201,7 @@ def listdir_stat(path: str) -> list[tuple[str, str, BulkStat]]:
                     st.st_ctime_ns = r[14] * 1_000_000_000 + r[15]
                     st.st_ctime = r[14] + r[15] * 1e-9
                     st.st_uid, st.st_ino, st.st_nlink, st.st_size = r[16], r[18], nlink, size
+                    st.st_blocks = blocks
                     st.st_mode = _TYPE_BITS.get(r[9], 0) | (r[17] & 0o7777)
                     out.append((name, join(path, name), st))
                     pos += length
@@ -244,7 +246,7 @@ def listdir_stat(path: str) -> list[tuple[str, str, BulkStat]]:
                 (st.st_ino,) = u64(raw, p)
                 p += 8
                 st.st_mode = _TYPE_BITS.get(otype, 0) | (mask & 0o7777)
-                st.st_nlink, st.st_size = 1, 0
+                st.st_nlink, st.st_size, st.st_blocks = 1, 0, 0
                 if dra & ATTR_DIR_LINKCOUNT:
                     (st.st_nlink,) = u32(raw, p)
                     p += 4
@@ -254,6 +256,9 @@ def listdir_stat(path: str) -> list[tuple[str, str, BulkStat]]:
                 if fil & ATTR_FILE_LINKCOUNT:
                     (st.st_nlink,) = u32(raw, p)
                     p += 4
+                if fil & ATTR_FILE_ALLOCSIZE:
+                    st.st_blocks = off_t(raw, p)[0] // 512
+                    p += 8
                 if fil & ATTR_FILE_DATALENGTH:
                     (st.st_size,) = off_t(raw, p)
                     p += 8

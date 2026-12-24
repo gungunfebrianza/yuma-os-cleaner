@@ -738,3 +738,80 @@ def test_py_dev_matches_os_stat_for_high_device_numbers():
     assert high in (0x8D336AA8 - (1 << 32), 0x8D336AA8 - (1 << 32) + (1 << 64))
     if MAC:
         assert macwalk.py_dev(os.stat("/dev").st_dev & 0xFFFFFFFF) == os.stat("/dev").st_dev
+
+
+# --- fixes after the first round ------------------------------------------------------------------
+
+@pytest.mark.skipif(sys.platform == "win32", reason="st_blocks is POSIX")
+def test_sparse_file_counts_its_allocated_blocks(tmp_path):
+    from yuma.cleaner import disk_size
+
+    img = tmp_path / "disk.img"
+    with open(img, "wb") as fh:
+        fh.truncate(1024**3)  # 1 GB that holds nothing
+        fh.write(b"x" * 4096)
+    st = os.lstat(img)
+    assert st.st_size == 1024**3 and disk_size(str(img), st) < 10 * 1024**2
+    small = _mk(tmp_path / "small.txt", "hi")
+    assert disk_size(str(small), os.lstat(small)) == 2  # tiny files keep their logical size
+    assert folder_stats(str(tmp_path), depth=1).bytes < 10 * 1024**2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the in-use index is macOS and Linux")
+def test_empty_folder_that_is_a_working_directory_is_not_pruned(tmp_path):
+    from yuma.cleaner import clean_target
+    from yuma.owners import index_supported
+    from yuma.targets import Target
+
+    if not index_supported():
+        pytest.skip("no in-use index here")
+    root = tmp_path / "t"
+    cwd = root / "shell-here"
+    other = root / "empty-other"
+    _mk(cwd / "old.log", "x")
+    _mk(other / "old.log", "y")
+    _age_tree(root)
+    p = subprocess.Popen([sys.executable, "-c", "import time;print('ok',flush=True);time.sleep(30)"],
+                         cwd=str(cwd), stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "ok"
+        clean_target(Target("t", [str(root)], "", literal=True), 1, dry_run=False)
+    finally:
+        p.kill()
+        p.wait()
+    assert cwd.exists() and not (cwd / "old.log").exists()  # its old file goes, the folder stays
+    assert not other.exists()
+
+
+def test_session_end_keeps_a_session_resumed_elsewhere(env):
+    sid = "2a8e1c44-0d1f-4c55-8f0e-5d2b7f9a0c11"
+    sess = env / "claude" / "proj" / sid
+    _mk(sess / "scratchpad" / "x.bin", "x")
+    p = subprocess.Popen([sys.executable, "-c", "import time;print('ok',flush=True);time.sleep(30)",
+                          "--resume", sid], stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "ok"
+        res = claudehooks.session_end({"session_id": sid})
+    finally:
+        p.kill()
+        p.wait()
+    assert res["action"] == "kept" and sess.exists()
+
+
+def test_adaptive_tick_runs_when_the_system_drive_is_low(env, tmp_path, monkeypatch):
+    import collections
+    import shutil
+
+    pol = Policy(interval_minutes=10, low_disk_gb=10)
+    with Store(tmp_path / "s.db") as st:
+        now = time.time()
+        watch.plan_next_tick(pol, st, watch.TickReport(snapshot=None), now)
+        usage = collections.namedtuple("usage", "total used free")
+        monkeypatch.setattr(shutil, "disk_usage",
+                            lambda p: usage(100 * GB, 99 * GB, GB) if str(p) != str(env) else usage(100 * GB, 0, 99 * GB))
+        assert watch.adaptive_due(pol, st, now + 60, [str(env)])[0]
+
+
+def test_simulators_hidden_without_their_folder(tmp_path):
+    c = devcache.DevCache("simulators", sys.executable, [], str(tmp_path / "nope"), needs_dir=True)
+    assert devcache._measure_cache(c) is None

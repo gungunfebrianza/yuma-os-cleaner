@@ -98,7 +98,8 @@ def empty(audit=None) -> tuple[bool, str, int]:
                 msg = ("macOS did not allow the terminal to control Finder: System Settings > Privacy & Security > "
                        "Automation")
             return False, msg or f"osascript exit {r.returncode}", 0
-        return True, "emptied by Finder", max(0, shutil.disk_usage("/").free - before)
+        return True, ("emptied by Finder (freed = the change in free space meanwhile, an estimate: other "
+                      "programs writing at the same time move it)"), max(0, shutil.disk_usage("/").free - before)
     if not IS_LINUX:
         return False, "no Trash on this system", 0
     from yuma.cleaner import clean_target

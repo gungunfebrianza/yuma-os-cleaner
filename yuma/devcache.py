@@ -34,6 +34,7 @@ class DevCache:
     report_only: bool = False  # measured and shown, never cleared by yuma (e.g. downloaded models)
     alt_dirs: tuple[str, ...] = ()  # other usual places, the first one that exists wins
     special: str = ""  # "docker" / "podman": sized and cleared through the tool, there is no folder to measure
+    needs_dir: bool = False  # only listed when its folder exists (xcrun is on every Mac, simulators are not)
 
     def cache_dir(self) -> str:
         if self.env and os.environ.get(self.env):
@@ -111,7 +112,7 @@ if IS_MAC:
                               env="HOMEBREW_CACHE", note="old versions and downloads")
     CACHES["simulators"] = DevCache("simulators", "xcrun", ["simctl", "delete", "unavailable"],
                                     "~/Library/Developer/CoreSimulator/Devices",
-                                    note="only simulators whose iOS runtime is no longer installed")
+                                    note="only simulators whose iOS runtime is no longer installed", needs_dir=True)
 
 # Developer stores yuma measures but does not clear: no tool command empties them safely, and a
 # partial delete leaves the tool's own index pointing at files that are gone.
@@ -310,7 +311,7 @@ def _measure_cache(c: DevCache, sizes: dict | None = None, max_age_s: float = 0.
         return CacheStatus(c, path, _size(path, sizes, max_age_s, now), None)
     tool = shutil.which(c.tool)
     exists = os.path.isdir(path)
-    if not (exists or tool):
+    if not (exists or tool) or (c.needs_dir and not exists):
         return None
     size = _size(path, sizes, max_age_s, now) if exists else 0
     return CacheStatus(c, path, size, tool)

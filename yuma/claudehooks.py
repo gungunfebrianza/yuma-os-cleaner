@@ -161,6 +161,32 @@ def find_session(session_id: str, root: str | None = None) -> str | None:
     return None
 
 
+def other_users_of(session_id: str) -> list[str]:
+    """Processes outside this hook's own ancestry that name the session on their command line
+    (`claude --resume <id>` in another terminal): the session still runs there. The ancestors are
+    left out, since the instance that is ending is one of them."""
+    import psutil
+
+    mine: set[int] = set()
+    try:
+        p = psutil.Process()
+        while p is not None:
+            mine.add(p.pid)
+            p = p.parent()
+    except psutil.Error:
+        pass
+    found = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            if proc.info["pid"] in mine:
+                continue
+            if any(session_id in (a or "") for a in proc.info["cmdline"] or []):
+                found.append(f"{proc.info['name']}({proc.info['pid']})")
+        except psutil.Error:
+            continue
+    return found
+
+
 def session_end(payload: dict, mode: str = "quarantine") -> dict:
     """What `yuma hook session-end` does with the hook's input. It never purges the quarantine
     (that follows keep_days elsewhere, from your policy), so ending a session cannot take away
@@ -176,8 +202,10 @@ def session_end(payload: dict, mode: str = "quarantine") -> dict:
     sess = scratch.Session(os.path.basename(os.path.dirname(path)), path, fs.bytes, fs.files, fs.newest,
                            fs.newest_files, fs.parts)
     scratch.mark_live([sess], processes())
-    if sess.live:
-        return {"ok": True, "action": "kept", "reason": "in use by " + ", ".join(sess.users[:3]), "bytes": fs.bytes}
+    elsewhere = other_users_of(sid)
+    if sess.live or elsewhere:
+        who = sess.users[:3] or elsewhere[:3]
+        return {"ok": True, "action": "kept", "reason": "in use by " + ", ".join(who), "bytes": fs.bytes}
     from yuma.audit import AuditLogger
     from yuma.cleaner import clean_target
     from yuma.quarantine import Quarantine

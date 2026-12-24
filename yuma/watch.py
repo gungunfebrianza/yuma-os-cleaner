@@ -377,11 +377,15 @@ def adaptive_due(policy: Policy, store: Store, now: float, roots: list[str]) -> 
         return True, ""
     import shutil
 
-    try:
-        if roots and shutil.disk_usage(roots[0]).free < policy.low_disk_gb * 1024**3:
+    from yuma.platforms import system_volume
+
+    # the temp drive and the system drive (TEMP may have been moved off C: with `yuma relocate`)
+    for where in ([roots[0]] if roots else []) + [system_volume()]:
+        try:
+            if shutil.disk_usage(where).free < policy.low_disk_gb * 1024**3:
+                return True, ""
+        except OSError:
             return True, ""
-    except OSError:
-        return True, ""
     return False, time.strftime("%H:%M", time.localtime(due))
 
 

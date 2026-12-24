@@ -184,9 +184,14 @@ def is_cloud_placeholder(st: os.stat_result) -> bool:
     return bool(attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE))
 
 
+SPARSE_MIN = 64 * 1024  # smaller files keep their logical size (some file systems keep tiny files inline, 0 blocks)
+
+
 def disk_size(path: str, st: os.stat_result) -> int:
     """Actual local disk space a file occupies: 0 for cloud placeholders, allocated size for
-    sparse/compressed NTFS files, logical st_size for ordinary files (zero extra syscalls)."""
+    sparse/compressed NTFS files, logical st_size for ordinary files (zero extra syscalls).
+    On macOS and Linux a sparse or transparently compressed file (a VM disk image, Docker.raw)
+    counts what it holds on disk, st_blocks x 512, not the size it claims."""
     attrs = getattr(st, "st_file_attributes", 0)
     if attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE):
         return 0
@@ -194,6 +199,9 @@ def disk_size(path: str, st: os.stat_result) -> int:
         csize = compressed_file_size(path)
         if csize is not None:
             return csize
+    blocks = getattr(st, "st_blocks", None)
+    if blocks is not None and st.st_size > SPARSE_MIN and blocks * 512 < st.st_size:
+        return blocks * 512
     return st.st_size
 
 
@@ -732,11 +740,15 @@ def _delete_file(path: str, *, dir_fd: int | None = None, expect_parent: str | N
     return True
 
 
-def _prune_empty_dirs(dirs: list, cutoff: float) -> int:
+def _prune_empty_dirs(dirs: list, cutoff: float, in_use: dict | None = None) -> int:
     """Remove now-empty directories, deepest first. Only dirs that were already older than
     the cutoff when walked; rmdir refuses non-empty ones, so this cannot delete content. On POSIX
     each one is removed relative to its parent, held open without following links, and only if
-    it is still the folder the walk saw (an empty folder elsewhere is not ours to remove either)."""
+    it is still the folder the walk saw (an empty folder elsewhere is not ours to remove either).
+    in_use: the delete step's index (macOS, Linux); a folder some process works in stays, and if
+    the index could not be built no folder is pruned."""
+    if in_use and FAILED_SCAN in in_use:
+        return 0
     pruned = 0
     for d in sorted(dirs, key=lambda d: d[0].count(os.sep), reverse=True):
         path, mtime = d[0], d[1]
@@ -755,6 +767,8 @@ def _prune_empty_dirs(dirs: list, cutoff: float) -> int:
                     st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
                     if (st.st_dev, st.st_ino) != tuple(did) or not statmod.S_ISDIR(st.st_mode):
                         continue
+                    if in_use and (st.st_dev, st.st_ino) in in_use:
+                        continue  # a process's working directory (or held open): leave it
                     os.rmdir(name, dir_fd=dfd)
                 finally:
                     os.close(dfd)
@@ -918,7 +932,7 @@ def clean_target(
             audit_logger.flush()
 
     if prune_empty and not dry_run and dirs:
-        result.pruned_dirs = _prune_empty_dirs(dirs, cutoff)
+        result.pruned_dirs = _prune_empty_dirs(dirs, cutoff, in_use)
 
     result.locked_top = [
         {"path": p, "size": s, "reason": r} for s, p, r in sorted(result._locked_heap, reverse=True)

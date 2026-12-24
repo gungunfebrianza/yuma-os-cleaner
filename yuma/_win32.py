@@ -111,6 +111,41 @@ if IS_WIN32:
     except OSError:
         _rm = None
 
+if sys.platform == "win32":
+    class _SHQUERYRBINFO(ctypes.Structure):
+        # shellapi.h packs it to 1 byte on 32-bit Windows only
+        _pack_ = 1 if ctypes.sizeof(ctypes.c_void_p) == 4 else 8
+        _fields_ = [("cbSize", wintypes.DWORD), ("i64Size", ctypes.c_int64), ("i64NumItems", ctypes.c_int64)]
+
+    _rb = ctypes.WinDLL("shell32", use_last_error=True)  # own instance: argtypes never clash
+    _rb.SHQueryRecycleBinW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SHQUERYRBINFO)]
+    _rb.SHQueryRecycleBinW.restype = ctypes.c_long
+    _rb.SHEmptyRecycleBinW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.DWORD]
+    _rb.SHEmptyRecycleBinW.restype = ctypes.c_long
+
+
+def recycle_bin_query() -> tuple[int, int] | None:
+    """(bytes, items) in the Recycle Bins of every drive, or None when it cannot be asked."""
+    if sys.platform != "win32":
+        return None
+    info = _SHQUERYRBINFO()
+    info.cbSize = ctypes.sizeof(info)
+    if _rb.SHQueryRecycleBinW(None, ctypes.byref(info)) != 0:
+        return None
+    return int(info.i64Size), int(info.i64NumItems)
+
+
+SHERB_QUIET = 0x1 | 0x2 | 0x4  # SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
+E_UNEXPECTED = -2147418113  # SHEmptyRecycleBinW's answer when it was already empty
+
+
+def recycle_bin_empty() -> int:
+    """Empty every drive's Recycle Bin without dialogs. Returns the HRESULT (0 = done)."""
+    if sys.platform != "win32":
+        return E_UNEXPECTED
+    return int(_rb.SHEmptyRecycleBinW(None, None, SHERB_QUIET))
+
+
 INVALID_FILE_SIZE = 0xFFFFFFFF
 ERROR_MORE_DATA = 234
 CCH_RM_SESSION_KEY = 32

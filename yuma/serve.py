@@ -463,14 +463,25 @@ class LiveState:
                         and self._status_cache_bytes and now - self._status_cache_at < max(1.0, self.interval)):
                     return self._status_cache_bytes
                 ver = self.version
-            payload = json.dumps(self.status(paused=paused)).encode()
+            status = self.status(paused=paused)
+            payload = json.dumps(status).encode()
+            import hashlib
+
+            sig = hashlib.blake2b(json.dumps({k: v for k, v in status.items() if k not in ("ts", "uptime_s")},
+                                             sort_keys=True, default=str).encode(), digest_size=12).digest()
             with self._lock:
                 if ver >= self._status_cache_ver:
                     self._status_cache_ver = ver
                     self._status_cache_paused = paused
                     self._status_cache_bytes = payload
+                    self._status_cache_sig = sig
                     self._status_cache_at = now
                 return self._status_cache_bytes
+
+    def status_sig(self) -> bytes:
+        """Hash of the last status_bytes() without its clock fields: equal means nothing changed."""
+        with self._lock:
+            return getattr(self, "_status_cache_sig", b"")
 
     def status(self, *, paused: bool | None = None) -> dict:
         now = time.time()
@@ -677,7 +688,22 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet by default
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str, *, nonce: str | None = None) -> None:
+    def _send_cached(self, body: bytes, ctype: str, *, nonce: str | None = None) -> None:
+        """200 with an ETag, or 304 when the client already holds this exact body (the page polls
+        /api/status and reloads /report; most answers are the same bytes as last time)."""
+        import hashlib
+
+        etag = '"' + hashlib.blake2b(body, digest_size=12).hexdigest() + '"'
+        if etag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+        self._send(200, body, ctype, nonce=nonce, extra={"ETag": etag}, cache="no-cache")
+
+    def _send(self, code: int, body: bytes, ctype: str, *, nonce: str | None = None,
+              extra: dict | None = None, cache: str = "no-store") -> None:
         compress = (len(body) >= 4096 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
                     and ctype != "text/event-stream")
         if compress:
@@ -688,7 +714,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.send_header("X-Content-Type-Options", "nosniff")
         script_src = f"'nonce-{nonce}'" if nonce else "'none'"
         self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; "
@@ -749,7 +777,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, json.dumps(view).encode(), "application/json")
         elif url.path == "/api/status":
-            self._send(200, self.state.status_bytes(), "application/json")
+            self._send_cached(self.state.status_bytes(), "application/json")
         elif url.path == "/api/doctor":
             from yuma.doctor import run_doctor
             checks = [{"name": c.name, "status": c.status, "detail": c.detail} for c in run_doctor()]
@@ -857,13 +885,22 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             last = -1
             last_sent = 0.0
+            last_sig = b""
             try:
                 while not self.state.stop.is_set():
                     keepalive_every = max(5.0, self.state._effective_interval)
                     ver = self.state.version
                     if ver != last:
                         last = ver
-                        self.wfile.write(b"data: " + self.state.status_bytes() + b"\n\n")
+                        body = self.state.status_bytes()
+                        sig = self.state.status_sig()
+                        if sig and sig == last_sig:
+                            # a new sample that changed nothing but the clock: a few bytes instead of the
+                            # whole status, so the page knows it is fresh without re-rendering
+                            self.wfile.write(b'event: same\ndata: {"ts":' + str(time.time()).encode() + b"}\n\n")
+                        else:
+                            last_sig = sig
+                            self.wfile.write(b"data: " + body + b"\n\n")
                         self.wfile.flush()
                         last_sent = time.monotonic()
                     elif time.monotonic() - last_sent >= keepalive_every:
@@ -909,7 +946,7 @@ class _Handler(BaseHTTPRequestHandler):
                 nonce = secrets.token_urlsafe(16)
                 body = render_report(data).encode().replace(b"<script>", f'<script nonce="{nonce}">'.encode())
                 hit = cache[key] = (time.time(), nonce, body)
-        self._send(200, hit[2], "text/html; charset=utf-8", nonce=hit[1])
+        self._send_cached(hit[2], "text/html; charset=utf-8", nonce=hit[1])
 
 
 class _Server(ThreadingHTTPServer):
@@ -1038,6 +1075,15 @@ button:disabled{opacity:.45;cursor:not-allowed}button.pri{border-color:var(--acc
 <section id="health-sec"><h2>Health parts</h2><div class="tbl-wrap"><table><tbody id="parts"></tbody></table></div></section>
 <section id="orphan-sec"><h2>Orphan processes</h2><div id="orphs" class="muted">none</div></section>
 <section><h2>Recent events</h2><div id="events" class="ev muted">none</div></section>
+<section id="safety-sec"><details><summary><strong>Why automatic actions are safe</strong></summary>
+<ul class="muted" style="margin:.5rem 0 0;padding-left:1.2rem">
+<li>Nothing acts without a rule: unmatched temp entries are observe-only. The PAUSE switch stops every kill, quarantine and delete.</li>
+<li>Quarantine and delete run only when you are idle, the disk is low, at logon, or when you force a tick; otherwise they become suggestions.</li>
+<li>A file is removed only if it is still the one the scan saw (device, inode, ctime) in the folder the scan saw: a folder swapped for a link makes it &ldquo;locked&rdquo;, never followed.</li>
+<li>Anything a process has open, maps into memory, or works inside is kept (Restart Manager on Windows, libproc on macOS, /proc on Linux).</li>
+<li>Files must be older than the rule's age; each run is capped (max_gb_per_run) and skipped when it would free less than min_gain_mb.</li>
+<li>Quarantine only renames; restore never overwrites. Every real delete is in the audit log, and every action in <code>yuma history</code>.</li>
+</ul></details></section>
 </main><script nonce="__NONCE__">
 const TOKEN="__TOKEN__",CHANGES="__CHANGES__"==="1";
 const $=id=>document.getElementById(id);
@@ -1221,6 +1267,7 @@ setInterval(()=>{
 function connect(){if(es)es.close();es=new EventSource('/stream');
  es.onopen=()=>{isLive=true;$('dot').className='dot live';$('conn').textContent='Live';$('retry').hidden=true};
  es.onmessage=m=>{lastRecvAt=Date.now();const d=JSON.parse(m.data);lastData=d;if(!streamPaused)render(d)};
+ es.addEventListener('same',()=>{lastRecvAt=Date.now()});
  es.onerror=()=>{isLive=false;$('dot').className='dot';$('conn').textContent='Disconnected';$('retry').hidden=false}}
 $('retry').onclick=connect;
 document.addEventListener('visibilitychange',()=>{if(document.hidden){if(es)es.close();isLive=false}else connect()});

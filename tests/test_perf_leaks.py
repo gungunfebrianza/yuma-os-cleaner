@@ -269,6 +269,7 @@ def test_no_descriptor_thread_or_memory_leak_across_repeated_work(tmp_path, monk
     root = tmp_path / "t"
     root.mkdir()
     monkeypatch.setattr(owners, "scan_proc", lambda *a, **k: {})
+    monkeypatch.setattr(owners, "mac_scan", lambda *a, **k: {})
     pol = Policy(rules=[Rule("webscout-*", age_days=1, mode="delete")], idle_minutes=0, min_gain_mb=0)
     store = Store(tmp_path / "w.db")
     target = Target("t", [str(root)], "", literal=True)

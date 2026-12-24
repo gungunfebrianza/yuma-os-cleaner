@@ -3,10 +3,10 @@ import json
 from datetime import datetime
 
 import typer
-from rich.console import Console
-from rich.table import Table
+from yuma.out import LazyConsole as Console
+from yuma.out import Table
 
-from yuma import out
+from yuma import complete, out
 
 app = typer.Typer(help="Startup apps: see what runs at sign-in or boot, and turn it off or on (reversible).")
 console = Console()
@@ -133,7 +133,8 @@ def _change(names: list[str], enabled: bool, dry_run: bool, force: bool, yes: bo
 
 
 @app.command("disable")
-def disable_cmd(names: list[str] = typer.Argument(..., help="Entry key or name (repeatable)"),
+def disable_cmd(names: list[str] = typer.Argument(..., help="Entry key or name (repeatable)",
+                                                  autocompletion=complete.startup_names),
                 dry_run: bool = typer.Option(False, "--dry-run"),
                 force: bool = typer.Option(False, "--force", help="Also allow protected entries"),
                 yes: bool = typer.Option(False, "--yes", "-y")):
@@ -142,7 +143,8 @@ def disable_cmd(names: list[str] = typer.Argument(..., help="Entry key or name (
 
 
 @app.command("enable")
-def enable_cmd(names: list[str] = typer.Argument(..., help="Entry key or name (repeatable)"),
+def enable_cmd(names: list[str] = typer.Argument(..., help="Entry key or name (repeatable)",
+                                                 autocompletion=complete.startup_names),
                dry_run: bool = typer.Option(False, "--dry-run"),
                yes: bool = typer.Option(False, "--yes", "-y")):
     """Turn startup entries back on."""

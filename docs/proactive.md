@@ -33,8 +33,8 @@ Remove with `yuma watch --uninstall`. Stop all actions any time with `yuma pause
 2. **Alerts.** Compared with history, with a cooldown per alert (`alert_cooldown_hours`).
 3. **Orphan processes.** Processes still holding a temp entry after their parent died.
 4. **Policy clean.** Applies `[[rule]]` entries, gated by triggers and guards below.
-5. **Claude Code scratch, package caches, hibernation file** (full ticks only). See
-   [Scratch and caches](#scratch-and-caches).
+5. **Claude Code scratch, package caches, hibernation file, purge warnings, budgets** (full ticks only).
+   See [Scratch and caches](#scratch-and-caches) and [Cadence](#cadence-battery-and-reminders).
 6. **Housekeeping.** Sweeps stale `yuma run` folders, prunes history older than 90 days.
 
 ### Families
@@ -103,7 +103,8 @@ suggestions:
 - **manual**: `yuma watch --now`
 
 Even then, a clean that would free less than `min_gain_mb` is skipped, unless emergency or manual.
-For "before a build or backup", call `yuma watch --once --now` from that script.
+For "before a build or backup", call `yuma watch --once --now` from that script, or wrap the command:
+`yuma run --ensure-free 20G -- <command>` runs `rescue --goal` first when the drive is short.
 
 ## Scratch and caches
 
@@ -136,6 +137,35 @@ idle, logon or manual, even in an emergency, so it never pulls a cache from unde
 needs admin, and the watch task runs unelevated. When the disk is low and `hiberfil.sys` exists, one toast per
 `alert_cooldown_hours` names the size and the commands (`off`, or `reduced` to keep Fast Startup). Turn it off
 with `hibernate_alerts = false`.
+
+## Cadence, battery and reminders
+
+```toml
+[general]
+adaptive_ticks = true      # quiet scheduled ticks space themselves out
+adaptive_max_factor = 4    # ...up to 4 x interval_minutes
+battery_saver = true       # on battery / Low Power Mode: quick snapshot only, extras wait for power
+purge_warn_hours = 24      # notify this long before a quarantine run is purged (0 = never)
+```
+
+**Adaptive ticks.** The scheduler still starts `yuma watch --once` every `interval_minutes`, but a tick that
+follows quiet ones (no alert, action or orphan; temp entries and free space steady over the last ticks) exits at
+once until its due time, and each quiet tick doubles the gap up to `adaptive_max_factor`. Anything happening
+brings it back to the interval, and a disk below `low_disk_gb` always runs. `--now` and `--logon` never wait.
+
+**Battery saver.** On battery (psutil) or in macOS Low Power Mode, a tick that would take a full snapshot takes a
+quick one and skips step 5. Alerts, orphans and the low-disk emergency clean still run.
+
+**Purge warning.** A quarantine run with less than `purge_warn_hours` left before `keep_days` purges it gets one
+notification (and an event) with its `yuma restore` command.
+
+**Budgets.** `yuma budget add <folder> <size>`: each full tick measures every budgeted folder and alerts (with
+the usual cooldown) when one is over, naming the sub-folders that grew since the previous tick.
+
+**Restore from the notification.** On Windows a notification naming a quarantine run carries a Restore button
+(a `yuma://restore/<run>` link registered per user by `watch --install`, handled by the hidden `yuma url`; it
+restores without overwriting, like `yuma restore`). On Linux the same comes from a `notify-send` action. macOS
+script notifications cannot carry buttons.
 
 ## Safety guarantees
 

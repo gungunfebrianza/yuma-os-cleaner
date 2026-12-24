@@ -30,19 +30,24 @@ One codebase, the same commands and target names on all three. What differs:
 |---|---|---|---|
 | `temp` target | `%TEMP%`, `%TMP%`, `%WINDIR%\Temp` | `$TMPDIR` (macOS cleans the shared `/private/tmp` itself) | `$TMPDIR`, else `/tmp`; only your own files (other users' are left alone) |
 | Other targets | browser caches, thumbnails, Windows Update, system logs | browser caches, Xcode `DerivedData` (`xcode`), `~/Library/Logs` (`logs`) | browser caches in `~/.cache`, thumbnails, `~/.local/state/*/log(s)` |
-| `caches` | npm, pip, uv, pnpm, yarn | the same, plus Homebrew (`brew cleanup`) | npm, pip, uv, pnpm, yarn (`$XDG_CACHE_HOME` aware) |
+| `caches` | npm, pip, uv, pnpm, yarn, go, conda, poetry, Docker build cache, dangling Podman images | the same, plus Homebrew (`brew cleanup`) and unavailable iOS simulators | the same as Windows (`$XDG_CACHE_HOME` aware) |
 | GPU / ML (off by default) | `cuda_cache` | - | `cuda_cache` (`~/.nv/ComputeCache`), `triton_cache` (`~/.triton/cache`) |
 | yuma's own state | `%LOCALAPPDATA%\yuma` | `~/Library/Application Support/yuma` | `$XDG_DATA_HOME/yuma` (`~/.local/share/yuma`) |
 | `watch --install` | two Task Scheduler jobs | one launchd agent, `~/Library/LaunchAgents/local.yuma.watch.plist` | a systemd user timer, `~/.config/systemd/user/yuma-watch.timer` |
-| "in use" check | Restart Manager | `lsof` | `/proc` (open files, memory-mapped files and working directories; an open file is never deleted, though Linux would allow it) |
+| "in use" check | Restart Manager | `libproc` in-process (open files, memory-mapped files, working directories; `lsof` if it cannot load, or with `YUMA_OWNERS=lsof`); an open file is never deleted | `/proc` (open files, memory-mapped files and working directories; an open file is never deleted, though Linux would allow it) |
+| Folder listing | `FindFirstFile` (through `os.scandir`) | `getattrlistbulk`: names and attributes of many entries per call, about 2x faster than `scandir` + `lstat` (`YUMA_MAC_BULK=0` turns it off) | `os.scandir` |
+| Hidden space (`yuma space`) | Recycle Bin, page and hibernation files | purgeable space, local Time Machine snapshots, Trash, sleep image | Trash, the system journal |
 | Idle detection | last input | `ioreg` | GNOME's idle monitor, else `xprintidle`; none on a server (automatic cleaning then waits for a manual, logon or emergency trigger) |
 | Notifications | toast | Notification Center | `notify-send` |
 | Admin | elevated (UAC) | root (`sudo`) | root (`sudo`) |
 | Orphan processes (`reap`) | found when the parent is gone | not reported: macOS hands orphans to launchd, the same parent as apps started from the Dock, so they cannot be told apart safely | rarely reported, for the same reason: orphans are re-parented to init or the session's `systemd --user`. `reap --include-reparented` (or `reap_reparented = true` in the policy) lists those groups too, marked; `watch` only ever suggests them, never kills |
 
+`yuma` with no command shows a home screen: free space with its trend, and the next three things worth doing,
+each with its command and what it should give back (see [Everyday use](#everyday-use)).
+
 Windows only (hidden from `--help` elsewhere, and they say so if called): `startup`, `optimize`,
-`hibernate`, `pagefile`, `relocate`. `recent` uses the NTFS change journal on Windows and a
-folder walk of the data volume elsewhere. `status` lists `/` and the volumes under `/Volumes` on
+`hibernate`, `pagefile`, `relocate`. `recent` uses the NTFS change journal on Windows, the FSEvents
+history on macOS (once yuma has a bookmark from before the window), and a folder walk otherwise. `status` lists `/` and the volumes under `/Volumes` on
 macOS, `/` and the other disk-backed mounts on Linux.
 
 Threads: folder walks and deletes run on one thread on all three systems. With the file cache warm
@@ -51,7 +56,8 @@ measurements on Linux, macOS and Windows. With the cache cold it holds too (DGX 
 files: walk 204 ms on 1 thread vs 600 ms on 8, delete 242 vs 747 ms). Set `YUMA_IO_THREADS=8` to force parallel walks (say,
 for a temp folder on a slow network share or a spinning disk). `bench/bench_io.py` measures this on your machine
 (`--check` fails when the default is over 2x the fastest option, `--cold` drops the file cache
-first, as root); CI runs it on all three systems.
+first, as root); CI runs it on all three systems. `--mac-bulk` compares the macOS `getattrlistbulk` listing with
+`os.scandir` + `lstat` (100 folders x 500 files on an M-series Mac: 245 ms vs 525 ms).
 
 ### GPU machines (NVIDIA DGX Spark and similar)
 
@@ -88,6 +94,7 @@ Examples below use `yuma`.
 ## Commands
 
 ```
+yuma                            home screen: free space, trend, the next three things to do (--brief / --json too)
 yuma scan                       dry-run: what would go, biggest subfolders, resolved roots
 yuma clean                      dry-run (same as scan, table form)
 yuma clean --execute            preview + confirm, then delete
@@ -99,6 +106,16 @@ yuma purge                      permanently delete quarantined files (frees the 
 yuma stats                      space freed, from the audit log
 yuma status                     one line per area: free space and trend, temp, sessions, caches, system files
 yuma rescue [--execute]         free the system drive now: one plan, one confirmation, what stays and why
+yuma rescue --execute --plan last   do exactly the plan the last `yuma rescue` showed, without measuring again
+yuma rescue -i                  pick which steps run, with a running total against --goal
+yuma space                      space the system holds: purgeable, local Time Machine snapshots, Trash, journal
+yuma trash [--empty]            Trash / Recycle Bin size; --empty empties it the system's own way
+yuma downloads [--execute]      old installers and disk images in Downloads, marking those already installed
+yuma projects --path ~/code     node_modules and virtualenvs of projects untouched for 60 days, by size x idle
+yuma dupes --path DIR           identical big files (hard links and APFS clones not counted), report only
+yuma budget add DIR 5G          a space budget: `watch` alerts when DIR is over and names what grew
+yuma diff [--since 24h]         what changed in temp since then: new families, growth, what got cleaned
+yuma hooks claude --install     Claude Code: quarantine a session's scratch when it ends; --statusline too
 yuma stale [--idle-hours 6] [--execute]       temp folders nobody wrote to for N hours, removed whole
 yuma builds [--path DIR] [--execute]          rebuildable output (Cargo target, .next, ...) and big task outputs
 yuma recent [--drive D:] [--hours 24]         what was written on a drive lately: new files vs changed ones
@@ -106,7 +123,7 @@ yuma relocate [--to D:\x --execute | --undo]  point TEMP, CARGO_TARGET_DIR and c
 yuma pagefile                   page file size, use since boot, what a smaller one would give back
 yuma scratch [--min-age-days 3 | --min-idle-hours H] [--project P] [--session ID] [--execute]
                                 Claude Code session scratch: remove whole idle sessions, never one in use
-yuma caches [--only npm,uv] [--execute]       npm, pip, uv, pnpm, yarn caches, cleared by each tool's own command
+yuma caches [--only npm,uv] [--execute]       npm, pip, uv, pnpm, yarn, go, conda, poetry, docker... caches, cleared by each tool's own command
 yuma hibernate [off|reduced|full]             hiberfil.sys size and Fast Startup; switch through powercfg (one UAC prompt)
 yuma optimize                   read-only startup items and services (see `yuma startup` below)
 yuma mem [--top N] [--watch S]  who eats your RAM: apps by exe, browser tab/extension split, svchost services,
@@ -146,7 +163,14 @@ revived after the scan keeps its new files. `--quarantine` works as in `clean`.
 
 `yuma caches` shows the size of each package-manager cache and, with `--execute`, runs the tool's own
 command (`npm cache clean --force`, `pip cache purge`, `uv cache clean`, `pnpm store prune`,
-`yarn cache clean`). Files are never deleted directly: the tools keep indexes and links into these folders.
+`yarn cache clean`, `go clean -cache`, `conda clean --all --yes`, `poetry cache clear --all PyPI`,
+`docker builder prune --force` (Docker Desktop, OrbStack, Colima: build cache only, never images, containers or
+volumes), `podman image prune --force` (dangling images only), and on macOS `brew cleanup` and
+`xcrun simctl delete unavailable`). Files are never deleted directly: the tools keep indexes and links into these folders.
+Stores no tool empties safely are measured and explained, never cleared: Gradle (`~/.gradle/caches`), Maven
+(`~/.m2/repository`), the Cargo registry and, on macOS, Xcode Archives (they hold the dSYMs that symbolicate crash
+reports). On macOS the targets `xcode_device_support` (debug symbols copied per device and OS version) and
+`simulator_caches` are off by default and cleaned by name, like `xcode`.
 Freed space is the folder's size before minus after, so other programs writing to the disk meanwhile do not
 skew it. A tool that is not installed is skipped. Let running installs finish first.
 
@@ -164,9 +188,17 @@ elevated, then measures the file again. The output names the command that undoes
 
 ### When the disk is full: status, rescue, and finding the source
 
-`yuma status` answers "where did my space go" in one call: free space per drive (with the trend from watch
-history), temp with what is idle, sessions in use vs idle, caches, `pagefile.sys`/`hiberfil.sys`, and how much
-`yuma rescue` would free.
+`yuma status` answers "where did my space go" in one call: free space per drive with a sparkline of the last
+days and a "full in ~N days" forecast (`status` records a point at most every 30 minutes, and `watch` snapshots add
+theirs, so the trend exists without `watch`), temp with what is idle, sessions in use vs idle, caches, dev stores,
+`pagefile.sys`/`hiberfil.sys`, and how much `yuma rescue` would free.
+
+It is quick on a big temp folder: idle top-level folders whose tree did not change since they were last measured
+(every sub-folder still has the same inode, mtime and ctime) are sized from a folder cache instead of walked again,
+and the line says how many were. Only folders already idle for an hour are remembered, an answer expires after 6
+hours, and nothing that deletes trusts it: every clean walks and checks each file itself. `--fresh` measures
+everything again; `YUMA_FOLDER_CACHE=0` turns the cache off. On a Mac with 11,000 temp folders `status` went from
+52 s (most of it 99 `lsof` runs, now one libproc pass) to 10 s, then 1.6 s with the cache warm.
 
 `yuma rescue` runs the safe steps in order, from one plan and one confirmation:
 
@@ -182,6 +214,19 @@ Leave a step out with `--skip caches,builds`. The plan ends with what stays and 
 the process using each, recent big temp folders, and a big page or hibernation file with the command that
 shows it.
 
+- **Saved plans.** A plan run saves what it chose and prints its id. `yuma rescue --execute --plan <id>` (or
+  `--plan last`) does exactly that plan within an hour, without measuring temp, sessions, builds and caches
+  again: what an agent shown the plan agreed to, not a new plan that may differ. Folders and sessions are asked
+  again whether a process uses them, every file is checked again as it is removed, and a plan is used once.
+- **Pick steps.** `yuma rescue -i` numbers the steps; type `1,3` or `2-4` and see the total against `--goal`.
+- **Why it is safe.** `--explain` says which checks each step passes.
+- **Trash.** `--trash` adds emptying the Trash / Recycle Bin as a step. It is never undo-able, so it is opt-in.
+- **Receipt.** Every command that frees space ends with one: free space before and after with a bar, what each
+  step freed, what stayed and why, the undo command, and what yuma has freed so far.
+- **Before a heavy command.** `yuma run --ensure-free 20G -- cargo build` runs `rescue --goal` for the
+  difference when the drive of the current folder is short, then the command (`--strict`: not when the space could
+  not be freed; `--no-private-temp`: keep the normal TEMP).
+
 Each step also stands alone:
 
 - `yuma stale`: test runs and tools leave folders (`r42full`, `pubconc_repro_*`) that are done within hours but
@@ -196,7 +241,11 @@ Each step also stands alone:
   **new** (its size is growth); one that only changed is listed at its size, which is not growth (a 1 GB
   database that got one row). `pagefile.sys`, `hiberfil.sys` and `swapfile.sys` are labelled, since Windows
   touches them at every boot. Elevated, it reads the NTFS change journal in seconds; unelevated it walks the
-  drive in parallel.
+  drive in parallel. On macOS it replays the FSEvents history: the folders written to since then, each listed
+  one level deep (5 s instead of a 151 s walk of a 1 TB disk). The replay starts from an event id, and macOS
+  cannot look one up by time on APFS, so yuma bookmarks the current id (with the time) at each `status`,
+  `recent` and `watch` tick; a window older than the first bookmark is walked instead. Files changed only
+  through memory mapping (a VM disk image such as `Docker.raw`) raise no FSEvents: `--method walk` sees them.
 - `yuma relocate`: shows where TEMP/TMP, `CARGO_TARGET_DIR` and the npm/pip/uv/yarn caches point, and with
   `--to D:\yuma-redirect --execute` sets them as user variables on another drive. Only programs started
   afterwards see them; nothing is moved. The first value of each variable is saved and `--undo` puts it back.
@@ -205,6 +254,50 @@ Each step also stands alone:
 - `yuma pagefile`: the page file per drive, in use now and peak since boot, whether Windows manages it, and the
   size a custom setting could have (twice the peak, at least 4 GB). It only shows the steps: too small a page
   file crashes programs when memory runs out.
+
+### More places space hides
+
+- `yuma space`: what the system holds on its own. On macOS: purgeable space (Finder's "available" minus what `df`
+  counts as free), local Time Machine snapshots (with `tmutil thinlocalsnapshots / 999999999999 4`, which asks
+  macOS to free them now), the Trash, the sleep image. On Windows: the Recycle Bin, page and hibernation files. On
+  Linux: the Trash and the system journal. Read-only.
+- `yuma trash [--empty]`: Windows empties every drive's Recycle Bin (`SHEmptyRecycleBinW`), macOS asks Finder (the
+  terminal needs permission to control Finder; `~/.Trash` is only readable with Full Disk Access, so its size can
+  say "unknown"), Linux removes `~/.local/share/Trash/files` and `info` through the cleaner.
+- `yuma downloads`: installers (`.dmg .pkg .msi .exe .deb .rpm .AppImage`...) and disk images in Downloads older
+  than 30 days, marking the ones whose app is installed ("Slack-4.41.dmg: Slack.app"). `--kind archive` adds zips,
+  which are as often someone's documents. `--execute` moves them to the quarantine; `--delete` deletes.
+- `yuma projects --path ~/code`: whole `node_modules` and virtualenvs of projects untouched for `--idle-days` (60),
+  where untouched means the git index and HEAD and the project's own top-level files, not the dependency folder.
+  Ranked by size x days idle; each comes back with its reinstall.
+- `yuma dupes --path DIR`: identical files of `--min-mb` (50) and up, grouped by size, then the first and last
+  64 KB, then a full hash. Hard links are one file; on APFS, copies that are already clones (same clone id) are not
+  counted. Report only; on a Mac it notes that `cp -c` turns a copy into a clone.
+- `yuma budget add ~/Library/Caches/com.foo 5G`: `watch` checks every budget on its full ticks and alerts when one
+  is over, naming the sub-folders that grew since the last check. `yuma budget check` measures now.
+- `yuma diff --since 24h`: two full snapshots side by side: new families, the biggest growth, what shrank.
+
+## Everyday use
+
+- `yuma` alone: free space and its trend per drive (APFS volumes sharing one container are shown once), then the
+  next three things worth doing, each with its command and gain: a rescue with what the last `status` measured,
+  a quarantine to purge, a drive that fills within 30 days, setting up `watch`. It measures nothing big and
+  answers in a fraction of a second.
+- Progress spinners give an ETA from the previous run of the same target ("~40s left").
+- Shell completion: `yuma --install-completion` once, then Tab completes target names, quarantine run ids,
+  Claude Code sessions and projects, families (`yuma why`), cache names, saved plans and startup entries from the
+  live system.
+- `--brief` and `--json` runs never import the terminal UI library: yuma starts in about 0.1 s for scripts,
+  agents and completion.
+
+## Claude Code
+
+`yuma hooks claude --install` adds a `SessionEnd` hook to `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR` when
+set; the old file is kept as `settings.json.yuma.bak`, and a file that does not parse is left alone): when a session ends, `yuma hook session-end` reads the session
+id from the hook's input and moves that session's scratch folder to the quarantine (`--mode delete` deletes it). A
+session some process still uses stays. `--statusline` also sets the status line, only when none is set, to
+`python -m yuma.statusline`, which prints one line ("disk 196.7 GB free, -2.1 GB/day · 10.5 GB reclaimable") in
+about 70 ms without walking anything. `--uninstall` removes exactly what was added.
 
 ## Startup apps
 
@@ -314,9 +407,25 @@ Unmatched names are observe. Guards on every automatic action:
   CPU idle, and the family must have a rule with `reap = "auto"`; `suggest` only alerts.
 - every automatic decision goes to the event log; quarantine keeps the way back.
 
+Quieter, cheaper ticks:
+
+- `adaptive_ticks` (on): after a quiet scheduled tick (no alert, no action, no orphan, free space and temp entries
+  steady) the next one waits twice as long, up to `adaptive_max_factor` (4) times the interval. Anything happening
+  resets it, and a low disk always runs at once. A skipped tick costs a Python start and one database read.
+- `battery_saver` (on): on battery or in macOS Low Power Mode a tick takes a quick snapshot and leaves the full
+  snapshot and the extras (stale, scratch, builds, caches) for when power is back. Alerts and the low-disk
+  emergency still run.
+- `purge_warn_hours` (24): a day before a quarantine run is purged for good, one notification says so, with the
+  `yuma restore` command.
+- Budgets (`yuma budget add`) are checked on full ticks; an over-budget folder is an alert like any other.
+- A notification that names a quarantine run has a **Restore** button on Windows (a `yuma://restore/<run>` link,
+  registered for your user by `watch --install` and removed by `--uninstall`) and on Linux (a `notify-send`
+  action). macOS script notifications cannot have buttons, so there the command is in the text.
+
 Full reference: [docs/proactive.md](docs/proactive.md).
 
-Not included: hooks for "before build/backup". Call `yuma watch --once --now` from those scripts.
+Before a build or a backup: `yuma run --ensure-free 20G -- <command>` frees space first when it is short, or call
+`yuma watch --once --now` from the script.
 
 ## What the clean report tells you
 
@@ -349,6 +458,19 @@ Not included: hooks for "before build/backup". Call `yuma watch --once --now` fr
 - Quarantine writes its manifest before moving each file, so a crash cannot lose the way back.
 - `serve --allow-changes` only binds to loopback; a `localhost` Host header from another machine
   is refused.
+- The dashboard's `/api/status` and `/report` carry an ETag (a repeat request gets `304 Not Modified`), and the
+  live stream sends a few bytes instead of the whole status when a sample changed nothing. The page has a "Why
+  automatic actions are safe" panel listing these guards.
+- On macOS and Linux a file some process has open or maps into memory is never deleted, though both systems
+  would allow it: the delete step checks an index built from libproc (macOS) or /proc (Linux). If that index
+  cannot be built, every file counts as possibly in use and stays. Folders a process works in are protected one
+  level up: `stale`, `scratch`, `builds`, `projects` and `downloads` skip a folder some process uses (working
+  directory, an argument, an open file among its newest), and `clean` only removes old files.
+- The folder cache sizes idle temp folders for `status` and for a rescue plan. A saved plan is executed only
+  after each of its folders, sessions and build outputs is asked again whether a process uses it and whether it
+  (or its newest files, or a session's transcript) was written since the plan; `--skip` given at execute time
+  still applies, and the Trash is only emptied when `--trash` is given again. Each file is checked once more as
+  it is removed.
 - A corrupt `relocate.json` or startup profile file stops yuma (its `.bak` is used when it parses)
   instead of being read as empty and overwritten.
 - Every real delete is logged: `%LOCALAPPDATA%\yuma\logs\audit.jsonl` (macOS:
@@ -361,12 +483,16 @@ Not included: hooks for "before build/backup". Call `yuma watch --once --now` fr
 
 - `--json` (one JSON object, `{"ok": true, "summary": ..., ...}`) or `--brief` (one summary line) anywhere on
   the command line, or `YUMA_OUTPUT=json|brief`. Supported by `status rescue scan clean scratch stale builds
-  caches recent relocate pagefile hibernate forecast stats purge`; other commands say so on stderr and print
+  caches recent relocate pagefile hibernate forecast stats purge home space trash downloads projects budget diff
+  dupes hooks`; other commands say so on stderr and print
   their normal output. `startup` keeps its own `--json`.
 - Outside a terminal (a pipe, an agent's shell) tables are 200 columns wide instead of wrapping at 80.
 - A command that would ask stops at once with exit code 2 and `needs --yes ...` when nobody can answer
   (stdin is NUL or closed, or `--json`/`--brief`). Piped answers (`echo y | yuma ...`) still work.
-- Start with `yuma status --brief`; [docs/AGENTS.md](docs/AGENTS.md) maps questions to commands.
+- Start with `yuma --brief` (home: free space and the next step) or `yuma status --brief`;
+  [docs/AGENTS.md](docs/AGENTS.md) maps questions to commands.
+- Plan, then execute that plan: `yuma rescue --json` returns a `plan_id`; `yuma rescue --execute --plan <id> --yes`
+  does that plan without measuring again.
 
 ## Tests
 

@@ -156,6 +156,12 @@ def volumes(*, fresh: bool = False) -> list[str]:
     return list(res)
 
 
+def same_space(a: tuple[int, int], b: tuple[int, int], slack: int = 512 * 1024**2) -> bool:
+    """(total, free) pairs that are one pool of space: APFS volumes of one container (/, /Volumes/Recovery)
+    report the same total and, a few writes apart, the same free space."""
+    return a[0] == b[0] and abs(a[1] - b[1]) <= slack
+
+
 def volume_of(path: str) -> str:
     """Root of the volume holding path: C:\\ on Windows, / or /Volumes/<name> on macOS."""
     if IS_WINDOWS:

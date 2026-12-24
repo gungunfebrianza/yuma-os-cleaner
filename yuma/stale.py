@@ -31,18 +31,33 @@ class Folder:
     users: list[str] = field(default_factory=list)
 
 
-def find_folders(roots: list[str], excludes: list[str] | None = None, workers: int = 8) -> list[Folder]:
+def find_folders(roots: list[str], excludes: list[str] | None = None, workers: int = 8,
+                 cache=None) -> list[Folder]:
     """Every top-level folder in the temp roots, measured. Claude Code scratch is excluded
-    (`claude`, see scratch.py), as are reparse points."""
+    (`claude`, see scratch.py), as are reparse points.
+    cache: a foldercache.FolderCache. Idle folders whose tree did not change since they were last
+    measured are answered from it (reports and plans only: deletes always walk). The caller saves it."""
     dirs = [(p, n) for p, n, st in list_entries(roots, excludes) if statmod.S_ISDIR(st.st_mode)]
     if not dirs:
         return []
+
+    def measure(d):
+        if cache is not None:
+            hit = cache.lookup(d[0])
+            if hit is not None:
+                return hit
+            seen: list = []
+            fs = folder_stats(d[0], depth=1, keep_newest=16, track_parts=False, dirs_out=seen)
+            cache.store(d[0], fs, seen)
+            return fs
+        return folder_stats(d[0], depth=1, keep_newest=16, track_parts=False)
+
     n_workers = io_threads(workers)
     if n_workers <= 1:
-        stats = [folder_stats(d[0], depth=1, keep_newest=16, track_parts=False) for d in dirs]
+        stats = [measure(d) for d in dirs]
     else:
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            stats = list(pool.map(lambda d: folder_stats(d[0], depth=1, keep_newest=16, track_parts=False), dirs))
+            stats = list(pool.map(measure, dirs))
     return [Folder(p, n, family_of(n), fs.bytes, fs.files, fs.newest, fs.newest_files)
             for (p, n), fs in zip(dirs, stats)]
 

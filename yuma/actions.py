@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 from yuma.audit import AuditLogger
 from yuma.cleaner import CleanPlan, clean_target, _remove_one, check_sandbox, disk_size, is_reparse_point
-from yuma.owners import dir_prefixes, open_file_index, shared_index
+from yuma.owners import clean_in_use_index, dir_prefixes, shared_index
 from yuma.platforms import IS_LINUX
 from yuma.policy import Policy
 from yuma.procs import ProcInfo, held_key
@@ -148,7 +148,7 @@ def _apply_policy(policy: Policy, roots: list[str], store: Store | None, *, dry_
                 parent_id = (pst.st_dev, pst.st_ino) if pst.st_ino else None
             except OSError:
                 parent_id = None
-            in_use = open_file_index(prefixes=dir_prefixes([parent])) if IS_LINUX else None
+            in_use = clean_in_use_index(dir_prefixes([parent]))
             item = (path, size, not st.st_mode & statmod.S_IWRITE, st.st_dev, st.st_ino, parent_id, st.st_ctime_ns)
             status, _p, sz, detail = _remove_one(
                 item, q if mode == "quarantine" else None, "policy",

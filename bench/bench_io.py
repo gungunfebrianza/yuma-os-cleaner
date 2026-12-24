@@ -3,6 +3,7 @@
     python bench/bench_io.py                 # measure, print a table and one JSON line
     python bench/bench_io.py --check         # exit 1 if the default is > --factor x the fastest option
     sudo .venv/bin/python bench/bench_io.py --cold   # drop the file cache before every run
+    python bench/bench_io.py --mac-bulk      # macOS: getattrlistbulk listing vs os.scandir + lstat
 
 Everything happens in a fresh temporary folder that is deleted at the end; YUMA_TEST_SANDBOX is set
 to it, so yuma refuses to touch anything else. --cold needs root: Linux writes 3 to
@@ -57,7 +58,10 @@ def main() -> int:
     ap.add_argument("--cold", action="store_true", help="drop the file cache before each run (root)")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--factor", type=float, default=2.0)
+    ap.add_argument("--mac-bulk", action="store_true", help="macOS: compare the getattrlistbulk walk with scandir")
     a = ap.parse_args()
+    if a.mac_bulk:
+        return mac_bulk(a)
 
     work = tempfile.mkdtemp(prefix="yuma-bench-")
     os.environ["YUMA_TEST_SANDBOX"] = work
@@ -122,6 +126,35 @@ def main() -> int:
         print("default thread count is off here:\n  " + "\n  ".join(failed))
         return 1 if a.check else 0
     return 0
+
+
+def mac_bulk(a) -> int:
+    """The same walk with YUMA_MAC_BULK on and off (each in a fresh process: the choice is made at import)."""
+    if sys.platform != "darwin":
+        print("--mac-bulk is macOS-only")
+        return 0
+    work = tempfile.mkdtemp(prefix="yuma-bench-")
+    try:
+        tree = os.path.join(work, "tree")
+        make_tree(tree, a.dirs, a.files)
+        code = ("import os,sys,time;sys.path.insert(0,sys.argv[2]);os.environ['YUMA_TEST_SANDBOX']=sys.argv[1];"
+                "from yuma.cleaner import Matcher,_walk,_WalkStats;best=9e9\n"
+                f"for _ in range({a.repeat}):\n"
+                " s=time.perf_counter();n=sum(1 for _ in _walk(sys.argv[1],Matcher([]),_WalkStats(),None,1));"
+                "best=min(best,time.perf_counter()-s)\nprint(n,best)")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        res = {}
+        for label, flag in (("scandir", "0"), ("getattrlistbulk", "1")):
+            out = subprocess.run([sys.executable, "-c", code, tree, root], capture_output=True, text=True,
+                                 timeout=600, env=dict(os.environ, YUMA_MAC_BULK=flag)).stdout.split()
+            res[label] = (int(out[0]), float(out[1]))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    for label, (n, t) in res.items():
+        print(f"{label:>16}: {n} files in {t * 1000:.0f} ms")
+    ratio = res["scandir"][1] / res["getattrlistbulk"][1]
+    print(json.dumps({"mac_bulk_speedup": round(ratio, 2), "files": res["scandir"][0]}))
+    return 1 if a.check and ratio < 1.0 else 0
 
 
 if __name__ == "__main__":

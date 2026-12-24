@@ -1,4 +1,6 @@
-"""Package-manager caches (npm, pip, uv, pnpm, yarn; Homebrew on macOS).
+"""Package-manager and developer-tool caches: npm, pip, uv, pnpm, yarn, Go, Conda, Poetry, the
+Docker build cache (Docker Desktop, OrbStack, Colima: anything the docker CLI talks to), dangling
+Podman images; Homebrew and unavailable iOS simulators on macOS.
 
 Cleared with each tool's own command, never by deleting files: the tools keep indexes and
 links into these folders that a partial delete would leave pointing at nothing. Freed space is
@@ -30,11 +32,20 @@ class DevCache:
     env: str | None = None  # environment variable that moves the cache
     note: str = ""
     report_only: bool = False  # measured and shown, never cleared by yuma (e.g. downloaded models)
+    alt_dirs: tuple[str, ...] = ()  # other usual places, the first one that exists wins
+    special: str = ""  # "docker" / "podman": sized and cleared through the tool, there is no folder to measure
 
     def cache_dir(self) -> str:
         if self.env and os.environ.get(self.env):
-            return os.environ[self.env]
-        return os.path.expanduser(os.path.expandvars(self.default_dir))
+            base = os.environ[self.env]
+            return os.path.join(base, "registry") if self.name == "cargo_registry" else (
+                os.path.join(base, "caches") if self.name == "gradle" else base)
+        first = os.path.expanduser(os.path.expandvars(self.default_dir))
+        for alt in self.alt_dirs:
+            p = os.path.expanduser(os.path.expandvars(alt))
+            if not os.path.isdir(first) and os.path.isdir(p):
+                return p
+        return first
 
 
 def _where(windows: str, mac: str, linux: str | None = None) -> str:
@@ -77,9 +88,46 @@ ML_STORES: dict[str, DevCache] = {
                        note="Ollama models: remove with `ollama rm <model>`", report_only=True),
 }
 
+CACHES.update({
+    "go": DevCache("go", "go", ["clean", "-cache"],
+                   _where(r"%LOCALAPPDATA%\go-build", "~/Library/Caches/go-build", _xdg_cache("go-build")),
+                   env="GOCACHE", note="build cache only; modules stay"),
+    "conda": DevCache("conda", "conda", ["clean", "--all", "--yes"],
+                      _where(r"%USERPROFILE%\miniconda3\pkgs", "~/miniconda3/pkgs"),
+                      env="CONDA_PKGS_DIRS", note="unused packages and tarballs; environments stay",
+                      alt_dirs=tuple(_where(fr"%USERPROFILE%\{d}\pkgs", f"~/{d}/pkgs")
+                                     for d in ("anaconda3", "miniforge3", "mambaforge", "micromamba"))),
+    "poetry": DevCache("poetry", "poetry", ["cache", "clear", "--all", "--no-interaction", "PyPI"],
+                       _where(r"%LOCALAPPDATA%\pypoetry\Cache", "~/Library/Caches/pypoetry", _xdg_cache("pypoetry")),
+                       env="POETRY_CACHE_DIR"),
+    "docker": DevCache("docker", "docker", ["builder", "prune", "--force"], "", special="docker",
+                       note="build cache only; images, containers and volumes stay"),
+    "podman": DevCache("podman", "podman", ["image", "prune", "--force"], "", special="podman",
+                       note="dangling images only"),
+})
+
 if IS_MAC:
     CACHES["brew"] = DevCache("brew", "brew", ["cleanup", "--prune=all", "-s"], "~/Library/Caches/Homebrew",
                               env="HOMEBREW_CACHE", note="old versions and downloads")
+    CACHES["simulators"] = DevCache("simulators", "xcrun", ["simctl", "delete", "unavailable"],
+                                    "~/Library/Developer/CoreSimulator/Devices",
+                                    note="only simulators whose iOS runtime is no longer installed")
+
+# Developer stores yuma measures but does not clear: no tool command empties them safely, and a
+# partial delete leaves the tool's own index pointing at files that are gone.
+DEV_STORES: dict[str, DevCache] = {
+    "gradle": DevCache("gradle", "", [], "~/.gradle/caches", env="GRADLE_USER_HOME", report_only=True,
+                       note="stop daemons (`gradle --stop`), then delete ~/.gradle/caches; Gradle downloads again"),
+    "maven": DevCache("maven", "", [], "~/.m2/repository", report_only=True,
+                      note="downloaded artifacts; delete folders you no longer build against"),
+    "cargo_registry": DevCache("cargo_registry", "", [], "~/.cargo/registry", env="CARGO_HOME", report_only=True,
+                               note="crate downloads; `cargo install cargo-cache && cargo cache -a` trims it"),
+}
+if IS_MAC:
+    DEV_STORES["xcode_archives"] = DevCache("xcode_archives", "", [], "~/Library/Developer/Xcode/Archives",
+                                            report_only=True,
+                                            note="app archives with the dSYMs that symbolicate crash reports: "
+                                                 "delete old ones in Xcode > Organizer")
 
 
 @dataclass
@@ -165,8 +213,96 @@ def _size(path: str, sizes: dict | None, max_age_s: float, now: float) -> int:
     return size
 
 
+DOCKER_TIMEOUT_S = 20
+_UNITS = {"b": 1, "kb": 1000, "mb": 1000**2, "gb": 1000**3, "tb": 1000**4, "pb": 1000**5,
+          "kib": 1024, "mib": 1024**2, "gib": 1024**3, "tib": 1024**4}
+
+
+def parse_size(text: str) -> int | None:
+    """Docker/Podman size text: "9.017GB", "446.8MB", "0B", "1.2 GB (30%)" (decimal units, as the CLI prints)."""
+    import re
+
+    m = re.match(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)", text or "")
+    if not m:
+        return None
+    unit = (m.group(2) or "b").lower()
+    mult = _UNITS.get(unit)
+    return int(float(m.group(1)) * mult) if mult else None
+
+
+def parse_docker_df(text: str) -> int | None:
+    """Build cache size from `docker system df --format '{{json .}}'` (one JSON object per line)."""
+    for line in (text or "").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and str(row.get("Type", "")).lower() == "build cache":
+            return parse_size(str(row.get("Size", "")))
+    return None
+
+
+def parse_podman_df(text: str) -> int | None:
+    """Reclaimable image bytes from `podman system df --format json` (a JSON list)."""
+    try:
+        rows = json.loads(text or "")
+    except ValueError:
+        return None
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and str(row.get("Type", "")).lower() == "images":
+            raw = row.get("RawReclaimable")
+            if isinstance(raw, int):
+                return raw
+            return parse_size(str(row.get("Reclaimable", "")))
+    return None
+
+
+def _special_size(c: DevCache, tool: str) -> int | None:
+    """Ask the container tool. None when it does not answer (daemon or VM not running)."""
+    if c.special == "docker":
+        args, parse = [tool, "system", "df", "--format", "{{json .}}"], parse_docker_df
+    else:
+        args, parse = [tool, "system", "df", "--format", "json"], parse_podman_df
+    kw = {"creationflags": _NO_WINDOW} if IS_WINDOWS else {}
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=DOCKER_TIMEOUT_S,
+                           stdin=subprocess.DEVNULL, errors="replace", **kw)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse(r.stdout) if r.returncode == 0 else None
+
+
+_SPECIAL_WHERE = {"docker": "(docker build cache, inside its VM or daemon)", "podman": "(podman images)"}
+
+
+def _measure_special(c: DevCache, sizes: dict | None, max_age_s: float, now: float) -> CacheStatus | None:
+    tool = shutil.which(c.tool)
+    if not tool:
+        return None
+    if os.path.normcase(tool) != os.path.normcase(sys.executable):
+        from yuma.paths import OutsideSandbox
+
+        try:
+            check_sandbox(tool)  # tests: never a real docker (measuring runs it, unlike a folder walk)
+        except OutsideSandbox:
+            return None
+    key = f"{c.special}:"
+    if sizes is not None:
+        hit = sizes.get(key)
+        if isinstance(hit, list) and len(hit) == 3 and 0 <= now - hit[1] <= max_age_s:
+            return CacheStatus(c, _SPECIAL_WHERE[c.special], int(hit[0]), tool)
+    size = _special_size(c, tool)
+    if size is None:
+        return None
+    if sizes is not None:
+        sizes[key] = [size, now, 0.0]
+    return CacheStatus(c, _SPECIAL_WHERE[c.special], size, tool)
+
+
 def _measure_cache(c: DevCache, sizes: dict | None = None, max_age_s: float = 0.0,
                    now: float = 0.0) -> CacheStatus | None:
+    if c.special:
+        return _measure_special(c, sizes, max_age_s, now)
     path = c.cache_dir()
     if c.report_only:
         if not os.path.isdir(path):
@@ -204,15 +340,20 @@ def survey(caches: list[DevCache], max_age_s: float = 0.0) -> list[CacheStatus]:
     return out
 
 
+def _now_size(status: CacheStatus) -> int:
+    if status.cache.special:
+        return _special_size(status.cache, status.tool_path or status.cache.tool) or 0
+    return tree_stats(status.path, deduplicate_hardlinks=True)[0] if os.path.isdir(status.path) else 0
+
+
 def clear(status: CacheStatus, *, pre_bytes: int | None = None) -> ClearResult:
     c = status.cache
     if os.path.normcase(status.tool_path or "") != os.path.normcase(sys.executable):
         check_sandbox(status.tool_path)  # tests: never a real package manager (fakes run as python)
-    check_sandbox(status.path)
+    if not c.special:
+        check_sandbox(status.path)
     # Reuse fresh `pre_bytes` when caller just walked it; otherwise measure afresh right before clearing.
-    before = pre_bytes if pre_bytes is not None else (
-        tree_stats(status.path, deduplicate_hardlinks=True)[0] if os.path.isdir(status.path) else 0
-    )
+    before = pre_bytes if pre_bytes is not None else _now_size(status)
     kw = {"creationflags": _NO_WINDOW} if IS_WINDOWS else {}
     try:
         # Stream stdout/stderr keeping only the tail line so multi-GB cache clears don't buffer MBs in RAM.
@@ -249,6 +390,6 @@ def clear(status: CacheStatus, *, pre_bytes: int | None = None) -> ClearResult:
         ok, detail = False, f"timed out after {CLEAR_TIMEOUT_S}s"
     except OSError as e:
         ok, detail = False, str(e)
-    after = tree_stats(status.path, deduplicate_hardlinks=True)[0] if os.path.isdir(status.path) else 0
-    invalidate_size(status.path)
+    after = _now_size(status)
+    invalidate_size(f"{c.special}:" if c.special else status.path)
     return ClearResult(c.name, before, after, ok, detail)

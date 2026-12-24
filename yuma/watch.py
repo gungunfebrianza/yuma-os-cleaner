@@ -306,6 +306,105 @@ def _hibernate_step(policy: Policy, store: Store, rep: TickReport, _roots, _cach
         say("yuma: low disk", f"{msg}: {hint}")
 
 
+def _purge_warn_step(policy: Policy, store: Store, rep: TickReport, _roots, _caches, *, dry_run: bool, now: float,
+                     say: Callable[[str, str], None], quarantine_base=None, **_kw) -> None:
+    """A day before a quarantine run is purged for good, say so once: last call for `yuma restore`."""
+    from yuma.quarantine import quarantine_health
+
+    if policy.purge_warn_hours <= 0:
+        return
+    for r in quarantine_health(policy.keep_days, quarantine_base, now=now)["runs"]:
+        hours_left = r["days_left"] * 24
+        if not (0 < hours_left <= policy.purge_warn_hours) or r["bytes"] < 10 * 1024**2:
+            continue
+        if store.recently("purge-warn", r["run"], max(2 * policy.purge_warn_hours, 24) * 3600, now):
+            continue
+        when = f"{hours_left:.0f} h" if hours_left >= 1 else "under an hour"
+        msg = (f"quarantine run {r['run']} ({r['bytes'] / 1024**3:.1f} GB, {r['files']} files) is purged in {when}; "
+               f"keep it with `yuma restore {r['run']}`")
+        rep.extras.append(msg)
+        if not dry_run:
+            store.add_event("purge-warn", msg, key=r["run"], ts=now, data={"bytes": r["bytes"], "run": r["run"]})
+            say("yuma: quarantine purge soon", msg)
+
+
+def _budget_step(policy: Policy, store: Store, rep: TickReport, _roots, _caches, *, dry_run: bool, now: float,
+                 say: Callable[[str, str], None], **_kw) -> None:
+    """Folders with a space budget (`yuma budget add`): alert when one is over, naming what grew."""
+    from yuma import budgets
+
+    items = budgets.load()
+    if not items:
+        return
+    for c in budgets.check(items, now=now, record=not dry_run):
+        if not c.over:
+            continue
+        rep.alerts.append(Alert(f"budget:{c.budget.path}", "budget", c.message(), severity="warn"))
+        if dry_run or store.recently("alert", f"budget:{c.budget.path}", policy.alert_cooldown_hours * 3600, now):
+            continue
+        store.add_event("alert", c.message(), key=f"budget:{c.budget.path}", ts=now,
+                        data={"kind": "budget", "bytes": c.bytes, "limit": c.budget.limit})
+        say("yuma: over budget", c.message())
+
+
+def battery_saver_reason() -> str | None:
+    """Why this tick should stay light: on battery, or macOS Low Power Mode. None when on power."""
+    try:
+        import psutil
+
+        b = psutil.sensors_battery()
+    except (AttributeError, NotImplementedError, OSError, RuntimeError):
+        b = None
+    if b is not None and b.power_plugged is False:
+        return f"on battery ({b.percent:.0f}%)"
+    if sys.platform == "darwin":
+        out = _run_quiet(["pmset", "-g"])
+        if out and re.search(r"\blowpowermode\s+1\b", out):
+            return "Low Power Mode"
+    return None
+
+
+def adaptive_due(policy: Policy, store: Store, now: float, roots: list[str]) -> tuple[bool, str]:
+    """For scheduled ticks: (run now?, why not). After quiet ticks the gap doubles, up to
+    adaptive_max_factor x the interval; anything happening, or a low disk, runs at once."""
+    if not policy.adaptive_ticks:
+        return True, ""
+    try:
+        due = float(store.meta_get("watch_next_due") or 0)
+    except ValueError:
+        due = 0.0
+    if now >= due:
+        return True, ""
+    import shutil
+
+    try:
+        if roots and shutil.disk_usage(roots[0]).free < policy.low_disk_gb * 1024**3:
+            return True, ""
+    except OSError:
+        return True, ""
+    return False, time.strftime("%H:%M", time.localtime(due))
+
+
+def plan_next_tick(policy: Policy, store: Store, rep: TickReport, now: float) -> float:
+    """Remember when the next scheduled tick should really run. Returns the gap in seconds."""
+    base = policy.interval_minutes * 60.0
+    busy = bool(rep.alerts or rep.orphans or rep.reaped or (rep.actions and rep.actions.acted)
+                or rep.trigger in ("emergency", "manual"))
+    if not busy:
+        prev = store.snapshots(since=now - 3 * base - 60)
+        if len(prev) >= 2:
+            a, b = prev[0], prev[-1]
+            busy = abs(b.total_entries - a.total_entries) > 20 or abs(b.free_bytes - a.free_bytes) > 1024**3
+    try:
+        last_gap = float(store.meta_get("watch_gap") or base)
+    except ValueError:
+        last_gap = base
+    gap = base if busy or not policy.adaptive_ticks else min(base * policy.adaptive_max_factor, max(base, last_gap * 2))
+    store.meta_set("watch_gap", str(gap))
+    store.meta_set("watch_next_due", str(now + gap - min(60.0, base / 4)))  # slack for the scheduler's jitter
+    return gap
+
+
 def _reclaimable(policy: Policy, snap: Snapshot) -> int:
     """Upper bound of what quarantine/delete rules could free, from snapshot bytes.
     Excludes claude:* session families (handled separately by scratch_mode)."""
@@ -502,10 +601,12 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
          startup_fn: Callable[[Store], list] | None = None,
          caches: list[DevCache] | None = None,
          hiber_fn: Callable[[], HiberStatus] | None = None,
-         sample_mem: bool = False) -> TickReport:
+         sample_mem: bool = False, light: str | None = None) -> TickReport:
     """startup_fn(store) returns the current startup items; None skips startup checks (the default).
     caches: package-manager caches to watch; None skips them (the default).
-    hiber_fn() returns the hibernation status; None skips the hiberfil.sys suggestion (the default)."""
+    hiber_fn() returns the hibernation status; None skips the hiberfil.sys suggestion (the default).
+    light: a reason (e.g. "on battery (40%)") to keep this tick cheap: quick snapshot, no full-tick
+    extras, unless forced. Alerts, the low-disk emergency and policy cleans still run."""
     now = now if now is not None else time.time()
     roots = roots if roots is not None else temp_roots()
     paused = is_paused()
@@ -513,11 +614,16 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
     # 1. snapshot: full when the last full one is old enough
     last_full = store.last_snapshot(full_only=True)
     full = force or last_full is None or now - last_full.ts >= policy.full_every_minutes * 60
+    deferred = bool(light and full and not force and last_full is not None)
+    if deferred:
+        full = False
     # detect() reads the last 6 h and a 20-snapshot baseline: load exactly that, not a week
     prev = store.snapshots(since=now - 6 * 3600 - 600, last_n=BASELINE_SNAPSHOTS)
     snap = take_snapshot(roots, full=full, now=now)
     store.add_snapshot(snap)
     rep = TickReport(snapshot=snap)
+    if deferred:
+        rep.skipped.append(f"{light}: full snapshot and extras deferred")
 
     queued_toasts: list[tuple[str, str]] = []
 
@@ -703,7 +809,8 @@ def _tick(policy: Policy, store: Store, *, roots: list[str] | None = None, now: 
         from yuma.inventory import ProcessSnapshot
 
         psnap = ProcessSnapshot(ts=now, procs=procs)
-        for step in (_stale_step, _scratch_step, _builds_step, _caches_step, _hibernate_step):
+        for step in (_stale_step, _scratch_step, _builds_step, _caches_step, _hibernate_step, _purge_warn_step,
+                     _budget_step):
             try:
                 got = step(policy, store, rep, roots, caches, act_ok=may_act, emergency=emergency, user_idle=idle,
                            dry_run=dry_run, now=now, audit=audit, quarantine_base=quarantine_base, say=say, spent=spent,

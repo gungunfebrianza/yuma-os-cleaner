@@ -1,7 +1,7 @@
 [project]
 name = "yuma"
 version = "0.1.0"
-description = "Safe temp file cleaner and performance optimizer for Windows and macOS"
+description = "Safe temp file cleaner and performance optimizer for Windows, macOS and Linux"
 requires-python = ">=3.11"
 dependencies = [
     "typer>=0.12",

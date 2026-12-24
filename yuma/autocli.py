@@ -7,11 +7,11 @@ from datetime import datetime
 from pathlib import Path
 
 import typer
-from rich.console import Console
-from rich.markup import escape
-from rich.table import Table
+from yuma.out import LazyConsole as Console
+from yuma.out import escape
+from yuma.out import Table
 
-from yuma import out
+from yuma import complete, out
 from yuma.admin import is_admin
 from yuma.paths import temp_roots
 from yuma.platforms import IS_MAC, IS_WINDOWS, open_in_default_app
@@ -150,6 +150,9 @@ def register(app: typer.Typer, console: Console) -> None:
             for name in (TASK_WATCH, TASK_LOGON):
                 ok, msg = _schtasks(["/Delete", "/TN", name, "/F"])
                 console.print(f"{name}: {'removed' if ok else msg}")
+            from yuma.notify import unregister_url_handler
+
+            unregister_url_handler()
             return
         if install:
             mins = interval or pol.interval_minutes
@@ -159,6 +162,10 @@ def register(app: typer.Typer, console: Console) -> None:
             for name, sched, tr in jobs:
                 ok, msg = _schtasks(["/Create", "/TN", name, *sched, "/TR", tr, "/F"])
                 console.print(f"{name}: {'registered' if ok else 'FAILED: ' + msg}")
+            from yuma.notify import register_url_handler
+
+            ok, msg = register_url_handler(_pythonw())
+            console.print(f"Restore button on notifications: {msg if ok else 'not set up (' + msg + ')'}")
             console.print("Stop everything with `yuma pause`, remove with `yuma watch --uninstall`.")
             return
 
@@ -191,14 +198,27 @@ def register(app: typer.Typer, console: Console) -> None:
                     from yuma.hibernate import status as hibernate_status
                     from yuma.notify import toast
                     from yuma.startup_ops import scan_with_history
-                    from yuma.watch import tick
-                    rep = tick(pol, store, dry_run=dry_run, force=now, logon=logon,
+                    from yuma.watch import adaptive_due, battery_saver_reason, plan_next_tick, tick
+                    t_now = time.time()
+                    if once and not now and not logon and not dry_run:  # only the scheduled ticks wait
+                        ok, nxt = adaptive_due(pol, store, t_now, temp_roots())
+                        if not ok:
+                            console.print(f"[dim]{datetime.now():%H:%M:%S} quiet lately: next full tick at {nxt} "
+                                          f"(adaptive_ticks; `yuma watch --once --now` runs one anyway)[/dim]")
+                            return
+                    light = battery_saver_reason() if (pol.battery_saver and not now) else None
+                    rep = tick(pol, store, dry_run=dry_run, force=now, logon=logon, light=light,
                                notify=toast if notify else None,
                                startup_fn=(lambda st: scan_with_history(st, track=not dry_run,
                                                                         unused_days=pol.startup_unused_days))
                                if IS_WINDOWS else None,
                                caches=list(CACHES.values()), hiber_fn=hibernate_status if IS_WINDOWS else None,
                                sample_mem=True)
+                    if not dry_run:
+                        plan_next_tick(pol, store, rep, t_now)
+                        from yuma import fsevents
+
+                        fsevents.bookmark(store, t_now)  # `yuma recent` replays FSEvents from these (macOS)
                     console.print(f"[dim]{datetime.now():%H:%M:%S}[/dim] {rep.snapshot.total_entries:,} entries, "
                                   f"{'full' if rep.snapshot.full else 'quick'}, trigger={rep.trigger}, "
                                   f"{len(rep.alerts)} alert(s), {len(rep.orphans)} orphan group(s), "
@@ -290,7 +310,8 @@ def register(app: typer.Typer, console: Console) -> None:
 
     @app.command()
     def why(
-        family: str = typer.Argument(..., help="Family or a real entry name, e.g. webscout-crv-tab-profile-65036"),
+        family: str = typer.Argument(..., help="Family or a real entry name, e.g. webscout-crv-tab-profile-65036",
+                                     autocompletion=complete.families),
         prompt: bool = typer.Option(False, "--prompt", help="Print a ready-to-paste fix prompt for the owning repo"),
     ):
         """Attribute a family: when it started, how fast it grows, which processes hold it."""
@@ -380,6 +401,32 @@ def register(app: typer.Typer, console: Console) -> None:
         out.done(f"reap: killed {killed_total} process(es) across {len(orphans)} group(s)",
                  dry_run=False, killed=killed_total, orphans=rows)
 
+    @app.command("url", hidden=True)
+    def url_cmd(url: str = typer.Argument(..., help="yuma://restore/<run>")):
+        """Opened by a notification's Restore button: puts that quarantine run back (never overwrites)."""
+        from yuma.notify import parse_url, toast
+        from yuma.quarantine import restore_detailed
+
+        parsed = parse_url(url)
+        if parsed is None:
+            out.fail(f"not a yuma link this version handles: {url!r}")
+        _verb, run = parsed
+        try:
+            restored, problems, nbytes = restore_detailed(run)
+        except (FileNotFoundError, ValueError) as e:
+            toast("yuma: restore failed", str(e))
+            out.fail(str(e))
+        try:
+            with Store() as store:
+                store.add_event("restore", f"restored {restored} file(s) ({_hb(nbytes)}) from {run} (notification)",
+                                key=run, data={"files": restored, "bytes": nbytes, "problems": len(problems)})
+        except Exception:  # noqa: BLE001  history only
+            pass
+        msg = f"restored {restored} file(s), {_hb(nbytes)}" + (f"; {len(problems)} skipped" if problems else "")
+        toast("yuma: restored", f"{run}: {msg}")
+        console.print(msg)
+        out.done(f"url: {msg}", run=run, restored=restored, bytes=nbytes, problems=problems[:20])
+
     @app.command("run")
     def run_cmd(
         cmd: list[str] = typer.Argument(..., help="Command to run, after --"),
@@ -387,8 +434,42 @@ def register(app: typer.Typer, console: Console) -> None:
         quota_gb: float = typer.Option(2.0, "--quota-gb", help="Evict oldest files above this size"),
         base: Path = typer.Option(None, "--base", help="Folder for the private TEMP, e.g. on another drive "
                                                        "(default %LOCALAPPDATA%\\yuma\\sandbox)"),
+        ensure_free: str = typer.Option(None, "--ensure-free",
+                                        help="First make sure the drive of the current folder has this much free "
+                                             "(e.g. 20G): if not, `yuma rescue` frees the difference (deleting, "
+                                             "the same safety checks), then the command runs"),
+        strict: bool = typer.Option(False, "--strict", help="With --ensure-free: do not run the command when the "
+                                                            "space could not be freed (exit code 3)"),
+        private_temp: bool = typer.Option(True, "--private-temp/--no-private-temp",
+                                          help="Give the command its own size-capped TEMP (default) or the normal one"),
     ):
-        """Run a command with a private, size-capped TEMP that is deleted on exit (leak prevention)."""
+        """Run a command with a private, size-capped TEMP that is deleted on exit (leak prevention).
+
+        `yuma run --ensure-free 20G -- cargo build` frees space first when the drive is short of it."""
+        if ensure_free:
+            from yuma.budgets import parse_bytes
+            from yuma.diskcli import ensure_free as free_up
+            from yuma.platforms import volume_label, volume_of
+
+            try:
+                need = parse_bytes(ensure_free)
+            except ValueError as e:
+                out.fail(str(e))
+            vol = volume_of(os.getcwd())
+            have = free_up(vol, need, console)
+            if have < need:
+                msg = (f"{volume_label(vol)}: {_hb(have)} free after rescue, still under {_hb(need)}; "
+                       f"`yuma status` shows what else holds the space")
+                if strict:
+                    console.print(f"[red]{msg}. Not running the command (--strict).[/red]")
+                    raise typer.Exit(3)
+                console.print(f"[yellow]{msg}. Running the command anyway.[/yellow]")
+        if not private_temp:
+            try:
+                code = subprocess.call(cmd)
+            except OSError as e:
+                out.fail(f"cannot run {cmd[0]}: {e}")
+            raise typer.Exit(code)
         from yuma.sandbox import run_sandboxed
 
         code = run_sandboxed(cmd, app_name, int(quota_gb * 1024**3), base=base)

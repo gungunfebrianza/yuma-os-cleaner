@@ -9,6 +9,7 @@ import queue
 import re
 import shutil
 import stat as statmod
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,8 +18,8 @@ from typing import Callable
 
 from yuma._win32 import compressed_file_size
 from yuma.audit import AuditLogger
-from yuma.owners import dir_prefixes, open_file_index
-from yuma.platforms import IS_LINUX, io_threads
+from yuma.owners import FAILED_SCAN, clean_in_use_index, dir_prefixes
+from yuma.platforms import io_threads
 from yuma.paths import check_sandbox, expand_path
 from yuma.quarantine import Quarantine
 from yuma.targets import Target
@@ -317,6 +318,29 @@ def _scan_dir(current: str, rel_prefix: str, matcher: Matcher, ws: _WalkStats, d
     links = excluded = 0
     has_rules = matcher.active
     uid = ws.owner_uid
+    if _BULK:
+        try:
+            listing = _bulk_entries(current)
+        except OSError:
+            return files, subdirs
+        for name, path, st in listing:
+            rel = rel_prefix + "\\" + name if rel_prefix else name
+            if has_rules and matcher.match(rel, name):
+                excluded += 1
+                continue
+            if is_reparse_point(st):
+                links += 1
+                continue
+            if uid is not None and st.st_uid != uid:
+                excluded += 1
+                continue
+            if statmod.S_ISDIR(st.st_mode):
+                subdirs.append((path, rel, st.st_mtime, _dir_id(st)))
+            elif statmod.S_ISREG(st.st_mode):
+                files.append((path, rel, st, dir_id))
+        if links or excluded:
+            ws.add(links, excluded)
+        return files, subdirs
     try:
         it = os.scandir(current)
     except OSError:
@@ -345,6 +369,22 @@ def _scan_dir(current: str, rel_prefix: str, matcher: Matcher, ws: _WalkStats, d
     if links or excluded:
         ws.add(links, excluded)
     return files, subdirs
+
+
+def _bulk_on() -> bool:
+    from yuma import macwalk
+
+    return macwalk.available()
+
+
+def _bulk_entries(path: str):
+    from yuma import macwalk
+
+    return macwalk.entries(path)
+
+
+# macOS: list folders with getattrlistbulk (one call for many entries, see macwalk.py)
+_BULK = sys.platform == "darwin" and _bulk_on()
 
 
 def _walk(root: str, matcher: Matcher, ws: _WalkStats, dirs_out: list | None, threads: int = 1):
@@ -580,6 +620,8 @@ def _note_locked(result: CleanResult, path: str, size: int, reason: str) -> None
 def _in_use_reason(in_use: dict | None, st: os.stat_result) -> str | None:
     if not in_use:
         return None
+    if FAILED_SCAN in in_use:
+        return "could not check whether a process has it open"
     owners = in_use.get((st.st_dev, st.st_ino))
     if not owners:
         return None
@@ -766,9 +808,8 @@ def clean_target(
     workers = io_threads(workers)  # parallel deletes pay off on Windows only (see platforms.io_threads)
     pool = ThreadPoolExecutor(max_workers=workers) if (not dry_run and workers > 1) else None
     chunk: list = []
-    # Linux lets a program's open file be deleted under it; yuma treats it as in use instead.
-    in_use = (open_file_index(prefixes=dir_prefixes(_scan_prefixes(target)))
-              if (not dry_run and IS_LINUX) else None)
+    # Linux and macOS let a program's open file be deleted under it; yuma treats it as in use instead.
+    in_use = clean_in_use_index(dir_prefixes(_scan_prefixes(target))) if not dry_run else None
 
     def flush():
         if not chunk:

@@ -102,6 +102,19 @@ MAC_TARGETS: dict[str, Target] = {
         description="Xcode DerivedData (build output, rebuilt on the next build)",
         default_enabled=False,
     ),
+    "xcode_device_support": Target(
+        name="xcode_device_support",
+        paths=["~/Library/Developer/Xcode/iOS DeviceSupport", "~/Library/Developer/Xcode/watchOS DeviceSupport",
+               "~/Library/Developer/Xcode/tvOS DeviceSupport", "~/Library/Developer/Xcode/visionOS DeviceSupport"],
+        description="Debug symbols copied from each device and OS version (copied again when that device reconnects)",
+        default_enabled=False,
+    ),
+    "simulator_caches": Target(
+        name="simulator_caches",
+        paths=["~/Library/Developer/CoreSimulator/Caches"],
+        description="iOS simulator caches (dyld caches rebuilt when a simulator boots)",
+        default_enabled=False,
+    ),
     "logs": Target(
         name="logs",
         paths=["~/Library/Logs"],

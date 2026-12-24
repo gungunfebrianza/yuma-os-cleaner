@@ -41,4 +41,12 @@ def _sandbox(tmp_path_factory, monkeypatch):
                               (targets.LINUX_TARGETS, "Linux")):
         monkeypatch.setitem(registry, "temp", dataclasses.replace(registry["temp"],
                                                                   paths=SYSTEM_TEMP_FREE["temp"][os_name]))
+    # Report-only stores (downloaded models, Gradle, Cargo...) are measured by `caches` and `status`:
+    # point them into the sandbox too, or a test walks the real 25 GB Hugging Face folder.
+    from yuma import devcache
+
+    for stores in (devcache.ML_STORES, devcache.DEV_STORES):
+        for name, c in list(stores.items()):
+            monkeypatch.setitem(stores, name, dataclasses.replace(c, default_dir=str(work / "stores" / name),
+                                                                  env=None, alt_dirs=()))
     yield

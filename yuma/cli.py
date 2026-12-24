@@ -6,11 +6,11 @@ import time
 from datetime import datetime
 
 import typer
-from rich.console import Console
-from rich.table import Table
+from yuma.out import LazyConsole as Console
+from yuma.out import Table
 
 from yuma.admin import is_admin
-from yuma import autocli, devcache, diskcli, out, startup_cli
+from yuma import autocli, complete, devcache, diskcli, morecli, out, startup_cli
 from yuma.audit import AuditLogger
 from yuma.cleaner import CleanPlan, clean_target
 from yuma.paths import app_dir
@@ -31,12 +31,22 @@ def __getattr__(name: str):
         return mod
     raise AttributeError(f"module 'yuma.cli' has no attribute {name!r}")
 
-app = typer.Typer(help="yuma - safe temp cleaner and performance optimizer for Windows, macOS and Linux")
+app = typer.Typer(help="yuma - safe temp cleaner and performance optimizer for Windows, macOS and Linux. "
+                       "Run it with no command for free space, its trend and what to do next.")
 console = Console()
 out.register(console, startup_cli.console)
-app.callback()(out.begin)
+
+
+@app.callback(invoke_without_command=True)
+def _root(ctx: typer.Context) -> None:
+    out.begin()
+    if ctx.invoked_subcommand is None:
+        morecli.run_home(console)
+
+
 autocli.register(app, console)
 diskcli.register(app, console)
+morecli.register(app, console)
 app.add_typer(startup_cli.app, name="startup", hidden=not platforms.IS_WINDOWS)
 
 
@@ -78,15 +88,37 @@ EXCLUDE_OPT = typer.Option(
 )
 
 
+def _last_run(name: str) -> dict | None:
+    try:
+        with Store() as st:
+            return st.last_run(name)
+    except Exception:  # noqa: BLE001  an ETA is a nicety
+        return None
+
+
+def eta_text(scanned: int, elapsed: float, last: dict | None) -> str:
+    """"~40s left (last run: 251,204 files)" from the previous run of the same target; "" without one."""
+    if not last or not last.get("scanned") or scanned <= 0 or elapsed <= 0:
+        return ""
+    total = int(last["scanned"])
+    if scanned >= total:
+        return f" · past last run's {total:,} files"
+    left = (total - scanned) / (scanned / elapsed)
+    return f" · ~{left:.0f}s left" if left < 120 else f" · ~{left / 60:.0f} min left"
+
+
 def _run_target(target, label: str, **kwargs):
-    """clean_target under a spinner showing live file count, bytes and throughput."""
+    """clean_target under a spinner showing live file count, bytes, throughput, and an ETA from the last run."""
     t0 = time.perf_counter()
-    with console.status(f"{label} {target.name}...") as status:
+    last = _last_run(target.name)
+    hint = f" (last run walked {last['scanned']:,} files in {last['duration_s']:.0f}s)" if last else ""
+    with console.status(f"{label} {target.name}...{hint}") as status:
         def progress(r):
             dt = max(time.perf_counter() - t0, 0.001)
             rate = r.scanned / dt
             status.update(
                 f"{label} {target.name}: {r.scanned:,} files · {_human_size(r.bytes_freed)} · {rate:,.0f}/s"
+                + eta_text(r.scanned, dt, last)
             )
         return clean_target(target, progress=progress, **kwargs)
 
@@ -156,7 +188,8 @@ def _filter_admin(targets, allow_admin: bool):
 
 @app.command()
 def scan(
-    target: str = typer.Option("all", "--target", help="Comma-separated target names, or 'all'"),
+    target: str = typer.Option("all", "--target", help="Comma-separated target names, or 'all'",
+                               autocompletion=complete.targets),
     min_age_days: int = typer.Option(7, "--min-age-days", help="Only count files older than this"),
     exclude: list[str] = EXCLUDE_OPT,
     top: int = typer.Option(10, "--top", help="Show the N biggest subfolders per target (0 = off)"),
@@ -246,7 +279,8 @@ def scan(
 
 @app.command()
 def clean(
-    target: str = typer.Option("all", "--target", help="Comma-separated target names, or 'all'"),
+    target: str = typer.Option("all", "--target", help="Comma-separated target names, or 'all'",
+                               autocompletion=complete.targets),
     min_age_days: int = typer.Option(7, "--min-age-days", help="Only delete files older than this"),
     execute: bool = typer.Option(False, "--execute", help="Actually delete files (default is dry-run)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
@@ -350,8 +384,10 @@ def clean(
     clean_lock = state_lock("clean") if not dry_run else None
     if clean_lock is not None:
         clean_lock.acquire_wait(timeout_s=10.0)
+    from yuma.owners import shared_index
+
     try:
-        with Store() as store:
+        with Store() as store, shared_index([r for p in plans.values() for r in p.roots]):
             for t in usable:
                 result = _run_target(
                     t, "Cleaning", min_age_days=min_age_days, dry_run=dry_run, audit_logger=audit_logger,
@@ -409,18 +445,15 @@ def clean(
             console.print(f"[red]{err}[/red]")
     label = "Total quarantined" if q else "Total freed"
     console.print(f"[bold]{label}:[/bold] {_human_size(total_bytes)}")
-    if free_before is not None and free_after is not None and drive is not None:
-        delta = free_after - free_before
-        sign = "+" if delta >= 0 else "-"
-        console.print(
-            f"[dim]{platforms.volume_label(drive)} free: {_human_size(free_before)} -> "
-            f"{_human_size(free_after)} ({sign}{_human_size(abs(delta))})[/dim]"
-        )
-    if q:
-        console.print(
-            f"Undo with: yuma restore {q.run_id}  (space is freed when the run is purged, "
-            f"after {keep_days} days or via 'yuma purge')"
-        )
+    if not dry_run:
+        from yuma.receipt import print_receipt
+
+        locked_files = sum(r.skipped_locked for r in results)
+        print_receipt(console, volume=drive, free_before=free_before, free_after=free_after,
+                      parts={r.target: r.bytes_freed for r in results}, quarantined=q is not None,
+                      stayed=[f"{locked_files:,} file(s) in use or changed ({_human_size(sum(r.locked_bytes for r in results))})"]
+                      if locked_files else None,
+                      undo=f"yuma restore {q.run_id}" if q else None, keep_days=keep_days)
     if dry_run:
         console.print(
             "[dim]Dry-run only. Re-run with `--execute --quarantine` (undo-able) or `--execute` to delete.[/dim]"
@@ -496,9 +529,12 @@ def scratch_cmd(
     min_age_days: int = typer.Option(3, "--min-age-days", help="Only sessions with nothing written for this long"),
     min_idle_hours: float = typer.Option(None, "--min-idle-hours",
                                          help="Idle window in hours instead of days (e.g. 1 on a full disk)"),
-    project: list[str] = typer.Option(None, "--project", help="Only this project: name (amso) or glob; repeatable"),
-    session: list[str] = typer.Option(None, "--session", help="Only sessions whose id starts with this; repeatable"),
-    exclude_session: list[str] = typer.Option(None, "--exclude-session", help="Keep sessions starting with this"),
+    project: list[str] = typer.Option(None, "--project", help="Only this project: name (amso) or glob; repeatable",
+                                      autocompletion=complete.projects),
+    session: list[str] = typer.Option(None, "--session", help="Only sessions whose id starts with this; repeatable",
+                                      autocompletion=complete.sessions),
+    exclude_session: list[str] = typer.Option(None, "--exclude-session", help="Keep sessions starting with this",
+                                              autocompletion=complete.sessions),
     top: int = typer.Option(25, "--top", help="Sessions listed, biggest first (0 = all)"),
     execute: bool = typer.Option(False, "--execute", help="Actually remove sessions (default is dry-run)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
@@ -581,6 +617,10 @@ def scratch_cmd(
         q = Quarantine()
     # The age filter applies per file as well, so a session revived since the scan keeps its new files.
     age_days = min_idle_hours / 24 if min_idle_hours is not None else min_age_days
+    from yuma.receipt import free_of, print_receipt
+
+    vol = platforms.volume_of(root)
+    free_before = free_of(vol)
     result = _run_target(scratch.target_for(idle), "Cleaning", min_age_days=age_days, dry_run=False,
                          audit_logger=AuditLogger(), quarantine=q, workers=workers)
     removed = scratch.remove_emptied(idle)
@@ -590,9 +630,11 @@ def scratch_cmd(
     for err in result.errors[:5]:
         console.print(f"[red]{err}[/red]")
     console.print(f"[bold]{'Total quarantined' if q else 'Total freed'}:[/bold] {_human_size(result.bytes_freed)}")
-    if q:
-        console.print(f"Undo with: yuma restore {q.run_id}  (space is freed when the run is purged, "
-                      f"after {keep_days} days or via 'yuma purge')")
+    print_receipt(console, volume=vol, free_before=free_before, free_after=free_of(vol),
+                  parts={"scratch": result.bytes_freed}, quarantined=q is not None,
+                  stayed=([f"{len(live)} session(s) in use"] if live else [])
+                  + ([f"{result.skipped_locked:,} file(s) open or changed"] if result.skipped_locked else []),
+                  undo=f"yuma restore {q.run_id}" if q else None, keep_days=keep_days)
     out.done(f"scratch: removed {removed} of {len(idle)} session(s), {'quarantined' if q else 'freed'} "
              f"{_human_size(result.bytes_freed)}" + (f", {result.skipped_locked} locked" if result.skipped_locked else ""),
              freed=result.bytes_freed, removed=removed, locked=result.skipped_locked,
@@ -601,11 +643,13 @@ def scratch_cmd(
 
 @app.command("caches")
 def caches_cmd(
-    only: str = typer.Option(None, "--only", help=f"Comma-separated: {', '.join(devcache.CACHES)} (default all)"),
+    only: str = typer.Option(None, "--only", help=f"Comma-separated: {', '.join(devcache.CACHES)} (default all)",
+                             autocompletion=complete.caches),
     execute: bool = typer.Option(False, "--execute", help="Actually clear (default only shows sizes)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ):
-    """Package-manager caches (npm, pip, uv, pnpm, yarn), cleared by each tool's own command."""
+    """Package-manager and dev-tool caches (npm, pip, uv, pnpm, yarn, go, conda, poetry, docker build cache...),
+    cleared by each tool's own command."""
     if execute:
         out.require_yes(yes, "clear package caches")
     try:
@@ -614,7 +658,7 @@ def caches_cmd(
         out.fail(str(e))
     with console.status("Measuring caches..."):
         found = devcache.survey(chosen)
-        stores = devcache.survey(list(devcache.ML_STORES.values())) if not only else []
+        stores = devcache.survey(list(devcache.ML_STORES.values()) + list(devcache.DEV_STORES.values())) if not only else []
     if not found and not stores:
         console.print("No package-manager caches found.")
         out.done("caches: none found", caches=[])
@@ -652,6 +696,10 @@ def caches_cmd(
         console.print("Aborted.")
         raise typer.Exit(0)
 
+    from yuma.receipt import free_of, print_receipt
+
+    vol = platforms.volume_of(todo[0].path)
+    free_before = free_of(vol)
     with AuditLogger() as audit:
         res_table = Table(title="yuma caches")
         res_table.add_column("Cache")
@@ -660,16 +708,20 @@ def caches_cmd(
         res_table.add_column("Freed", justify="right")
         res_table.add_column("Result", overflow="fold")
         freed = 0
+        per_cache: dict[str, int] = {}
         for s in todo:
             with console.status(f"Clearing {s.cache.name} ({s.cache.tool} {' '.join(s.cache.clear_args)})..."):
                 r = devcache.clear(s, pre_bytes=s.bytes)
             freed += r.freed
+            per_cache[r.name] = r.freed
             if r.freed:
                 audit.log_delete(f"cache_{r.name}", s.path, r.freed)
             res_table.add_row(r.name, _human_size(r.bytes_before), _human_size(r.bytes_after), _human_size(r.freed),
                               r.detail if r.ok else f"[red]{r.detail}[/red]")
     console.print(res_table)
     console.print(f"[bold]Total freed:[/bold] {_human_size(freed)}")
+    print_receipt(console, volume=vol, free_before=free_before, free_after=free_of(vol),
+                  parts=per_cache)
     out.done(f"caches: freed {_human_size(freed)}", freed=freed, caches=listing)
     try:
         with Store() as store:
@@ -765,7 +817,7 @@ def hibernate_cmd(
 
 @app.command("restore")
 def restore_cmd(
-    run: str = typer.Argument(None, help="Quarantine run id. Omit to list runs."),
+    run: str = typer.Argument(None, help="Quarantine run id. Omit to list runs.", autocompletion=complete.quarantine_runs),
     match: str = typer.Option(None, "--match", help="Only restore files matching this glob (e.g. '*.log')"),
     list_files: bool = typer.Option(False, "--list", help="List files inside this run without restoring"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview what would be restored without moving files"),

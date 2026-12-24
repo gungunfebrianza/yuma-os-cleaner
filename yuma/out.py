@@ -16,7 +16,6 @@ import sys
 import weakref
 
 import typer
-from rich.console import Console
 
 MODES = ("human", "brief", "json")
 WIDE = 200
@@ -26,14 +25,95 @@ EXIT_NEEDS_YES = 2
 SUPPORTED = {"scan", "clean", "scratch", "caches", "hibernate", "stats", "purge", "forecast", "status",
              "rescue", "stale", "builds", "recent", "relocate", "pagefile", "restore", "mem", "events",
              "digest", "why", "reap", "health", "locked", "doctor", "snapshot", "policy", "sweep",
-             "pause", "resume", "history", "undo", "optimize", "report"}
+             "pause", "resume", "history", "undo", "optimize", "report", "home", "space", "trash", "downloads",
+             "projects", "budget", "diff", "dupes", "hooks"}
+
+class _NullStatus:
+    """What console.status() gives while the console is quiet: a spinner nobody sees."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def update(self, *_a, **_k) -> None:
+        pass
+
+
+class LazyConsole:
+    """A rich Console made on first real use. --brief and --json runs (the console is quiet) and
+    shell completion never import rich: about a fifth of yuma's start-up time. Attributes set
+    before then (quiet, width, no_color) are applied when it is made."""
+
+    def __init__(self, **kwargs) -> None:
+        object.__setattr__(self, "_real", None)
+        object.__setattr__(self, "_pending", dict(kwargs))
+
+    def _get(self):
+        real = object.__getattribute__(self, "_real")
+        if real is None:
+            from rich.console import Console
+
+            pending = object.__getattribute__(self, "_pending")
+            real = Console()
+            for k, v in pending.items():
+                setattr(real, k, v)
+            object.__setattr__(self, "_real", real)
+        return real
+
+    def _quiet_unmade(self) -> bool:
+        return object.__getattribute__(self, "_real") is None and object.__getattribute__(self, "_pending").get("quiet")
+
+    def __getattr__(self, name: str):
+        pending = object.__getattribute__(self, "_pending")
+        if object.__getattribute__(self, "_real") is None:
+            if name in pending:
+                return pending[name]
+            if name == "quiet":
+                return False
+        return getattr(self._get(), name)
+
+    def __setattr__(self, name: str, value) -> None:
+        real = object.__getattribute__(self, "_real")
+        if real is None:
+            object.__getattribute__(self, "_pending")[name] = value
+        else:
+            setattr(real, name, value)
+
+    def print(self, *args, **kwargs) -> None:
+        if not self._quiet_unmade():
+            self._get().print(*args, **kwargs)
+
+    def rule(self, *args, **kwargs) -> None:
+        if not self._quiet_unmade():
+            self._get().rule(*args, **kwargs)
+
+    def status(self, *args, **kwargs):
+        if self._quiet_unmade():
+            return _NullStatus()
+        return self._get().status(*args, **kwargs)
+
+
+def Table(*args, **kwargs):  # noqa: N802 - stands in for rich.table.Table
+    """rich.table.Table, imported when a table is first made (machine-mode runs never make one)."""
+    from rich.table import Table as _Table
+
+    return _Table(*args, **kwargs)
+
+
+def escape(text: str) -> str:
+    from rich.markup import escape as _escape
+
+    return _escape(text)
+
 
 _mode = "human"
 _base = "human"  # what setup() chose; begin() goes back to it at the start of every command
-_consoles: "weakref.WeakSet[Console]" = weakref.WeakSet()
+_consoles: "weakref.WeakSet" = weakref.WeakSet()
 
 
-def register(*consoles: Console) -> None:
+def register(*consoles) -> None:
     for c in consoles:
         _consoles.add(c)
 
@@ -64,7 +144,7 @@ def set_mode(m: str) -> None:
         c.quiet = m != "human"
 
 
-def setup(argv: list[str], consoles: list[Console]) -> list[str]:
+def setup(argv: list[str], consoles: list) -> list[str]:
     """Pick the mode, size the consoles, and return argv without the global flags."""
     global _base
     register(*consoles)
@@ -74,7 +154,7 @@ def setup(argv: list[str], consoles: list[Console]) -> list[str]:
     if not sys.stdout.isatty() and "COLUMNS" not in os.environ:
         for c in consoles:
             c.width = WIDE
-    command = next((a for a in argv[1:] if not a.startswith("-")), "")
+    command = next((a for a in argv[1:] if not a.startswith("-")), "") or "home"  # bare `yuma` is home
     wanted = os.environ.get("YUMA_OUTPUT", "").lower()
     rest = [argv[0]]
     passthrough = False
@@ -147,6 +227,30 @@ def require_yes(yes: bool, what: str) -> None:
     """Call before any slow preview: stop now when nobody can answer the prompt that follows."""
     if not yes and (machine() or not can_prompt()):
         fail(f"needs --yes to {what} (no one can answer a prompt here)", EXIT_NEEDS_YES)
+
+
+def parse_pick(raw: str, n: int) -> list[int]:
+    """1-based choices from what someone typed: "all" or nothing = every one, "0"/"none" = none,
+    otherwise numbers and ranges ("1,3", "2-4", "1 3 5"). ValueError on anything out of range."""
+    raw = (raw or "").strip().lower()
+    if raw in ("", "all", "a", "*"):
+        return list(range(1, n + 1))
+    if raw in ("0", "none", "n", "-"):
+        return []
+    picked: list[int] = []
+    for tok in raw.replace(",", " ").split():
+        lo, sep, hi = tok.partition("-")
+        try:
+            a = int(lo)
+            b = int(hi) if sep else a
+        except ValueError:
+            raise ValueError(f"not a number or range: {tok!r}") from None
+        if a > b:
+            a, b = b, a
+        if a < 1 or b > n:
+            raise ValueError(f"{tok}: choose between 1 and {n}")
+        picked.extend(i for i in range(a, b + 1) if i not in picked)
+    return sorted(picked)
 
 
 def confirm(question: str, yes: bool = False) -> bool:

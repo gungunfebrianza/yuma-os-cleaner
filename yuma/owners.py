@@ -1,4 +1,5 @@
-"""Who holds a file open? Windows Restart Manager (rstrtmgr), lsof on macOS, /proc on Linux."""
+"""Who holds a file open? Windows Restart Manager (rstrtmgr), libproc on macOS (lsof as the
+fallback), /proc on Linux."""
 import os
 import stat as statmod
 import subprocess
@@ -31,6 +32,11 @@ def owners_of(path: str | list[str], *, fail_closed: bool = False) -> list[Owner
             found.update(owners)
         return sorted(found.items())
     if IS_MAC:
+        if _mac_index_ok():
+            found = {}
+            for owners in owners_map(paths, fail_closed=fail_closed).values():
+                found.update(owners)
+            return sorted(found.items())
         return _lsof(paths, fail_closed=fail_closed)
     if not IS_WINDOWS:
         return []
@@ -48,14 +54,45 @@ def per_path_supported() -> bool:
     return IS_LINUX or IS_MAC
 
 
+def _mac_index_ok() -> bool:
+    """macOS answers from libproc unless YUMA_OWNERS=lsof asks for the old way (or libproc cannot load)."""
+    if not IS_MAC or os.environ.get("YUMA_OWNERS", "").lower() == "lsof":
+        return False
+    from yuma import libproc
+
+    return libproc.available()
+
+
+def index_supported() -> bool:
+    """open_file_index() can answer here: Linux (/proc) and macOS (libproc). A clean then keeps
+    every file some process has open, mapped or works in, instead of deleting it under that process."""
+    return IS_LINUX or _mac_index_ok()
+
+
+def mac_scan(prefixes: tuple[str, ...] | None = None) -> dict[tuple[int, int], set[Owner]]:
+    """libproc.scan(), the macOS counterpart of scan_proc() (tests replace either one)."""
+    from yuma import libproc
+
+    return libproc.scan(prefixes=prefixes)
+
+
+def _scan(prefixes: tuple[str, ...] | None) -> dict[tuple[int, int], set[Owner]]:
+    if IS_LINUX:
+        return scan_proc(prefixes=prefixes)
+    return mac_scan(prefixes)
+
+
 def owners_map(paths: list[str], *, fail_closed: bool = False) -> dict[str, list[Owner]]:
     """path -> processes that hold it open, for the paths someone holds. One system query."""
     if not paths:
         return {}
-    if IS_LINUX:
+    if IS_LINUX or _mac_index_ok():
         # Filter by the folders, not the thousands of files: every maps line of every process is
         # tested against each prefix (4,206 file prefixes: 335 ms; their temp root: 52 ms).
-        index = open_file_index(prefixes=path_prefixes(cover_dirs(paths)))
+        try:
+            index = open_file_index(prefixes=path_prefixes(cover_dirs(paths)), strict=IS_MAC)
+        except OSError:
+            return _lsof_map(paths, fail_closed=fail_closed)  # libproc failed: the old way
         if not index:
             return {}
         out: dict[str, list[Owner]] = {}
@@ -255,29 +292,54 @@ def shared_index(prefixes=(), max_age_s: float = SHARED_TTL_S):
 
 
 def open_file_index(max_age_s: float = INDEX_TTL_S,
-                    prefixes: tuple[str, ...] | None = None) -> dict[tuple[int, int], set[Owner]]:
-    """scan_proc() (Linux), cached for max_age_s when unfiltered. Empty elsewhere: there, use owners_of."""
-    global _INDEX
-    if not IS_LINUX:
+                    prefixes: tuple[str, ...] | None = None, *, strict: bool = False) -> dict[tuple[int, int], set[Owner]]:
+    """scan_proc() (Linux) or libproc.scan() (macOS), cached for max_age_s when unfiltered. Empty
+    elsewhere: there, use owners_of. On macOS a failed scan raises OSError with strict=True, and
+    otherwise returns {} (callers that delete pass strict through clean_in_use_index)."""
+    if not index_supported():
         return {}
+    try:
+        return _open_file_index(max_age_s, prefixes)
+    except OSError:
+        if strict:
+            raise
+        return {}
+
+
+def clean_in_use_index(prefixes: tuple[str, ...]) -> dict[tuple[int, int], set[Owner]] | None:
+    """The in-use index a delete checks each file against, or None where none can be built.
+    A failed scan gives the FAILED_SCAN marker: every file then counts as possibly in use and stays."""
+    if not index_supported():
+        return None
+    try:
+        return open_file_index(prefixes=prefixes, strict=True)
+    except OSError:
+        return {FAILED_SCAN: {(0, "unknown(scan-error)")}}
+
+
+FAILED_SCAN = (-1, -1)  # marker key: the scan failed, so every file counts as possibly in use
+
+
+def _open_file_index(max_age_s: float, prefixes: tuple[str, ...] | None) -> dict[tuple[int, int], set[Owner]]:
+    global _INDEX
     if prefixes is not None:
         sh = _SHARED.get()
         if sh is None:
-            return scan_proc(prefixes=prefixes)
+            return _scan(prefixes)
         now = time.monotonic()
         covered = all(p.startswith(sh.prefixes) for p in prefixes) if sh.prefixes else False
         if sh.index is not None and covered and now - sh.at <= sh.max_age_s:
             return sh.index
         if not covered:
             sh.prefixes = dir_prefixes((*sh.prefixes, *prefixes))
-        sh.index = scan_proc(prefixes=sh.prefixes)
+        sh.index = _scan(sh.prefixes)
         sh.at = time.monotonic()
         return sh.index
     now = time.monotonic()
     with _INDEX_LOCK:
         if _INDEX is not None and now - _INDEX[0] <= max_age_s:
             return _INDEX[1]
-        index = scan_proc()
+        index = _scan(None)
         _INDEX = (time.monotonic(), index)
         return index
 

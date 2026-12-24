@@ -93,6 +93,11 @@ class Policy:
     memory_alert_pct: float = 90.0
     memory_commit_alert_pct: float = 90.0
     dnd_defer_processes: bool = True  # defer automatic cache clears while heavy build tools run
+    # scheduled ticks: after quiet ones the gap doubles up to this many intervals (alerts reset it)
+    adaptive_ticks: bool = True
+    adaptive_max_factor: float = 4.0
+    battery_saver: bool = True  # on battery or in Low Power Mode, ticks skip the full snapshot and extras
+    purge_warn_hours: float = 24.0  # notify this long before a quarantine run is purged (0 = never)
     rules: list[Rule] = field(default_factory=list)
 
     def rule_for(self, name: str) -> Rule | None:
@@ -113,13 +118,14 @@ def policy_path() -> Path:
 _GENERAL_FIELDS = {f.name: f for f in fields(Policy) if f.name not in ("rules", "builds_paths")}
 _POSITIVE_FIELDS = frozenset({"max_gb_per_run", "interval_minutes", "full_every_minutes", "keep_days",
                               "temp_gb", "rate_mb_per_hour", "rate_entries_per_hour", "spike_sigma",
-                              "caches_gb", "caches_every_days", "stale_idle_hours", "builds_idle_minutes"})
+                              "caches_gb", "caches_every_days", "stale_idle_hours", "builds_idle_minutes",
+                              "adaptive_max_factor"})
 _NONNEG_FIELDS = frozenset({"idle_minutes", "low_disk_gb", "emergency_age_days", "min_gain_mb",
                             "new_family_min_entries", "new_family_min_mb", "alert_cooldown_hours",
                             "health_min_score", "startup_unused_days", "reap_grace_minutes",
                             "reap_max_cpu_percent", "scratch_age_days", "scratch_emergency_idle_hours",
                             "disk_drop_gb_per_day", "quarantine_max_gb", "memory_alert_pct",
-                            "memory_commit_alert_pct"})
+                            "memory_commit_alert_pct", "purge_warn_hours"})
 
 
 def _coerce_field(section: str, key: str, val, expected_val):
@@ -254,6 +260,10 @@ caches_mode = "suggest"     # npm/pip/uv/pnpm/yarn caches: observe | suggest | c
 caches_gb = 2               # ...once they add up to more than this
 caches_every_days = 7       # at most one automatic cache clear per this many days
 hibernate_alerts = true     # on low disk, suggest `yuma hibernate off|reduced` when hiberfil.sys exists
+adaptive_ticks = true       # quiet scheduled ticks space themselves out, up to adaptive_max_factor x interval
+adaptive_max_factor = 4
+battery_saver = true        # on battery / Low Power Mode: quick snapshots only, extras wait for power
+purge_warn_hours = 24       # notify this long before a quarantine run is purged for good
 
 [[rule]]
 match = "webscout-*"

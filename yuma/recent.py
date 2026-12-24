@@ -1,8 +1,10 @@
 """What was written on a drive in the last N hours, and where.
 
-Two ways to find it:
+Three ways to find it:
   journal  the NTFS change journal (USN). Seconds even on millions of files, lists real writes,
            needs administrator rights.
+  fsevents macOS: the FSEvents history names the folders written to since a bookmark yuma took
+           (see fsevents.py); only those are listed. Seconds instead of a walk of the whole disk.
   walk     every folder of the drive, in parallel (work-stealing directory queue). Works
            unelevated, takes minutes on a big drive. The only way on macOS, where it walks the
            data volume and stays on it.
@@ -420,11 +422,78 @@ def journal(drive: str, hours: float, depth: int = 3, now: float | None = None) 
         k32.CloseHandle(vol)
 
 
+def from_fsevents(drive: str, hours: float, depth: int = 3, now: float | None = None, store=None) -> Recent:
+    """recent() from the FSEvents history: the folders changed since the bookmark taken before the
+    window began, each listed one level deep (or walked whole when FSEvents says to). OSError when
+    there is no bookmark that old or the history cannot be replayed (then walk)."""
+    from yuma import fsevents
+    from yuma.store import Store
+
+    started = time.perf_counter()
+    now = now if now is not None else time.time()
+    cutoff = now - hours * 3600
+    own = store is None
+    store = store or Store()
+    try:
+        mark = fsevents.id_before(store, cutoff)
+        fsevents.bookmark(store, now)
+    finally:
+        if own:
+            store.close()
+    if mark is None:
+        raise OSError("no FSEvents bookmark from before the window yet (yuma takes one with each status, "
+                      "recent and watch tick)")
+    root = drive.rstrip("/") or "/"
+    dirs, deep = fsevents.changed_dirs(root, mark[1])
+    dev = os.stat(root).st_dev
+    res = Recent(root, hours, "fsevents")
+    seen: set[str] = set()
+
+    def add_file(path: str, st: os.stat_result) -> None:
+        if path not in seen:
+            seen.add(path)
+            res.add(Hit(path, disk_size(path, st), st.st_mtime, _is_new(st, cutoff)), depth)
+
+    for d in sorted(deep):
+        if any(d == x or d.startswith(x.rstrip("/") + "/") for x in deep if x != d):
+            continue  # inside another folder that is walked whole anyway
+        for h in _walk_one(d, cutoff, dev):
+            if h.path not in seen:
+                seen.add(h.path)
+                res.add(h, depth)
+    for d in dirs:
+        if any(d == x or d.startswith(x.rstrip("/") + "/") for x in deep):
+            continue
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (statmod.S_ISREG(st.st_mode) and not is_reparse_point(st) and st.st_mtime >= cutoff
+                        and st.st_dev in (0, dev)):
+                    add_file(e.path, st)
+    res.seconds = time.perf_counter() - started
+    return res
+
+
 def recent(drive: str, hours: float, depth: int = 3, method: str = "auto") -> Recent:
-    if method in ("auto", "journal"):
+    if method in ("auto", "journal") and IS_WINDOWS:
         try:
             return journal(drive, hours, depth)
         except OSError:
             if method == "journal":
                 raise
+    if method in ("auto", "fsevents") and sys.platform == "darwin":
+        try:
+            return from_fsevents(drive, hours, depth)
+        except OSError:
+            if method == "fsevents":
+                raise
+    if method == "journal" and not IS_WINDOWS:
+        return journal(drive, hours, depth)  # raises the usual "Windows only" error
     return walk(drive, hours, depth)

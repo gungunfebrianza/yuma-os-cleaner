@@ -18,6 +18,19 @@ NEWEST_CHECKED = 32
 PARTS_MAX_KEYS = 2048  # cap fs.parts dict so flat folders with 50k files never bloat RAM
 
 
+def _scandir_stat(path: str) -> list:
+    """[(name, path, lstat)] like macwalk.entries (entries that fail stat are skipped). OSError
+    when the folder cannot be listed."""
+    out = []
+    with os.scandir(path) as it:
+        for entry in it:
+            try:
+                out.append((entry.name, entry.path, entry.stat(follow_symlinks=False)))
+            except OSError:
+                continue
+    return out
+
+
 @dataclass
 class FolderStats:
     bytes: int = 0
@@ -28,16 +41,20 @@ class FolderStats:
 
 
 def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED,
-                 *, track_parts: bool = True) -> FolderStats:
+                 *, track_parts: bool = True, dirs_out: list | None = None) -> FolderStats:
     """One walk: size (disk_size, hardlink-deduped), file count, newest mtime, the newest files,
     and optionally bytes per sub-path. Junctions and symlinks are not followed, but their own mtime
-    still counts as activity."""
+    still counts as activity.
+    dirs_out: gets (path, st_ino, st_mtime_ns, st_ctime_ns) of every folder walked, root first, so a
+    cache can tell later whether anything was added, removed or renamed anywhere inside (foldercache.py)."""
     fs = FolderStats()
     try:
         rst = os.lstat(root)
         fs.newest = rst.st_mtime
     except OSError:
         return fs
+    if dirs_out is not None:
+        dirs_out.append((root, rst.st_ino, rst.st_mtime_ns, rst.st_ctime_ns))
     heap: list[tuple[float, str]] = []
     seen_inodes: set[tuple[int, int]] = set()
     # (folder, its path relative to root, the `parts` key of files directly inside it, or None when
@@ -46,52 +63,51 @@ def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED,
     stack: list[tuple[str, str, str | None]] = [(root, "", "(files)")]
     sep = os.sep
     parts_overflow = False
+    from yuma.cleaner import _BULK, _bulk_entries
+
     while stack:
         path, rel, key = stack.pop()
         try:
-            it = os.scandir(path)
+            listing = _bulk_entries(path) if _BULK else _scandir_stat(path)
         except OSError:
             continue
-        with it:
-            for entry in it:
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                fs.newest = max(fs.newest, st.st_mtime)
-                if is_reparse_point(st):
-                    continue
-                if statmod.S_ISDIR(st.st_mode):
-                    sub = rel + sep + entry.name if rel else entry.name
-                    if track_parts:
-                        levels = sub.count(sep) + 1
-                        sub_key = None if levels < depth else (sub if levels == depth else sep.join(sub.split(sep)[:depth]))
+        for entry_name, entry_path, st in listing:
+            fs.newest = max(fs.newest, st.st_mtime)
+            if is_reparse_point(st):
+                continue
+            if statmod.S_ISDIR(st.st_mode):
+                if dirs_out is not None:
+                    dirs_out.append((entry_path, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))
+                sub = rel + sep + entry_name if rel else entry_name
+                if track_parts:
+                    levels = sub.count(sep) + 1
+                    sub_key = None if levels < depth else (sub if levels == depth else sep.join(sub.split(sep)[:depth]))
+                else:
+                    sub_key = None
+                stack.append((entry_path, sub, sub_key))
+            elif statmod.S_ISREG(st.st_mode):
+                sz = disk_size(entry_path, st)
+                if st.st_nlink > 1 and st.st_ino:
+                    ik = (st.st_dev, st.st_ino)
+                    if ik in seen_inodes:
+                        sz = 0
                     else:
-                        sub_key = None
-                    stack.append((entry.path, sub, sub_key))
-                elif statmod.S_ISREG(st.st_mode):
-                    sz = disk_size(entry.path, st)
-                    if st.st_nlink > 1 and st.st_ino:
-                        ik = (st.st_dev, st.st_ino)
-                        if ik in seen_inodes:
-                            sz = 0
-                        else:
-                            seen_inodes.add(ik)
-                    fs.bytes += sz
-                    fs.files += 1
-                    if track_parts:
-                        k = key if key is not None else rel + sep + entry.name
-                        if k in fs.parts:
-                            fs.parts[k] += sz
-                        elif len(fs.parts) < PARTS_MAX_KEYS:
-                            fs.parts[k] = sz
-                        else:
-                            parts_overflow = True
-                            fs.parts["(other)"] = fs.parts.get("(other)", 0) + sz
-                    if len(heap) < keep_newest:
-                        heapq.heappush(heap, (st.st_mtime, entry.path))
-                    elif st.st_mtime > heap[0][0]:
-                        heapq.heapreplace(heap, (st.st_mtime, entry.path))
+                        seen_inodes.add(ik)
+                fs.bytes += sz
+                fs.files += 1
+                if track_parts:
+                    k = key if key is not None else rel + sep + entry_name
+                    if k in fs.parts:
+                        fs.parts[k] += sz
+                    elif len(fs.parts) < PARTS_MAX_KEYS:
+                        fs.parts[k] = sz
+                    else:
+                        parts_overflow = True
+                        fs.parts["(other)"] = fs.parts.get("(other)", 0) + sz
+                if len(heap) < keep_newest:
+                    heapq.heappush(heap, (st.st_mtime, entry_path))
+                elif st.st_mtime > heap[0][0]:
+                    heapq.heapreplace(heap, (st.st_mtime, entry_path))
     if parts_overflow and len(fs.parts) > PARTS_MAX_KEYS:
         # keep top entries + "(other)"
         top = sorted(fs.parts.items(), key=lambda kv: -kv[1])[:PARTS_MAX_KEYS]

@@ -270,6 +270,16 @@ class Store:
             out.append(r)
         return out
 
+    def last_run(self, target: str) -> dict | None:
+        """The newest run of target that walked something: its file count and duration, for an ETA."""
+        with self._lock:
+            try:
+                row = self.db.execute("SELECT ts, scanned, duration_s FROM runs WHERE target = ? AND scanned > 0 "
+                                      "AND duration_s > 0 ORDER BY ts DESC LIMIT 1", (target,)).fetchone()
+            except sqlite3.DatabaseError:
+                return None
+        return {"ts": row[0], "scanned": row[1], "duration_s": row[2]} if row else None
+
     DETAIL_DAYS = 7  # snapshots this recent are all kept; older ones thin to one per THIN_S
     THIN_S = 6 * 3600
 
@@ -655,6 +665,17 @@ class Store:
         d["undone"] = bool(d["undone"])
         d["undo_data"] = _loads_json(d["undo_data"], None)
         return d
+
+    def lifetime_freed(self) -> tuple[int, float | None]:
+        """(bytes freed by every recorded action, time of the first one). Quarantine moves count
+        once purged (the purge is its own action), so nothing is counted twice."""
+        with self._lock:
+            try:
+                row = self.db.execute("SELECT COALESCE(SUM(bytes_freed), 0), MIN(ts) FROM actions "
+                                      "WHERE undone=0").fetchone()
+            except sqlite3.DatabaseError:
+                return 0, None
+        return int(row[0] or 0), row[1]
 
     def mark_action_undone(self, action_id: int) -> None:
         with self._lock, self.db:

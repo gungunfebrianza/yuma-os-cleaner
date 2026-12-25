@@ -39,11 +39,13 @@ def _adopters(procs: list[ProcInfo]) -> set[int]:
     return {p.pid for p in procs if p.pid == 1 or p.name in ADOPTER_NAMES}
 
 
-def list_procs() -> list[ProcInfo]:
+def list_procs(*, stop=None) -> list[ProcInfo]:
     import psutil
 
     out = []
     for p in psutil.process_iter(["pid", "ppid", "create_time", "name", "cmdline"]):
+        if stop is not None and stop.is_set():
+            return []
         i = p.info
         try:
             out.append(ProcInfo(i["pid"], i["ppid"] or 0, i["create_time"] or 0.0, i["name"] or "",

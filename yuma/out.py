@@ -11,6 +11,7 @@ command that would ask stops at once with exit code 2 and says to pass --yes.
 """
 import json
 import os
+import re
 import stat
 import sys
 import threading
@@ -45,6 +46,17 @@ class _NullStatus:
         pass
 
 
+_RICH_TAG = re.compile(
+    r"\[/?(?:bold|dim|italic|underline|strike|reverse|blink|red|green|yellow|blue|cyan|magenta|white|black|"
+    r"bright_\w+)(?:\s+(?:bold|dim|italic|underline|strike|reverse|blink|red|green|yellow|blue|cyan|magenta|white|"
+    r"black|bright_\w+))*\]"
+)
+
+
+def _strip_markup(text: str) -> str:
+    return _RICH_TAG.sub("", text)
+
+
 def _progress_enabled() -> bool:
     return os.environ.get("YUMA_PROGRESS", "1").lower() not in ("0", "off", "false", "no")
 
@@ -55,7 +67,7 @@ class _NonTtyStatus:
 
     def __init__(self, message: str, *, delay_s: float | None = None, interval_s: float | None = None,
                  stream=None) -> None:
-        self._message = str(message)
+        self._message = _strip_markup(str(message))
         self._delay_s = PROGRESS_DELAY_S if delay_s is None else float(delay_s)
         self._interval_s = PROGRESS_INTERVAL_S if interval_s is None else float(interval_s)
         self._stream = stream
@@ -108,7 +120,7 @@ class _NonTtyStatus:
         if status is None:
             return
         with self._lock:
-            msg = str(status)
+            msg = _strip_markup(str(status))
             if msg == self._message:
                 return
             self._message = msg
@@ -166,15 +178,12 @@ class LazyConsole:
             self._get().rule(*args, **kwargs)
 
     def status(self, *args, **kwargs):
-        if self._quiet_unmade():
-            return _NullStatus()
-        real = self._get()
-        if real.quiet:
+        if self.quiet:
             return _NullStatus()
         if not sys.stdout.isatty() and _progress_enabled():
             msg = args[0] if args else kwargs.get("status", "Working...")
             return _NonTtyStatus(str(msg))
-        return real.status(*args, **kwargs)
+        return self._get().status(*args, **kwargs)
 
 
 def Table(*args, **kwargs):  # noqa: N802 - stands in for rich.table.Table

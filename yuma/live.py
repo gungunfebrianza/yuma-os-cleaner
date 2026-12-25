@@ -157,6 +157,8 @@ def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED,
             if p not in seen_newest:
                 seen_newest.add(p)
                 newest.append(p)
+    if fs.unreadable_dirs > 0 and fs.files == 0:
+        fs.unreadable = True
     fs.newest_files = newest
     return fs
 

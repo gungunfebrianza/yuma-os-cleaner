@@ -170,7 +170,9 @@ class LiveState:
         shared_procs = None
         if need_orphans and need_mem and self._procs_fn is list_procs and not self.stop.is_set():
             from yuma.inventory import ProcessSnapshot
-            shared_procs = ProcessSnapshot.capture().procs
+            shared_procs = ProcessSnapshot.capture(stop=self.stop).procs
+            if self.stop.is_set():
+                return
         try:
             if need_orphans and not self.stop.is_set():
                 self._refresh_orphans(snap.ts, procs=shared_procs)

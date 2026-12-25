@@ -945,8 +945,11 @@ def clean_target(
                         seen_inodes.add(key)
 
                 result.bytes_expected += fsize
-                item = (fpath, fsize, not (st.st_mode & statmod.S_IWRITE), st.st_dev, st.st_ino, parent_id,
-                        st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+                item = ((fpath, fsize, not (st.st_mode & statmod.S_IWRITE), st.st_dev, st.st_ino, parent_id,
+                         st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+                        if (os.name == "nt" or not st.st_ino) else
+                        (fpath, fsize, not (st.st_mode & statmod.S_IWRITE), st.st_dev, st.st_ino, parent_id,
+                         st.st_ctime_ns))
                 if dry_run:
                     result.deleted += 1
                     result.bytes_freed += fsize

@@ -380,3 +380,81 @@ def test_live_state_shutdown_interrupts_mid_sample(tmp_path):
     assert not t.is_alive()
     assert time.monotonic() - t0 < 1.0
     assert not later_phase_ran
+
+
+# --- 8. Review hardening regressions -----------------------------------------------------------
+
+def test_state_lock_raises_on_timeout_and_never_leaks_thread_lock(tmp_path, monkeypatch):
+    from yuma import fsio
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    held = threading.Event()
+    release = threading.Event()
+
+    def holder():
+        with fsio.state_lock("timeout_test", wait_s=1.0):
+            held.set()
+            release.wait(timeout=2.0)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    try:
+        assert held.wait(timeout=2.0)
+        entered = False
+        with pytest.raises(fsio.LockTimeoutError):
+            with fsio.state_lock("timeout_test", wait_s=0.05):
+                entered = True
+        assert not entered
+    finally:
+        release.set()
+        t.join(timeout=2.0)
+
+    # Simulate an OSError when opening the lock file: thread lock must be released cleanly.
+    bad_parent = tmp_path / "not_a_dir"
+    bad_parent.write_text("file blocking mkdir", encoding="utf-8")
+    tlock = threading.Lock()
+    bad_lock = fsio.ProcessLock(bad_parent / "sub" / "x.lock", wait_s=0.05, thread_lock=tlock, strict=True)
+    assert bad_lock.acquire() is False
+    assert tlock.acquire(blocking=False) is True
+    tlock.release()
+
+
+def test_partial_unreadable_folder_with_no_readable_files_marked_unreadable(tmp_path, monkeypatch):
+    root = tmp_path / "partial"
+    denied_sub = root / "restricted"
+    denied_sub.mkdir(parents=True)
+    os.utime(root, (OLD, OLD))
+    os.utime(denied_sub, (OLD, OLD))
+
+    real_scandir = live._scandir_stat
+
+    def fake_scandir(p: str):
+        if os.path.normcase(p) == os.path.normcase(str(denied_sub)):
+            raise PermissionError(13, "Access is denied", p)
+        return real_scandir(p)
+
+    monkeypatch.setattr(live, "_scandir_stat", fake_scandir)
+    fs = live.folder_stats(str(root), depth=1, keep_newest=4, track_parts=False)
+    assert fs.unreadable_dirs == 1
+    assert fs.unreadable is True
+
+
+def test_lazy_console_status_stays_lazy_and_strips_rich_markup(monkeypatch):
+    monkeypatch.delenv("YUMA_PROGRESS", raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    c = out.LazyConsole()
+    st = c.status("[bold]Working[/bold] [failed]...")
+    assert isinstance(st, out._NonTtyStatus)
+    assert object.__getattribute__(c, "_real") is None  # rich Console never instantiated
+    assert st._message == "Working [failed]..."
+    st.update("[dim]Next step[/dim]")
+    assert st._message == "Next step"
+
+
+def test_process_snapshot_capture_respects_stop_event():
+    from yuma.inventory import ProcessSnapshot
+
+    stop = threading.Event()
+    stop.set()
+    snap = ProcessSnapshot.capture(stop=stop)
+    assert snap.procs == []

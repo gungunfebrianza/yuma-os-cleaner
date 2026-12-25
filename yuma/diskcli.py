@@ -720,13 +720,14 @@ def register(app: typer.Typer, console: Console) -> None:
         _save_cache(fcache)
         _phase("Planning: checking open files and build outputs...")
         stale_f, busy_f = stl.split(folders, idle_hours, procs)
+        unreadable_f = [f for f in busy_f if f.unreadable]
         going = [f.path for f in stale_f] + [s.path for s in idle_s]
         builds_all = bld.find_builds(roots, skip_under=going) + [
             b for b in bld.find_task_outputs(roots) if not any(b.path.startswith(p + os.sep) for p in going)]
         builds_ok, _busy_b = bld.split(builds_all, 30, procs)
         _phase("Planning: scanning remaining temp files...")
-        # temp files: whatever the stale folders and builds do not already cover
-        temp_ex = excludes + [f.name for f in stale_f] + [
+        # temp files: whatever the stale folders, unreadable folders and builds do not already cover
+        temp_ex = excludes + [f.name for f in stale_f] + [f.name for f in unreadable_f] + [
             os.path.relpath(b.path, r) for b in builds_ok for r in roots
             if os.path.normcase(b.path).startswith(os.path.normcase(r) + os.sep) and not b.is_file]
         temp_plan = CleanPlan()  # --execute deletes from this list instead of walking temp again
@@ -787,7 +788,6 @@ def register(app: typer.Typer, console: Console) -> None:
         steps = [s for s in steps if s[0] not in skipped and s[2] > 0]
 
         live = sorted((s for s in sessions if s.live), key=lambda s: -s.bytes)
-        unreadable_f = [f for f in busy_f if f.unreadable]
         held_f = sorted((f for f in busy_f if not f.unreadable and f.bytes >= 100 * 1024**2), key=lambda f: -f.bytes)
         left = [f"session {s.id[:8]} ({s.project}) {_hb(s.bytes)}: in use by {', '.join(s.users[:2])}" for s in live]
         left += [f"temp {f.name} {_hb(f.bytes)}: " + ("in use by " + ", ".join(f.users[:2]) if f.users

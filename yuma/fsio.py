@@ -58,24 +58,37 @@ def atomic_write_text(path: Path | str, text: str, encoding: str = "utf-8") -> N
                 pass
 
 
+class LockTimeoutError(TimeoutError):
+    """Raised when a strict state_lock() cannot be acquired within its wait timeout."""
+
+
 class ProcessLock:
     """OS-enforced file lock (released automatically by the kernel if a process dies).
     Direct ProcessLock(path) stays non-blocking on enter; state_lock(name) attaches an in-process
-    thread lock and waits on enter so concurrent threads and processes both serialize safely."""
+    thread lock, waits on enter, and raises LockTimeoutError on timeout so callers never silently
+    enter a critical section unlocked."""
 
-    def __init__(self, path: Path | str, *, wait_s: float = 0.0, thread_lock: threading.Lock | None = None):
+    def __init__(self, path: Path | str, *, wait_s: float = 0.0, thread_lock: threading.Lock | None = None,
+                 strict: bool = False):
         self.path = Path(path)
         self._wait_s = max(0.0, float(wait_s))
         self._tlock = thread_lock
+        self._strict = strict
         self._tlock_held = False
         self._fh = None
         self._mode = "none"
         self.acquired = False
 
+    def _release_tlock(self) -> None:
+        if self._tlock_held and self._tlock is not None:
+            self._tlock_held = False
+            self._tlock.release()
+
     def _acquire_os(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.path, "a+b")
+        fh = None
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(self.path, "a+b")
             # Check actual file size via SEEK_END so we only seed 1 byte once instead of growing forever
             fh.seek(0, os.SEEK_END)
             if fh.tell() == 0:
@@ -90,6 +103,7 @@ class ProcessLock:
                     self._mode = "msvcrt"
                 except ImportError:
                     fh.close()
+                    fh = None
                     fd = os.open(str(self.path) + ".excl", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                     os.close(fd)
                     self._fh = None
@@ -104,6 +118,7 @@ class ProcessLock:
                     self._mode = "fcntl"
                 except ImportError:
                     fh.close()
+                    fh = None
                     fd = os.open(str(self.path) + ".excl", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                     os.close(fd)
                     self._fh = None
@@ -114,10 +129,11 @@ class ProcessLock:
             self.acquired = True
             return True
         except OSError:
-            try:
-                fh.close()
-            except OSError:
-                pass
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
             return False
 
     def acquire(self) -> bool:
@@ -127,11 +143,13 @@ class ProcessLock:
             if not self._tlock.acquire(blocking=False):
                 return False
             self._tlock_held = True
-        if self._acquire_os():
-            return True
-        if self._tlock_held and self._tlock is not None:
-            self._tlock_held = False
-            self._tlock.release()
+        try:
+            if self._acquire_os():
+                return True
+        except BaseException:
+            self._release_tlock()
+            raise
+        self._release_tlock()
         return False
 
     def release(self) -> None:
@@ -167,9 +185,7 @@ class ProcessLock:
                     except OSError:
                         pass
         finally:
-            if self._tlock_held and self._tlock is not None:
-                self._tlock_held = False
-                self._tlock.release()
+            self._release_tlock()
 
     def acquire_wait(self, timeout_s: float = 10.0, poll_s: float = 0.05) -> bool:
         """Retry until both in-process thread lock and OS file lock are acquired, or timeout_s elapses."""
@@ -181,20 +197,23 @@ class ProcessLock:
             if not self._tlock.acquire(timeout=rem):
                 return False
             self._tlock_held = True
-        while True:
-            if self._acquire_os():
-                return True
-            if time.monotonic() >= deadline:
-                if self._tlock_held and self._tlock is not None:
-                    self._tlock_held = False
-                    self._tlock.release()
-                return False
-            time.sleep(min(poll_s, max(0.01, deadline - time.monotonic())))
+        try:
+            while True:
+                if self._acquire_os():
+                    return True
+                if time.monotonic() >= deadline:
+                    self._release_tlock()
+                    return False
+                time.sleep(min(poll_s, max(0.01, deadline - time.monotonic())))
+        except BaseException:
+            self._release_tlock()
+            raise
 
     def __enter__(self) -> bool:
-        if self._wait_s > 0:
-            return self.acquire_wait(timeout_s=self._wait_s)
-        return self.acquire()
+        ok = self.acquire_wait(timeout_s=self._wait_s) if self._wait_s > 0 else self.acquire()
+        if not ok and self._strict:
+            raise LockTimeoutError(f"timed out waiting for lock {self.path.name}")
+        return ok
 
     def __exit__(self, *_exc) -> None:
         self.release()
@@ -206,12 +225,12 @@ class CorruptStateError(RuntimeError):
     it held, so yuma stops instead."""
 
 
-def state_lock(name: str = "state", *, wait_s: float = 5.0) -> ProcessLock:
+def state_lock(name: str = "state", *, wait_s: float = 5.0, strict: bool = True) -> ProcessLock:
     """Return a thread- and process-safe lock under state_dir() that waits on context entry."""
     from yuma.paths import state_dir
 
     path = state_dir() / f"{name}.lock"
-    return ProcessLock(path, wait_s=wait_s, thread_lock=_thread_lock_for(path))
+    return ProcessLock(path, wait_s=wait_s, thread_lock=_thread_lock_for(path), strict=strict)
 
 
 def load_json_state(path: Path | str, default=None):

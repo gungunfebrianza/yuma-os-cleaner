@@ -22,8 +22,8 @@ class ProcessSnapshot:
     _live_procs: list[live.Proc] | None = field(default=None, repr=False)
 
     @classmethod
-    def capture(cls) -> "ProcessSnapshot":
-        return cls(ts=time.time(), procs=procs_mod.list_procs())
+    def capture(cls, *, stop=None) -> "ProcessSnapshot":
+        return cls(ts=time.time(), procs=procs_mod.list_procs(stop=stop))
 
     def live_procs(self) -> list[live.Proc]:
         if self._live_procs is None:

@@ -1,7 +1,23 @@
 """Atomic file writes and cross-platform non-blocking single-instance file locks."""
+from __future__ import annotations
+
 import os
 import tempfile
+import threading
+import time
 from pathlib import Path
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _thread_lock_for(path: Path) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = _THREAD_LOCKS[key] = threading.Lock()
+        return lock
 
 
 def atomic_write_text(path: Path | str, text: str, encoding: str = "utf-8") -> None:
@@ -43,17 +59,20 @@ def atomic_write_text(path: Path | str, text: str, encoding: str = "utf-8") -> N
 
 
 class ProcessLock:
-    """Non-blocking OS-enforced file lock (released automatically by the kernel if a process dies)."""
+    """OS-enforced file lock (released automatically by the kernel if a process dies).
+    Direct ProcessLock(path) stays non-blocking on enter; state_lock(name) attaches an in-process
+    thread lock and waits on enter so concurrent threads and processes both serialize safely."""
 
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, *, wait_s: float = 0.0, thread_lock: threading.Lock | None = None):
         self.path = Path(path)
+        self._wait_s = max(0.0, float(wait_s))
+        self._tlock = thread_lock
+        self._tlock_held = False
         self._fh = None
         self._mode = "none"
         self.acquired = False
 
-    def acquire(self) -> bool:
-        if self.acquired:
-            return True
+    def _acquire_os(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(self.path, "a+b")
         try:
@@ -101,6 +120,20 @@ class ProcessLock:
                 pass
             return False
 
+    def acquire(self) -> bool:
+        if self.acquired:
+            return True
+        if self._tlock is not None:
+            if not self._tlock.acquire(blocking=False):
+                return False
+            self._tlock_held = True
+        if self._acquire_os():
+            return True
+        if self._tlock_held and self._tlock is not None:
+            self._tlock_held = False
+            self._tlock.release()
+        return False
+
     def release(self) -> None:
         if not self.acquired:
             return
@@ -109,45 +142,58 @@ class ProcessLock:
         self._fh = None
         self._mode = "none"
         self.acquired = False
-        if mode == "excl":
-            try:
-                os.unlink(str(self.path) + ".excl")
-            except OSError:
-                pass
-            return
-        if fh is None:
-            return
         try:
-            fh.seek(0)
-            if mode == "msvcrt":
-                import msvcrt
+            if mode == "excl":
+                try:
+                    os.unlink(str(self.path) + ".excl")
+                except OSError:
+                    pass
+            elif fh is not None:
+                try:
+                    fh.seek(0)
+                    if mode == "msvcrt":
+                        import msvcrt
 
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            elif mode == "fcntl":
-                import fcntl
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    elif mode == "fcntl":
+                        import fcntl
 
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        except (OSError, ImportError):
-            pass
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except (OSError, ImportError):
+                    pass
+                finally:
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
         finally:
-            try:
-                fh.close()
-            except OSError:
-                pass
+            if self._tlock_held and self._tlock is not None:
+                self._tlock_held = False
+                self._tlock.release()
 
     def acquire_wait(self, timeout_s: float = 10.0, poll_s: float = 0.05) -> bool:
-        """Retry non-blocking acquire() until acquired or `timeout_s` elapses."""
-        import time
-
+        """Retry until both in-process thread lock and OS file lock are acquired, or timeout_s elapses."""
+        if self.acquired:
+            return True
         deadline = time.monotonic() + max(0.0, timeout_s)
+        if self._tlock is not None:
+            rem = max(0.0, deadline - time.monotonic())
+            if not self._tlock.acquire(timeout=rem):
+                return False
+            self._tlock_held = True
         while True:
-            if self.acquire():
+            if self._acquire_os():
                 return True
             if time.monotonic() >= deadline:
+                if self._tlock_held and self._tlock is not None:
+                    self._tlock_held = False
+                    self._tlock.release()
                 return False
             time.sleep(min(poll_s, max(0.01, deadline - time.monotonic())))
 
     def __enter__(self) -> bool:
+        if self._wait_s > 0:
+            return self.acquire_wait(timeout_s=self._wait_s)
         return self.acquire()
 
     def __exit__(self, *_exc) -> None:
@@ -160,11 +206,12 @@ class CorruptStateError(RuntimeError):
     it held, so yuma stops instead."""
 
 
-def state_lock(name: str = "state") -> ProcessLock:
-    """Return a ProcessLock under state_dir() for cross-process coordination."""
+def state_lock(name: str = "state", *, wait_s: float = 5.0) -> ProcessLock:
+    """Return a thread- and process-safe lock under state_dir() that waits on context entry."""
     from yuma.paths import state_dir
 
-    return ProcessLock(state_dir() / f"{name}.lock")
+    path = state_dir() / f"{name}.lock"
+    return ProcessLock(path, wait_s=wait_s, thread_lock=_thread_lock_for(path))
 
 
 def load_json_state(path: Path | str, default=None):

@@ -17,7 +17,7 @@ from yuma.actions import ActionReport, apply_policy
 from yuma.audit import AuditLogger
 from yuma.cleaner import clean_target
 from yuma.detect import BASELINE_SNAPSHOTS, Alert, detect
-from yuma.devcache import SIZE_TTL_S, DevCache, clear, survey
+from yuma.devcache import SIZE_TTL_S, DevCache, clear_many, survey
 from yuma.forecast import clean_worth_it
 from yuma.health import Health, compute_health
 from yuma.hibernate import HiberStatus
@@ -265,8 +265,7 @@ def _caches_step(policy: Policy, store: Store, rep: TickReport, _roots, caches: 
 
     with (AuditLogger() if audit is None else _NoClose(audit)) as a_log:
         freed, failed = 0, []
-        for s in found:
-            r = clear(s)
+        for s, r in zip(found, clear_many(found)):
             freed += r.freed
             if r.freed:
                 a_log.log_delete(f"cache_{r.name}", s.path, r.freed)

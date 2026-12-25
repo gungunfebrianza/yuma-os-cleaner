@@ -31,7 +31,7 @@ TTL_S = 6 * 3600  # an answer older than this is measured again whatever the fol
 IDLE_S = 3600  # only folders with nothing written for this long are remembered
 DIRS_MAX = 4000  # a folder with more sub-folders than this is cheaper to walk than to check
 TOTAL_DIRS_MAX = 400_000  # bounds the file (about 60 bytes per sub-folder, gzipped far less)
-VERSION = 2
+VERSION = 4
 
 
 def enabled() -> bool:
@@ -85,8 +85,9 @@ class FolderCache:
         return fs
 
     def store(self, path: str, fs: FolderStats, dirs: list[tuple[str, int, int, int]]) -> None:
-        """Remember a measurement made with live.folder_stats(dirs_out=dirs)."""
-        if fs.newest > self.now - IDLE_S or not dirs or len(dirs) > DIRS_MAX:
+        """Remember a measurement made with live.folder_stats(dirs_out=dirs). Unreadable folders
+        are never cached so an Access Denied 0 B walk cannot mask hidden space."""
+        if fs.unreadable or fs.unreadable_dirs or fs.newest > self.now - IDLE_S or not dirs or len(dirs) > DIRS_MAX:
             return
         cut = len(path) + 1
         rels = [[d[cut:] if d != path else "", ino, mt, ct] for d, ino, mt, ct in dirs]

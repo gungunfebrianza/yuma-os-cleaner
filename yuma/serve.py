@@ -158,6 +158,8 @@ class LiveState:
             self._samples.append((snap.ts, snap.total_entries, snap.free_bytes))
             self._fam.append((snap.ts, {f: s.entries for f, s in snap.families.items()}))
             self._revisions["temp"] += 1
+        if self.stop.is_set():
+            return
         need_orphans = snap.ts - self._orphans_at >= ORPHANS_EVERY_S
         need_mem = snap.ts - self._mem_at >= MEM_EVERY_S
         need_health = snap.ts - self._health_at >= HEALTH_EVERY_S
@@ -166,21 +168,23 @@ class LiveState:
         # ProcessSnapshot when both orphans and memory use default live samplers.
         store = self._store_factory() if (need_mem or need_health or need_history) else None
         shared_procs = None
-        if need_orphans and need_mem and self._procs_fn is list_procs:
+        if need_orphans and need_mem and self._procs_fn is list_procs and not self.stop.is_set():
             from yuma.inventory import ProcessSnapshot
             shared_procs = ProcessSnapshot.capture().procs
         try:
-            if need_orphans:
+            if need_orphans and not self.stop.is_set():
                 self._refresh_orphans(snap.ts, procs=shared_procs)
-            if need_mem:  # before health: the score reads the memory view
+            if need_mem and not self.stop.is_set():  # before health: the score reads the memory view
                 self._refresh_memory(snap.ts, store=store)
-            if need_health:
+            if need_health and not self.stop.is_set():
                 self._refresh_health(snap, store=store)
-            if need_history:
+            if need_history and not self.stop.is_set():
                 self._refresh_history(snap.ts, store=store)
         finally:
             if store is not None:
                 store.close()
+        if self.stop.is_set():
+            return
         self._update_adaptive_interval(snap)
         # Publish only after every due component has been refreshed.  This prevents an SSE
         # subscriber from serializing a new temp sample with the previous memory/health view.
@@ -209,8 +213,16 @@ class LiveState:
     def _sample_memory(self):
         now = time.time()
         if now - self._services_at > MEM_SERVICES_TTL_S:
-            self._services, self._services_at = service_map(), now
-        return sample_processes(), sample_system(), self._services
+            svcs = service_map(stop=self.stop)
+            if self.stop.is_set():
+                return [], {}, {}
+            self._services, self._services_at = svcs, now
+        if self.stop.is_set():
+            return [], {}, {}
+        procs = sample_processes(stop=self.stop)
+        if self.stop.is_set():
+            return [], {}, {}
+        return procs, sample_system(), self._services
 
     def _refresh_memory(self, now: float, *, store: Store | None = None) -> None:
         owned = store is None
@@ -219,6 +231,8 @@ class LiveState:
             st = self._store_factory() if owned else store
             try:
                 procs, system, services = self._memory_fn()
+                if self.stop.is_set():
+                    return
                 base = baseline_for(st, procs, system, now)
                 with self._startup_lock:
                     startup_items = self._startup
@@ -446,6 +460,8 @@ class LiveState:
             except Exception as e:  # noqa: BLE001
                 with self._lock:
                     self._error = f"sample failed: {e}"
+            if self.stop.is_set():
+                break
             self._maybe_prune()
             with self._cond:
                 self._cond.wait_for(lambda: self.stop.is_set() or self._resample,

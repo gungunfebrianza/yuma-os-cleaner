@@ -709,9 +709,16 @@ def caches_cmd(
         res_table.add_column("Result", overflow="fold")
         freed = 0
         per_cache: dict[str, int] = {}
-        for s in todo:
-            with console.status(f"Clearing {s.cache.name} ({s.cache.tool} {' '.join(s.cache.clear_args)})..."):
-                r = devcache.clear(s, pre_bytes=s.bytes)
+        remaining = {s.cache.name for s in todo}
+        names_str = ", ".join(s.cache.name for s in todo)
+        with console.status(f"Clearing {len(todo)} cache(s): {names_str}...") as st:
+            def _on_done(s: devcache.CacheStatus, _r: devcache.ClearResult) -> None:
+                remaining.discard(s.cache.name)
+                if remaining:
+                    st.update(f"Clearing caches (still running: {', '.join(sorted(remaining))})...")
+
+            results = devcache.clear_many(todo, pre_bytes={s.cache.name: s.bytes for s in todo}, on_done=_on_done)
+        for s, r in zip(todo, results):
             freed += r.freed
             per_cache[r.name] = r.freed
             if r.freed:
@@ -722,7 +729,7 @@ def caches_cmd(
     console.print(f"[bold]Total freed:[/bold] {_human_size(freed)}")
     print_receipt(console, volume=vol, free_before=free_before, free_after=free_of(vol),
                   parts=per_cache)
-    out.done(f"caches: freed {_human_size(freed)}", freed=freed, caches=listing)
+    out.done(f"caches: freed {_human_size(freed)}", freed=freed, per_cache=per_cache, caches=listing)
     try:
         with Store() as store:
             store.add_event("cache_clear", f"cleared {len(todo)} package cache(s), freed {_human_size(freed)}",

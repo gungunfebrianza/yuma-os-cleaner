@@ -134,12 +134,14 @@ class Spike:
 
 
 # ---- sampling ----
-def sample_processes() -> list[ProcMem]:
+def sample_processes(*, stop=None) -> list[ProcMem]:
     import psutil
 
     out: list[ProcMem] = []
     ps_by_key: dict[tuple[int, float], object] = {}
     for p in psutil.process_iter(["pid", "name", "memory_info", "create_time"]):
+        if stop is not None and stop.is_set():
+            return []
         i = p.info
         mi = i.get("memory_info")
         if mi is None:  # access denied (protected process) or already gone
@@ -159,6 +161,8 @@ def sample_processes() -> list[ProcMem]:
         for k in stale:
             del _CMDLINE_CACHE[k]
     for p in out:  # command lines are slow to read, so only for multi-process apps (browsers, Electron)
+        if stop is not None and stop.is_set():
+            return []
         if counts[p.name.lower()] >= CMDLINE_MIN_COUNT and p.name.lower() not in SYSTEM_NAMES:
             key = (p.pid, p.create_time)
             with _CMDLINE_LOCK:
@@ -202,7 +206,7 @@ def sample_system() -> SysMem:
     return SysMem(vm.total, vm.available, float(vm.percent), sw.used, sw.total, psutil.boot_time(), **perf_info())
 
 
-def service_map() -> dict[int, list[str]]:
+def service_map(*, stop=None) -> dict[int, list[str]]:
     """pid -> display names of the services it hosts (svchost.exe and friends). Empty off Windows."""
     import psutil
 
@@ -211,6 +215,8 @@ def service_map() -> dict[int, list[str]]:
     out: dict[int, list[str]] = {}
     try:
         for s in psutil.win_service_iter():
+            if stop is not None and stop.is_set():
+                return {}
             try:
                 d = s.as_dict(attrs=["status", "pid", "display_name", "name"])
             except Exception:  # noqa: BLE001 - one broken service must not hide the rest

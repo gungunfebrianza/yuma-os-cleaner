@@ -57,8 +57,13 @@ def _temp_plan_dict(plan: CleanPlan | None) -> dict | None:
             "skipped_age": plan.skipped_age, "skipped_excluded": plan.skipped_excluded,
             "skipped_links": plan.skipped_links,
             "dirs": [[d[0], d[1], list(d[2]) if len(d) > 2 and d[2] is not None else None] for d in plan.dirs],
-            "items": [[p, sz, bool(ro), dev, ino, list(pid) if pid is not None else None, ct]
-                      for p, sz, ro, dev, ino, pid, ct in plan.items]}
+            "items": [
+                ([it[0], it[1], bool(it[2]), it[3], it[4], list(it[5]) if it[5] is not None else None, it[6],
+                  it[7], it[8]]
+                 if len(it) == 9 else
+                 [it[0], it[1], bool(it[2]), it[3], it[4], list(it[5]) if it[5] is not None else None, it[6]])
+                for it in plan.items
+            ]}
 
 
 def _temp_plan_from(d: dict | None) -> CleanPlan | None:
@@ -72,8 +77,14 @@ def _temp_plan_from(d: dict | None) -> CleanPlan | None:
     plan.skipped_excluded = int(d["skipped_excluded"])
     plan.skipped_links = int(d["skipped_links"])
     plan.dirs = [(p, m, tuple(i) if i is not None else None) for p, m, i in d["dirs"]]
-    for p, sz, ro, dev, ino, pid, ct in d["items"]:
-        plan.items.append((p, int(sz), bool(ro), int(dev), int(ino), tuple(pid) if pid is not None else None, int(ct)))
+    for row in d["items"]:
+        p, sz, ro, dev, ino, pid, ct = row[:7]
+        if len(row) >= 9:
+            plan.items.append((p, int(sz), bool(ro), int(dev), int(ino), tuple(pid) if pid is not None else None,
+                               int(ct), int(row[7]), int(row[8])))
+        else:
+            plan.items.append((p, int(sz), bool(ro), int(dev), int(ino), tuple(pid) if pid is not None else None,
+                               int(ct)))
     return plan
 
 

@@ -13,6 +13,8 @@ import json
 import os
 import stat
 import sys
+import threading
+import time
 import weakref
 
 import typer
@@ -20,6 +22,8 @@ import typer
 MODES = ("human", "brief", "json")
 WIDE = 200
 EXIT_NEEDS_YES = 2
+PROGRESS_DELAY_S = 5.0  # first stderr milestone on a non-TTY slow step
+PROGRESS_INTERVAL_S = 15.0  # repeat interval while a non-TTY step keeps running
 
 # commands that end with done(); the flags are ignored (with a note) elsewhere
 SUPPORTED = {"scan", "clean", "scratch", "caches", "hibernate", "stats", "purge", "forecast", "status",
@@ -39,6 +43,78 @@ class _NullStatus:
 
     def update(self, *_a, **_k) -> None:
         pass
+
+
+def _progress_enabled() -> bool:
+    return os.environ.get("YUMA_PROGRESS", "1").lower() not in ("0", "off", "false", "no")
+
+
+class _NonTtyStatus:
+    """Periodic flushed stderr progress for long operations when stdout is not a TTY (pipes,
+    logs, agent shells). Fast steps finish before delay_s and emit nothing."""
+
+    def __init__(self, message: str, *, delay_s: float | None = None, interval_s: float | None = None,
+                 stream=None) -> None:
+        self._message = str(message)
+        self._delay_s = PROGRESS_DELAY_S if delay_s is None else float(delay_s)
+        self._interval_s = PROGRESS_INTERVAL_S if interval_s is None else float(interval_s)
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._started = 0.0
+        self._emitted = False
+        self._closed = False
+        self._timer: threading.Timer | None = None
+
+    def _emit_locked(self) -> None:
+        stream = self._stream if self._stream is not None else sys.stderr
+        elapsed = max(0.0, time.monotonic() - self._started)
+        try:
+            print(f"yuma: {self._message} ({elapsed:.0f}s)", file=stream, flush=True)
+            self._emitted = True
+        except OSError:
+            pass
+
+    def _schedule_locked(self, wait_s: float) -> None:
+        if self._closed:
+            return
+        t = threading.Timer(wait_s, self._tick)
+        t.daemon = True
+        self._timer = t
+        t.start()
+
+    def _tick(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._emit_locked()
+            self._schedule_locked(self._interval_s)
+
+    def __enter__(self):
+        with self._lock:
+            self._started = time.monotonic()
+            self._closed = False
+            self._schedule_locked(self._delay_s)
+        return self
+
+    def __exit__(self, *_exc):
+        with self._lock:
+            self._closed = True
+            t, self._timer = self._timer, None
+        if t is not None:
+            t.cancel()
+        return False
+
+    def update(self, status=None, *_a, **_k) -> None:
+        if status is None:
+            return
+        with self._lock:
+            msg = str(status)
+            if msg == self._message:
+                return
+            self._message = msg
+            # Once the step has already proven slow, announce phase transitions right away.
+            if self._emitted and not self._closed:
+                self._emit_locked()
 
 
 class LazyConsole:
@@ -92,7 +168,13 @@ class LazyConsole:
     def status(self, *args, **kwargs):
         if self._quiet_unmade():
             return _NullStatus()
-        return self._get().status(*args, **kwargs)
+        real = self._get()
+        if real.quiet:
+            return _NullStatus()
+        if not sys.stdout.isatty() and _progress_enabled():
+            msg = args[0] if args else kwargs.get("status", "Working...")
+            return _NonTtyStatus(str(msg))
+        return real.status(*args, **kwargs)
 
 
 def Table(*args, **kwargs):  # noqa: N802 - stands in for rich.table.Table

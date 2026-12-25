@@ -5,6 +5,7 @@ runs with its working directory or a command-line argument inside it. The newest
 ones a running build, test or background task is still writing, so checking a few dozen of them
 is enough and stays fast on folders with 100k files.
 """
+import errno
 import heapq
 import re
 import os
@@ -15,7 +16,22 @@ from yuma.cleaner import disk_size, is_reparse_point
 from yuma.owners import owners_map, owners_of, per_path_supported
 
 NEWEST_CHECKED = 32
+GUARD_MAX = 16  # lock/DB files also checked for open handles, even if older than the newest files
 PARTS_MAX_KEYS = 2048  # cap fs.parts dict so flat folders with 50k files never bloat RAM
+_GUARD_NAMES = frozenset({"lock", ".lock", "parent.lock", "singletonlock", "lockfile"})
+_GUARD_EXTS = frozenset({
+    ".lock", ".lck", ".pid", ".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".ldb",
+})
+_GUARD_SUFFIXES = ("-wal", "-shm", "-journal")
+
+
+def _is_guard_file(name: str) -> bool:
+    """True for lock, PID, and database files that a running app may hold open long after writing."""
+    low = name.lower()
+    if low in _GUARD_NAMES or low.endswith(_GUARD_SUFFIXES):
+        return True
+    dot = low.rfind(".")
+    return dot >= 0 and low[dot:] in _GUARD_EXTS
 
 
 def _scandir_stat(path: str) -> list:
@@ -38,6 +54,14 @@ class FolderStats:
     newest: float = 0.0
     newest_files: list[str] = field(default_factory=list)
     parts: dict[str, int] = field(default_factory=dict)  # sub-path `depth` levels down -> bytes
+    unreadable: bool = False  # root folder could not be opened/listed (e.g. Access Denied)
+    unreadable_dirs: int = 0  # count of directories under root that failed with permission error
+
+
+def _is_perm_error(e: OSError) -> bool:
+    return (isinstance(e, PermissionError)
+            or getattr(e, "errno", None) in (errno.EACCES, errno.EPERM)
+            or getattr(e, "winerror", None) == 5)
 
 
 def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED,
@@ -51,11 +75,15 @@ def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED,
     try:
         rst = os.lstat(root)
         fs.newest = rst.st_mtime
-    except OSError:
+    except OSError as e:
+        if _is_perm_error(e):
+            fs.unreadable = True
+            fs.unreadable_dirs = 1
         return fs
     if dirs_out is not None:
         dirs_out.append((root, rst.st_ino, rst.st_mtime_ns, rst.st_ctime_ns))
     heap: list[tuple[float, str]] = []
+    guard_heap: list[tuple[float, str]] = []
     seen_inodes: set[tuple[int, int]] = set()
     # (folder, its path relative to root, the `parts` key of files directly inside it, or None when
     # the folder is shallower than `depth` and each file keys by its own relative path). The key is
@@ -69,7 +97,11 @@ def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED,
         path, rel, key = stack.pop()
         try:
             listing = _bulk_entries(path) if _BULK else _scandir_stat(path)
-        except OSError:
+        except OSError as e:
+            if _is_perm_error(e):
+                fs.unreadable_dirs += 1
+                if path == root:
+                    fs.unreadable = True
             continue
         for entry_name, entry_path, st in listing:
             fs.newest = max(fs.newest, st.st_mtime)
@@ -104,15 +136,28 @@ def folder_stats(root: str, depth: int = 2, keep_newest: int = NEWEST_CHECKED,
                     else:
                         parts_overflow = True
                         fs.parts["(other)"] = fs.parts.get("(other)", 0) + sz
-                if len(heap) < keep_newest:
-                    heapq.heappush(heap, (st.st_mtime, entry_path))
-                elif st.st_mtime > heap[0][0]:
-                    heapq.heapreplace(heap, (st.st_mtime, entry_path))
+                if keep_newest > 0:
+                    if len(heap) < keep_newest:
+                        heapq.heappush(heap, (st.st_mtime, entry_path))
+                    elif st.st_mtime > heap[0][0]:
+                        heapq.heapreplace(heap, (st.st_mtime, entry_path))
+                    if _is_guard_file(entry_name):
+                        if len(guard_heap) < GUARD_MAX:
+                            heapq.heappush(guard_heap, (st.st_mtime, entry_path))
+                        elif st.st_mtime > guard_heap[0][0]:
+                            heapq.heapreplace(guard_heap, (st.st_mtime, entry_path))
     if parts_overflow and len(fs.parts) > PARTS_MAX_KEYS:
         # keep top entries + "(other)"
         top = sorted(fs.parts.items(), key=lambda kv: -kv[1])[:PARTS_MAX_KEYS]
         fs.parts = dict(top)
-    fs.newest_files = [p for _m, p in sorted(heap, reverse=True)]
+    newest = [p for _m, p in sorted(heap, reverse=True)]
+    if guard_heap:
+        seen_newest = set(newest)
+        for _m, p in sorted(guard_heap, reverse=True):
+            if p not in seen_newest:
+                seen_newest.add(p)
+                newest.append(p)
+    fs.newest_files = newest
     return fs
 
 

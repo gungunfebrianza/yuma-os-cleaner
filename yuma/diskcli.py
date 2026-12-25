@@ -137,7 +137,7 @@ def _remove_builds(items, audit, idle_minutes, quarantine, target_name) -> tuple
                 parent_id = (pst.st_dev, pst.st_ino) if pst.st_ino else None
                 in_use = clean_in_use_index(dir_prefixes([parent]))
                 item = (b.path, b.bytes, not (st.st_mode & statmod.S_IWRITE), st.st_dev, st.st_ino,
-                        parent_id, st.st_ctime_ns)
+                        parent_id, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
                 status, _p, sz, _d = _remove_one(item, quarantine, target_name, cutoff=cutoff, in_use=in_use)
                 if status == "ok":
                     freed += sz
@@ -210,7 +210,7 @@ def register(app: typer.Typer, console: Console) -> None:
         """One line per area: free space and trend, temp, Claude Code scratch, caches, system files. Read-only."""
         roots = temp_roots()
         fcache = _folder_cache(fresh)
-        with console.status("Measuring temp, Claude Code sessions and caches..."):
+        with console.status("Measuring temp, Claude Code sessions and caches...") as st:
             from yuma.inventory import ProcessSnapshot
             psnap = ProcessSnapshot.capture()
             procs = psnap.live_procs()
@@ -222,6 +222,7 @@ def register(app: typer.Typer, console: Console) -> None:
                                        devcache.SIZE_TTL_S)
                 folders, (sessions, idle, _), caches = f_folders.result(), f_scratch.result(), f_caches.result()
             _save_cache(fcache)
+            st.update("Checking open files in temp...")
             stale_f, busy_f = stl.split(folders, idle_hours, procs)
             loose = 0
             for root in roots:
@@ -271,14 +272,18 @@ def register(app: typer.Typer, console: Console) -> None:
         temp_total = sum(f.bytes for f in folders) + loose
         stale_b = sum(f.bytes for f in stale_f)
         in_use = [f for f in busy_f if f.users]
+        unreadable_f = [f for f in busy_f if f.unreadable]
+        readable_busy = [f for f in busy_f if not f.unreadable]
         lines.append(f"temp {_hb(temp_total)}: {_hb(stale_b)} in {len(stale_f)} folder(s) idle {idle_hours:g}h+"
                      + (f", {len(in_use)} folder(s) in use" if in_use else "")
-                     + (f"; biggest {busy_f and max(busy_f, key=lambda f: f.bytes).name} "
-                        f"{_hb(max(f.bytes for f in busy_f))} (recent)" if busy_f else ""))
+                     + (f", {len(unreadable_f):,} unreadable (access denied; run elevated)" if unreadable_f else "")
+                     + (f"; biggest {max(readable_busy, key=lambda f: f.bytes).name} "
+                        f"{_hb(max(f.bytes for f in readable_busy))} (recent)" if readable_busy else ""))
         data["temp"] = {"bytes": temp_total, "stale_bytes": stale_b, "stale_folders": len(stale_f),
+                        "unreadable_folders": len(unreadable_f),
                         "cached_folders": fcache.hits if fcache else 0,
                         "busy": [[f.name, f.bytes, int(f.newest), f.users] for f in
-                                 sorted(busy_f, key=lambda f: -f.bytes)[:5]]}
+                                 sorted(readable_busy, key=lambda f: -f.bytes)[:5]]}
 
         live = [s for s in sessions if s.live]
         idle_b = sum(s.bytes for s in idle)
@@ -384,20 +389,26 @@ def register(app: typer.Typer, console: Console) -> None:
             t.add_column(col, justify=just, overflow="fold")
         ranked = sorted(folders, key=lambda f: -f.bytes)
         stale_ids = {f.path for f in stale_f}
+        unreadable_f = [f for f in busy if f.unreadable]
         for f in ranked[:top or None]:
-            state = "stale" if f.path in stale_ids else ("in use: " + ", ".join(f.users[:2]) if f.users else "recent")
+            state = ("stale" if f.path in stale_ids else
+                     "unreadable (access denied)" if f.unreadable else
+                     ("in use: " + ", ".join(f.users[:2]) if f.users else "recent"))
             t.add_row(f.name, f.family, _hb(f.bytes), _ago(f.newest), state)
         console.print(t)
         total = sum(f.bytes for f in stale_f)
         biggest = sorted(stale_f, key=lambda f: -f.bytes)[:4]
         repeats = [(fam, n, b) for fam, n, b in stl.by_family(stale_f) if n > 1 and fam.strip("<>rnd#")][:3]
         summary = (f"stale: {len(stale_f)} folder(s) {_hb(total)} idle {idle_hours:g}h+"
+                   + (f"; {len(unreadable_f):,} unreadable (access denied; run elevated)" if unreadable_f else "")
                    + ("; biggest " + ", ".join(f"{f.name} {_hb(f.bytes)}" for f in biggest) if biggest else "")
                    + ("; repeats " + ", ".join(f"{fam} x{n} {_hb(b)}" for fam, n, b in repeats) if repeats else ""))
         console.print(summary)
-        data = {"idle_hours": idle_hours, "bytes": total,
+        data = {"idle_hours": idle_hours, "bytes": total, "unreadable_folders": len(unreadable_f),
                 "folders": [{"name": f.name, "family": f.family, "bytes": f.bytes, "last_write": int(f.newest),
-                             "state": "stale" if f.path in stale_ids else ("in use" if f.users else "recent"),
+                             "state": ("stale" if f.path in stale_ids else
+                                       "unreadable" if f.unreadable else
+                                       ("in use" if f.users else "recent")),
                              "users": f.users} for f in ranked]}
         if not stale_f or not execute:
             if stale_f:
@@ -687,9 +698,13 @@ def register(app: typer.Typer, console: Console) -> None:
 
     # --- rescue ---------------------------------------------------------------------------
     def plan_rescue(roots, idle_hours: float, min_age_days: float, skipped: set, excludes: list[str],
-                    goal_gb: float, execute: bool, include_trash: bool = False) -> dict:
+                    goal_gb: float, execute: bool, include_trash: bool = False, status_cb=None) -> dict:
         """Measure everything a rescue could free and choose what goes. Returns the plan as a dict."""
         from yuma.inventory import ProcessSnapshot, rank_for_goal
+
+        def _phase(msg: str) -> None:
+            if status_cb is not None:
+                status_cb(msg)
 
         psnap = ProcessSnapshot.capture()
         procs = psnap.live_procs()
@@ -703,11 +718,13 @@ def register(app: typer.Typer, console: Console) -> None:
             sessions, idle_s, _active = f_scratch.result()
             caches = [c for c in f_caches.result() if c.clearable]
         _save_cache(fcache)
+        _phase("Planning: checking open files and build outputs...")
         stale_f, busy_f = stl.split(folders, idle_hours, procs)
         going = [f.path for f in stale_f] + [s.path for s in idle_s]
         builds_all = bld.find_builds(roots, skip_under=going) + [
             b for b in bld.find_task_outputs(roots) if not any(b.path.startswith(p + os.sep) for p in going)]
         builds_ok, _busy_b = bld.split(builds_all, 30, procs)
+        _phase("Planning: scanning remaining temp files...")
         # temp files: whatever the stale folders and builds do not already cover
         temp_ex = excludes + [f.name for f in stale_f] + [
             os.path.relpath(b.path, r) for b in builds_ok for r in roots
@@ -748,12 +765,15 @@ def register(app: typer.Typer, console: Console) -> None:
             builds_ok = ch["builds"]
             caches = ch["caches"]
 
+        partial_caches = any(c.cache.partial_clear for c in caches)
+        cache_label = ("package caches (up to): " if partial_caches else "package caches: ") + ", ".join(
+            c.cache.name for c in caches)
         steps = [
             ("stale", f"{len(stale_f)} temp folder(s) idle {idle_hours:g}h+", sum(f.bytes for f in stale_f)),
             ("temp", f"temp files older than {min_age_days:g}d", temp_bytes),
             ("scratch", f"{len(idle_s)} Claude Code session(s) idle {idle_hours:g}h+", sum(s.bytes for s in idle_s)),
             ("builds", f"{len(builds_ok)} build folder(s) / task output(s)", sum(b.bytes for b in builds_ok)),
-            ("caches", "package caches: " + ", ".join(c.cache.name for c in caches), sum(c.bytes for c in caches)),
+            ("caches", cache_label, sum(c.bytes for c in caches)),
         ]
         trash_note = ""
         if include_trash and "trash" not in skipped:
@@ -767,10 +787,13 @@ def register(app: typer.Typer, console: Console) -> None:
         steps = [s for s in steps if s[0] not in skipped and s[2] > 0]
 
         live = sorted((s for s in sessions if s.live), key=lambda s: -s.bytes)
-        held_f = sorted((f for f in busy_f if f.bytes >= 100 * 1024**2), key=lambda f: -f.bytes)
+        unreadable_f = [f for f in busy_f if f.unreadable]
+        held_f = sorted((f for f in busy_f if not f.unreadable and f.bytes >= 100 * 1024**2), key=lambda f: -f.bytes)
         left = [f"session {s.id[:8]} ({s.project}) {_hb(s.bytes)}: in use by {', '.join(s.users[:2])}" for s in live]
         left += [f"temp {f.name} {_hb(f.bytes)}: " + ("in use by " + ", ".join(f.users[:2]) if f.users
                                                       else f"written {_ago(f.newest)} ago") for f in held_f[:5]]
+        if unreadable_f:
+            left.append(f"{len(unreadable_f):,} temp folder(s) unreadable (access denied; run elevated to inspect/clean)")
         recent_s = sorted((s for s in sessions if not s.live and s not in idle_s and s.bytes >= 100 * 1024**2),
                           key=lambda s: -s.bytes)
         left += [f"session {s.id[:8]} ({s.project}) {_hb(s.bytes)}: written {_ago(s.last_active)} ago"
@@ -927,9 +950,9 @@ def register(app: typer.Typer, console: Console) -> None:
             console.print(f"[dim]Saved plan {saved['id']}, made {saved['age_s'] / 60:.0f} min ago"
                           + (f"; left out now: {', '.join(dropped)}" if dropped else "") + ".[/dim]")
         else:
-            with console.status("Planning: temp folders, Claude Code sessions, build output, caches..."):
+            with console.status("Planning: temp folders, Claude Code sessions, build output, caches...") as st:
                 ctx = plan_rescue(roots, idle_hours, min_age_days, skipped, _excludes(exclude), goal_gb, execute,
-                                  include_trash)
+                                  include_trash, status_cb=st.update)
         steps, goal_info, left = ctx["steps"], ctx["goal_info"], ctx["left"]
 
         t = Table(title="yuma rescue: plan" + (f" (goal {goal_gb:g} GB)" if goal_gb > 0 else ""))
@@ -996,6 +1019,8 @@ def register(app: typer.Typer, console: Console) -> None:
             purge(keep_days)
             q = Quarantine()
         freed: dict[str, int] = {}
+        caches_detail: dict[str, dict] = {}
+        cache_failures: list[str] = []
         locked_n = 0
         from yuma.fsio import state_lock
         clean_lock = state_lock("clean")
@@ -1003,7 +1028,8 @@ def register(app: typer.Typer, console: Console) -> None:
         try:
             with AuditLogger() as audit, shared_index(roots):
                 for name, _what, _b in steps:
-                    with console.status(f"rescue: {name}..."):
+                    step_note = ""
+                    with console.status(f"rescue: {name}...") as st:
                         if name == "stale":
                             r = clean_target(stl.target_for(stale_f), min_age_days=idle_hours / 24, dry_run=False,
                                              audit_logger=audit, quarantine=q, plan=ctx["stale_plan"])
@@ -1030,16 +1056,30 @@ def register(app: typer.Typer, console: Console) -> None:
 
                             _ok, _detail, freed[name] = trash.empty(audit)
                         elif name == "caches":
+                            remaining = {c.cache.name for c in caches}
+                            def _on_cache_done(c: devcache.CacheStatus, _res: devcache.ClearResult) -> None:
+                                remaining.discard(c.cache.name)
+                                if remaining:
+                                    st.update(f"rescue: caches (running: {', '.join(sorted(remaining))})...")
+
+                            results = devcache.clear_many(caches, on_done=_on_cache_done)
                             n = 0
-                            for c in caches:
-                                res = devcache.clear(c)
+                            parts = []
+                            for c, res in zip(caches, results):
                                 n += res.freed
+                                caches_detail[res.name] = {"before": res.bytes_before, "after": res.bytes_after,
+                                                           "freed": res.freed, "ok": res.ok, "detail": res.detail}
                                 if res.freed:
                                     audit.log_delete(f"cache_{res.name}", c.path, res.freed)
+                                if not res.ok:
+                                    cache_failures.append(f"{res.name} cache clear failed ({res.detail})")
+                                parts.append(f"{res.name} {_hb(res.freed)}" + ("" if res.ok else " [failed]"))
                             audit.flush()
                             freed[name] = n
+                            if parts:
+                                step_note = " (" + ", ".join(parts) + ")"
                     console.print(f"  {name}: {'quarantined' if (q and name not in ('caches', 'trash')) else 'freed'} "
-                                  f"{_hb(freed[name])}")
+                                  f"{_hb(freed[name])}{step_note}", markup=False, highlight=False)
         finally:
             clean_lock.release()
         if saved is not None:
@@ -1069,11 +1109,12 @@ def register(app: typer.Typer, console: Console) -> None:
         from yuma.receipt import print_receipt
 
         stayed = ([f"{len(left)} item(s) in use or recent (listed above)"] if left else []) + (
-            [f"{locked_n:,} file(s) open or changed since the scan"] if locked_n else [])
+            [f"{locked_n:,} file(s) open or changed since the scan"] if locked_n else []) + cache_failures
         print_receipt(console, volume=drive, free_before=free_before, free_after=free_after, parts=freed,
                       quarantined=q is not None, stayed=stayed, undo=f"yuma restore {q.run_id}" if q else None,
                       keep_days=keep_days)
         out.done(msg, freed=freed, free_before=free_before, free_after=free_after,
-                 quarantine_run=q.run_id if q else None, plan_id=saved["id"] if saved else None, **data)
+                 quarantine_run=q.run_id if q else None, plan_id=saved["id"] if saved else None,
+                 **({"caches_detail": caches_detail} if caches_detail else {}), **data)
 
     _COMMANDS["rescue"] = rescue_cmd

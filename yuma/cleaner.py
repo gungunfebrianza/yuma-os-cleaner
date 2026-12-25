@@ -48,7 +48,8 @@ class PlanItems:
     numbers in typed arrays, about 110 B. Iterating yields the same tuples the walk produced. An item
     the arrays cannot hold (a 128-bit file id, a path that does not split back) is kept as is."""
 
-    __slots__ = ("_dirs", "_dir_ix", "_names", "_dir", "_size", "_dev", "_ino", "_ctime", "_ro", "_loose")
+    __slots__ = ("_dirs", "_dir_ix", "_names", "_dir", "_size", "_dev", "_ino", "_ctime", "_ro",
+                 "_mtime", "_lsize", "_ext", "_loose")
 
     def __init__(self, items=()):
         self.clear()
@@ -65,15 +66,32 @@ class PlanItems:
         self._ino = array("Q")
         self._ctime = array("q")
         self._ro = array("b")
+        # Allocated lazily when a 9-tuple (with st_mtime_ns, st_size) is stored so 7-tuples pay 0 bytes.
+        self._mtime: array | None = None
+        self._lsize: array | None = None
+        self._ext: array | None = None
         self._loose: dict[int, tuple] = {}
 
+    def _ensure_ext(self) -> None:
+        if self._ext is None:
+            n = len(self._names)
+            self._mtime = array("q", [0] * n)
+            self._lsize = array("q", [0] * n)
+            self._ext = array("b", [0] * n)
+
     def append(self, item: tuple, _u64=1 << 64, _i63=1 << 63, _split=os.path.split, _join=os.path.join) -> None:
-        if len(item) == 7:
-            path, size, ro, dev, ino, parent_id, ctime = item
+        if len(item) in (7, 9):
+            path, size, ro, dev, ino, parent_id, ctime = item[:7]
+            has_ext = len(item) == 9
+            mtime, lsize = (item[7], item[8]) if has_ext else (0, 0)
             folder, name = _split(path)
             if (name and type(size) is int and type(dev) is int and type(ino) is int and type(ctime) is int
+                    and type(mtime) is int and type(lsize) is int
                     and 0 <= dev < _u64 and 0 <= ino < _u64 and -_i63 <= size < _i63 and -_i63 <= ctime < _i63
+                    and -_i63 <= mtime < _i63 and -_i63 <= lsize < _i63
                     and _join(folder, name) == path):
+                if has_ext:
+                    self._ensure_ext()
                 key = (folder, parent_id)
                 d = self._dir_ix.get(key)
                 if d is None:
@@ -86,24 +104,37 @@ class PlanItems:
                 self._ino.append(ino)
                 self._ctime.append(ctime)
                 self._ro.append(1 if ro else 0)
+                if self._ext is not None:
+                    self._mtime.append(mtime)
+                    self._lsize.append(lsize)
+                    self._ext.append(1 if has_ext else 0)
                 return
         self._loose[len(self._names)] = tuple(item)
         self._names.append("")
         for arr in (self._dir, self._size, self._dev, self._ino, self._ctime, self._ro):
             arr.append(0)
+        if self._ext is not None:
+            self._mtime.append(0)
+            self._lsize.append(0)
+            self._ext.append(0)
 
     def __len__(self) -> int:
         return len(self._names)
 
     def __iter__(self):
-        join, dirs, loose = os.path.join, self._dirs, self._loose
+        join, dirs, loose, ext = os.path.join, self._dirs, self._loose, self._ext
+        mtimes, lsizes = self._mtime, self._lsize
         for i, name in enumerate(self._names):
             if loose and i in loose:
                 yield loose[i]
                 continue
             folder, parent_id = dirs[self._dir[i]]
-            yield (join(folder, name), self._size[i], bool(self._ro[i]), self._dev[i], self._ino[i], parent_id,
-                   self._ctime[i])
+            if ext is not None and ext[i]:
+                yield (join(folder, name), self._size[i], bool(self._ro[i]), self._dev[i], self._ino[i], parent_id,
+                       self._ctime[i], mtimes[i], lsizes[i])
+            else:
+                yield (join(folder, name), self._size[i], bool(self._ro[i]), self._dev[i], self._ino[i], parent_id,
+                       self._ctime[i])
 
     def __eq__(self, other) -> bool:
         if isinstance(other, (list, tuple, PlanItems)):
@@ -647,13 +678,17 @@ def _remove_one(item, quarantine: Quarantine | None, target_name: str, cutoff: f
     path, size, readonly = item[0], item[1], item[2]
     ident = (item[3], item[4]) if len(item) > 4 and item[4] else None
     parent_id = item[5] if len(item) > 5 else None
+    ctime_ns = item[6] if len(item) > 6 else None
+    mtime_ns = item[7] if len(item) > 7 else None
+    logical_size = item[8] if len(item) > 8 else None
     # st_ctime_ns too: a file system may hand a deleted file's inode number straight to a new file
     # (ext4 does), and creating a file always sets a new ctime.
-    if ident is not None and len(item) > 6 and os.name != "nt":
-        ident = (*ident, item[6])
+    if ident is not None and ctime_ns is not None and os.name != "nt":
+        ident = (*ident, ctime_ns)
     try:
         if os.name == "nt":
-            return _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff, in_use)
+            return _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff, in_use,
+                                  ctime_ns=ctime_ns, mtime_ns=mtime_ns, logical_size=logical_size)
         return _remove_one_posix(path, size, ident, parent_id, quarantine, target_name, cutoff, in_use)
     except FileNotFoundError:
         return "vanished", path, size, ""
@@ -700,7 +735,9 @@ def _remove_one_posix(path, size, ident, parent_id, quarantine, target_name, cut
         os.close(dfd)
 
 
-def _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff, in_use):
+def _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff, in_use, *,
+                   ctime_ns: int | None = None, mtime_ns: int | None = None,
+                   logical_size: int | None = None):
     st_now = os.lstat(path)
     if is_reparse_point(st_now):
         return "locked", path, size, "reparse point skipped"
@@ -715,6 +752,13 @@ def _remove_one_nt(path, size, readonly, ident, quarantine, target_name, cutoff,
         return "locked", path, size, "folder replaced by a junction since the scan"
     if cutoff is not None and st_now.st_mtime > cutoff:
         return "skipped_age", path, size, ""
+    # Windows scandir leaves st_ino == 0, so also verify creation time, mtime, and logical size
+    # to refuse files replaced or rewritten in place after the scan (even with a backdated mtime).
+    if ctime_ns is not None and st_now.st_ctime_ns != ctime_ns:
+        return "locked", path, size, "file replaced since the scan"
+    if ((mtime_ns is not None and st_now.st_mtime_ns != mtime_ns)
+            or (logical_size is not None and st_now.st_size != logical_size)):
+        return "locked", path, size, "file modified or replaced since the scan"
     reason = _in_use_reason(in_use, st_now)
     if reason:
         return "locked", path, size, reason
@@ -902,7 +946,7 @@ def clean_target(
 
                 result.bytes_expected += fsize
                 item = (fpath, fsize, not (st.st_mode & statmod.S_IWRITE), st.st_dev, st.st_ino, parent_id,
-                        st.st_ctime_ns)
+                        st.st_ctime_ns, st.st_mtime_ns, st.st_size)
                 if dry_run:
                     result.deleted += 1
                     result.bytes_freed += fsize

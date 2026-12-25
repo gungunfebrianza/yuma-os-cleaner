@@ -12,8 +12,9 @@ import shutil
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from typing import Callable
 
 from yuma.cleaner import tree_stats
 from yuma.paths import check_sandbox, state_dir
@@ -35,6 +36,7 @@ class DevCache:
     alt_dirs: tuple[str, ...] = ()  # other usual places, the first one that exists wins
     special: str = ""  # "docker" / "podman": sized and cleared through the tool, there is no folder to measure
     needs_dir: bool = False  # only listed when its folder exists (xcrun is on every Mac, simulators are not)
+    partial_clear: bool = False  # tool intentionally keeps active/linked files; folder size is an upper bound
 
     def cache_dir(self) -> str:
         if self.env and os.environ.get(self.env):
@@ -63,14 +65,14 @@ def _xdg_cache(sub: str) -> str:
 
 CACHES: dict[str, DevCache] = {
     "npm": DevCache("npm", "npm", ["cache", "clean", "--force"], _where(r"%LOCALAPPDATA%\npm-cache", "~/.npm"),
-                    env="npm_config_cache", note="_npx and _logs are kept"),
+                    env="npm_config_cache", note="_npx and _logs are kept", partial_clear=True),
     "pip": DevCache("pip", "pip", ["cache", "purge"], _where(r"%LOCALAPPDATA%\pip\cache", "~/Library/Caches/pip", _xdg_cache("pip")),
                     env="PIP_CACHE_DIR"),
     "uv": DevCache("uv", "uv", ["cache", "clean"], _where(r"%LOCALAPPDATA%\uv\cache", "~/.cache/uv", _xdg_cache("uv")),
                    env="UV_CACHE_DIR"),
     "pnpm": DevCache("pnpm", "pnpm", ["store", "prune"], _where(r"%LOCALAPPDATA%\pnpm\store", "~/Library/pnpm/store",
                                                      "~/.local/share/pnpm/store"),
-                     note="only packages no project links to"),
+                     note="only packages no project links to", partial_clear=True),
     "yarn": DevCache("yarn", "yarn", ["cache", "clean"], _where(r"%LOCALAPPDATA%\Yarn\Cache", "~/Library/Caches/Yarn", _xdg_cache("yarn")),
                      env="YARN_CACHE_FOLDER"),
 }
@@ -97,22 +99,24 @@ CACHES.update({
                       _where(r"%USERPROFILE%\miniconda3\pkgs", "~/miniconda3/pkgs"),
                       env="CONDA_PKGS_DIRS", note="unused packages and tarballs; environments stay",
                       alt_dirs=tuple(_where(fr"%USERPROFILE%\{d}\pkgs", f"~/{d}/pkgs")
-                                     for d in ("anaconda3", "miniforge3", "mambaforge", "micromamba"))),
+                                     for d in ("anaconda3", "miniforge3", "mambaforge", "micromamba")),
+                      partial_clear=True),
     "poetry": DevCache("poetry", "poetry", ["cache", "clear", "--all", "--no-interaction", "PyPI"],
                        _where(r"%LOCALAPPDATA%\pypoetry\Cache", "~/Library/Caches/pypoetry", _xdg_cache("pypoetry")),
                        env="POETRY_CACHE_DIR"),
     "docker": DevCache("docker", "docker", ["builder", "prune", "--force"], "", special="docker",
-                       note="build cache only; images, containers and volumes stay"),
+                       note="build cache only; images, containers and volumes stay", partial_clear=True),
     "podman": DevCache("podman", "podman", ["image", "prune", "--force"], "", special="podman",
-                       note="dangling images only"),
+                       note="dangling images only", partial_clear=True),
 })
 
 if IS_MAC:
     CACHES["brew"] = DevCache("brew", "brew", ["cleanup", "--prune=all", "-s"], "~/Library/Caches/Homebrew",
-                              env="HOMEBREW_CACHE", note="old versions and downloads")
+                              env="HOMEBREW_CACHE", note="old versions and downloads", partial_clear=True)
     CACHES["simulators"] = DevCache("simulators", "xcrun", ["simctl", "delete", "unavailable"],
                                     "~/Library/Developer/CoreSimulator/Devices",
-                                    note="only simulators whose iOS runtime is no longer installed", needs_dir=True)
+                                    note="only simulators whose iOS runtime is no longer installed", needs_dir=True,
+                                    partial_clear=True)
 
 # Developer stores yuma measures but does not clear: no tool command empties them safely, and a
 # partial delete leaves the tool's own index pointing at files that are gone.
@@ -190,11 +194,17 @@ def _save_sizes(sizes: dict) -> None:
 
 
 def invalidate_size(path: str) -> None:
-    """Drop a single cache path from cache_sizes.json after clearing it."""
-    sizes = _load_sizes()
-    if path in sizes:
-        sizes.pop(path, None)
-        _save_sizes(sizes)
+    """Drop a single cache path from cache_sizes.json after clearing it (thread- and process-safe)."""
+    from yuma.fsio import atomic_write_text, state_lock
+
+    try:
+        with state_lock("cache_sizes"):
+            sizes = _load_sizes()
+            if path in sizes:
+                sizes.pop(path, None)
+                atomic_write_text(state_dir() / _SIZES_FILE, json.dumps(sizes))
+    except OSError:
+        pass
 
 
 def _size(path: str, sizes: dict | None, max_age_s: float, now: float) -> int:
@@ -394,3 +404,38 @@ def clear(status: CacheStatus, *, pre_bytes: int | None = None) -> ClearResult:
     after = _now_size(status)
     invalidate_size(f"{c.special}:" if c.special else status.path)
     return ClearResult(c.name, before, after, ok, detail)
+
+
+def clear_many(
+    statuses: list[CacheStatus],
+    *,
+    pre_bytes: dict[str, int] | None = None,
+    max_workers: int = 4,
+    on_done: Callable[[CacheStatus, ClearResult], None] | None = None,
+) -> list[ClearResult]:
+    """Clear independent package caches concurrently while preserving input order.
+    Each cache runs an external tool on its own directory, so running them in parallel avoids
+    waiting sequentially on slow tools like `pnpm store prune`."""
+    if not statuses:
+        return []
+    if len(statuses) == 1 or max_workers <= 1:
+        out: list[ClearResult] = []
+        for s in statuses:
+            r = clear(s, pre_bytes=pre_bytes.get(s.cache.name) if pre_bytes else None)
+            if on_done is not None:
+                on_done(s, r)
+            out.append(r)
+        return out
+    results: list[ClearResult | None] = [None] * len(statuses)
+    with ThreadPoolExecutor(max_workers=min(len(statuses), max_workers)) as pool:
+        futs = {
+            pool.submit(clear, s, pre_bytes=pre_bytes.get(s.cache.name) if pre_bytes else None): (i, s)
+            for i, s in enumerate(statuses)
+        }
+        for fut in as_completed(futs):
+            i, s = futs[fut]
+            r = fut.result()
+            results[i] = r
+            if on_done is not None:
+                on_done(s, r)
+    return [r for r in results if r is not None]

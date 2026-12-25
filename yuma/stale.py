@@ -29,6 +29,7 @@ class Folder:
     newest: float
     newest_files: list[str] = field(default_factory=list, repr=False)
     users: list[str] = field(default_factory=list)
+    unreadable: bool = False
 
 
 def find_folders(roots: list[str], excludes: list[str] | None = None, workers: int = 8,
@@ -58,16 +59,20 @@ def find_folders(roots: list[str], excludes: list[str] | None = None, workers: i
     else:
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
             stats = list(pool.map(measure, dirs))
-    return [Folder(p, n, family_of(n), fs.bytes, fs.files, fs.newest, fs.newest_files)
+    return [Folder(p, n, family_of(n), fs.bytes, fs.files, fs.newest, fs.newest_files,
+                   unreadable=fs.unreadable)
             for (p, n), fs in zip(dirs, stats)]
 
 
 def split(folders: list[Folder], idle_hours: float, procs: list[Proc] | None, now: float | None = None,
           check_users: bool = True):
-    """(stale, busy). Users are only looked up for folders old enough to be stale."""
+    """(stale, busy). Unreadable folders are kept in busy (never planned for non-elevated removal)
+    and users are only looked up for readable folders old enough to be stale."""
     cutoff = (now if now is not None else time.time()) - idle_hours * 3600
-    old = [f for f in folders if f.newest < cutoff]
-    busy = [f for f in folders if f.newest >= cutoff]
+    unreadable = [f for f in folders if f.unreadable]
+    readable = [f for f in folders if not f.unreadable]
+    old = [f for f in readable if f.newest < cutoff]
+    busy = [f for f in readable if f.newest >= cutoff] + unreadable
     if check_users:
         for f, users in zip(old, users_many([(f.path, f.newest_files) for f in old], procs)):
             f.users = users

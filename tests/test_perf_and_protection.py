@@ -511,3 +511,36 @@ def test_fsio_thread_lock_registry_is_weak_referenced(tmp_path, monkeypatch):
 
 def test_strip_markup_handles_bare_closing_tag():
     assert out._strip_markup("[bold]Hello[/] [failed]") == "Hello [failed]"
+
+
+def test_clean_lock_timeout_skips_purge_before_failing(tmp_path, monkeypatch):
+    from yuma import cli as cli_mod, fsio
+
+    temp = tmp_path / "temp"
+    _mk(temp / "old.tmp", "x" * 100, mtime=OLD)
+    monkeypatch.setenv("TEMP", str(temp))
+    monkeypatch.setenv("TMP", str(temp))
+    monkeypatch.setenv("TMPDIR", str(temp))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+
+    purged = False
+
+    def fake_purge(*_a, **_k):
+        nonlocal purged
+        purged = True
+        return 0, 0
+
+    class BusyLock:
+        def acquire_wait(self, timeout_s: float = 10.0, poll_s: float = 0.05) -> bool:
+            return False
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli_mod, "purge", fake_purge)
+    monkeypatch.setattr(fsio, "state_lock", lambda *_a, **_k: BusyLock())
+
+    res = CliRunner().invoke(app, ["clean", "--target", "temp", "--execute", "--quarantine", "--yes"])
+    assert res.exit_code == 1
+    assert "already running" in res.output
+    assert not purged

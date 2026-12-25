@@ -348,16 +348,8 @@ def clean(
             console.print("Aborted.")
             raise typer.Exit(0)
 
-    audit_logger = AuditLogger() if not dry_run else None
-    q = None
-    if quarantine and not dry_run:
-        purged_runs, purged_bytes = purge(keep_days)
-        if purged_runs:
-            console.print(f"Purged {purged_runs} old quarantine run(s), {_human_size(purged_bytes)}.")
-        q = Quarantine()
-
     table_title = "[cyan]yuma clean (dry-run)[/cyan]" if dry_run else (
-        "[yellow]yuma clean (quarantine)[/yellow]" if q else "[red]yuma clean (permanent delete)[/red]"
+        "[yellow]yuma clean (quarantine)[/yellow]" if quarantine else "[red]yuma clean (permanent delete)[/red]"
     )
     table = Table(title=table_title)
     table.add_column("Target")
@@ -368,18 +360,13 @@ def clean(
     table.add_column("Errors", justify="right")
     table.add_column("Empty dirs", justify="right")
 
-    drive = None
-    free_before = None
-    if not dry_run and not q:
-        first_root = next((r for p in plans.values() for r in p.roots), None)
-        drive = platforms.volume_of(first_root) if first_root else platforms.system_volume()
-        try:
-            free_before = shutil.disk_usage(drive).free
-        except OSError:
-            free_before = None
-
     total_bytes = 0
     results = []
+    drive = None
+    free_before = None
+    q = None
+    audit_logger = None
+
     from yuma.fsio import state_lock
     clean_lock = state_lock("clean") if not dry_run else None
     if clean_lock is not None and not clean_lock.acquire_wait(timeout_s=10.0):
@@ -387,6 +374,21 @@ def clean(
     from yuma.owners import shared_index
 
     try:
+        if not dry_run:
+            audit_logger = AuditLogger()
+            if quarantine:
+                purged_runs, purged_bytes = purge(keep_days)
+                if purged_runs:
+                    console.print(f"Purged {purged_runs} old quarantine run(s), {_human_size(purged_bytes)}.")
+                q = Quarantine()
+            else:
+                first_root = next((r for p in plans.values() for r in p.roots), None)
+                drive = platforms.volume_of(first_root) if first_root else platforms.system_volume()
+                try:
+                    free_before = shutil.disk_usage(drive).free
+                except OSError:
+                    free_before = None
+
         with Store() as store, shared_index([r for p in plans.values() for r in p.roots]):
             for t in usable:
                 result = _run_target(
@@ -416,6 +418,8 @@ def clean(
                     store.record_action("clean", f"clean permanently deleted {_human_size(total_bytes)} ({target})",
                                         target=target, bytes_freed=total_bytes)
     finally:
+        if audit_logger is not None:
+            audit_logger.close()
         if clean_lock is not None:
             clean_lock.release()
 

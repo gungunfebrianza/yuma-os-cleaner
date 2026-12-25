@@ -1015,11 +1015,7 @@ def register(app: typer.Typer, console: Console) -> None:
 
         stale_f, idle_s, builds_ok, caches = ctx["stale"], ctx["sessions"], ctx["builds"], ctx["caches"]
         drive = volume_of(roots[0]) if roots else system_volume()
-        free_before = shutil.disk_usage(drive).free
         q = None
-        if quarantine:
-            purge(keep_days)
-            q = Quarantine()
         freed: dict[str, int] = {}
         caches_detail: dict[str, dict] = {}
         cache_failures: list[str] = []
@@ -1029,6 +1025,10 @@ def register(app: typer.Typer, console: Console) -> None:
         if not clean_lock.acquire_wait(timeout_s=10.0):
             out.fail("Another yuma clean or rescue is already running; wait for it to finish.")
         try:
+            free_before = shutil.disk_usage(drive).free
+            if quarantine:
+                purge(keep_days)
+                q = Quarantine()
             with AuditLogger() as audit, shared_index(roots):
                 for name, _what, _b in steps:
                     step_note = ""

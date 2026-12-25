@@ -286,18 +286,26 @@ class Matcher:
     def __init__(self, patterns: list[str]):
         self.names: list[str] = []
         self.paths: list[str] = []
+        root_literals: list[str] = []
         for pat in patterns:
             p = pat.replace("/", "\\").lower().rstrip("\\")
             if not p:
                 continue
+            if p.startswith("\\") and "\\" not in p[1:]:
+                # Leading backslash: exact literal top-level entry under root (never matches nested
+                # subfolders and never interprets glob characters like `[` in folder names).
+                if p[1:]:
+                    root_literals.append(p[1:])
+                continue
             (self.paths if "\\" in p else self.names).append(p)
         name_globs = [p for p in self.names if _GLOB_CHARS.intersection(p)]
         path_globs = [p for p in self.paths if _GLOB_CHARS.intersection(p)]
+        self._root_set = frozenset(root_literals)
         self._name_set = frozenset(p for p in self.names if not _GLOB_CHARS.intersection(p))
         self._path_set = frozenset(p for p in self.paths if not _GLOB_CHARS.intersection(p))
         self._name_re = re.compile("|".join(fnmatch.translate(p) for p in name_globs)) if name_globs else None
         self._path_re = re.compile("|".join(fnmatch.translate(p) for p in path_globs)) if path_globs else None
-        self.active = bool(self._name_set or self._path_set or self._name_re or self._path_re)
+        self.active = bool(self._root_set or self._name_set or self._path_set or self._name_re or self._path_re)
 
     def match(self, rel: str, name: str) -> bool:
         if not self.active:
@@ -307,9 +315,9 @@ class Matcher:
             return True
         if self._name_re is not None and self._name_re.match(lname):
             return True
-        if self._path_set or self._path_re is not None:
+        if self._root_set or self._path_set or self._path_re is not None:
             lrel = rel.lower()
-            if lrel in self._path_set:
+            if lrel in self._root_set or lrel in self._path_set:
                 return True
             if self._path_re is not None and self._path_re.match(lrel):
                 return True

@@ -164,15 +164,15 @@ class LiveState:
         need_mem = snap.ts - self._mem_at >= MEM_EVERY_S
         need_health = snap.ts - self._health_at >= HEALTH_EVERY_S
         need_history = snap.ts - self._history_at >= HISTORY_EVERY_S
-        # Reuse ONE SQLite Store across all due refreshes in this sample tick, and share one
-        # ProcessSnapshot when both orphans and memory use default live samplers.
-        store = self._store_factory() if (need_mem or need_health or need_history) else None
+        # Capture shared processes BEFORE opening SQLite Store so an early stop never leaks store.
         shared_procs = None
         if need_orphans and need_mem and self._procs_fn is list_procs and not self.stop.is_set():
             from yuma.inventory import ProcessSnapshot
             shared_procs = ProcessSnapshot.capture(stop=self.stop).procs
             if self.stop.is_set():
                 return
+        # Reuse ONE SQLite Store across all due refreshes in this sample tick.
+        store = self._store_factory() if (need_mem or need_health or need_history) else None
         try:
             if need_orphans and not self.stop.is_set():
                 self._refresh_orphans(snap.ts, procs=shared_procs)

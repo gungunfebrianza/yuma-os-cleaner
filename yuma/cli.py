@@ -382,8 +382,8 @@ def clean(
     results = []
     from yuma.fsio import state_lock
     clean_lock = state_lock("clean") if not dry_run else None
-    if clean_lock is not None:
-        clean_lock.acquire_wait(timeout_s=10.0)
+    if clean_lock is not None and not clean_lock.acquire_wait(timeout_s=10.0):
+        out.fail("Another yuma clean or rescue is already running; wait for it to finish.")
     from yuma.owners import shared_index
 
     try:

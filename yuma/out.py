@@ -47,7 +47,7 @@ class _NullStatus:
 
 
 _RICH_TAG = re.compile(
-    r"\[/?(?:bold|dim|italic|underline|strike|reverse|blink|red|green|yellow|blue|cyan|magenta|white|black|"
+    r"\[/\]|\[/?(?:bold|dim|italic|underline|strike|reverse|blink|red|green|yellow|blue|cyan|magenta|white|black|"
     r"bright_\w+)(?:\s+(?:bold|dim|italic|underline|strike|reverse|blink|red|green|yellow|blue|cyan|magenta|white|"
     r"black|bright_\w+))*\]"
 )

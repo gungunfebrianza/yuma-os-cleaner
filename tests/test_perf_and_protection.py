@@ -458,3 +458,56 @@ def test_process_snapshot_capture_respects_stop_event():
     stop.set()
     snap = ProcessSnapshot.capture(stop=stop)
     assert snap.procs == []
+
+
+# --- 9. Second hardening pass regressions ------------------------------------------------------
+
+def test_live_state_does_not_leak_store_if_stopped_during_process_snapshot(tmp_path, monkeypatch):
+    from yuma import inventory, policy, procs, serve
+    from yuma.snapshot import Snapshot
+
+    store_opened = False
+
+    def fake_store():
+        nonlocal store_opened
+        store_opened = True
+        raise AssertionError("store should not be opened when stopped during ProcessSnapshot.capture()")
+
+    st = serve.LiveState(
+        policy.Policy(), roots=[str(tmp_path)], interval=30,
+        snapshot_fn=lambda *a, **k: Snapshot(ts=time.time(), full=False),
+        procs_fn=procs.list_procs, store_factory=fake_store,
+    )
+
+    def stop_during_capture(cls, *, stop=None):
+        st.stop.set()
+        return inventory.ProcessSnapshot(ts=time.time(), procs=[])
+
+    monkeypatch.setattr(inventory.ProcessSnapshot, "capture", classmethod(stop_during_capture))
+    st.sample_once()
+    assert not store_opened
+
+
+def test_matcher_root_anchored_literal_does_not_match_nested_or_glob():
+    m = cleaner.Matcher(["\\logs", "\\tmp[1]"])
+    assert m.match("logs", "logs") is True
+    assert m.match("project\\logs", "logs") is False
+    assert m.match("tmp[1]", "tmp[1]") is True
+    assert m.match("tmp1", "tmp1") is False
+
+
+def test_fsio_thread_lock_registry_is_weak_referenced(tmp_path, monkeypatch):
+    import gc
+    from yuma import fsio
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    lock = fsio.state_lock("ephemeral_weak_test")
+    key = os.path.normcase(os.path.abspath(str(lock.path)))
+    assert key in fsio._THREAD_LOCKS
+    del lock
+    gc.collect()
+    assert key not in fsio._THREAD_LOCKS
+
+
+def test_strip_markup_handles_bare_closing_tag():
+    assert out._strip_markup("[bold]Hello[/] [failed]") == "Hello [failed]"

@@ -5,19 +5,31 @@ import os
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 
+
+class _WeakLock:
+    """Weak-referenceable wrapper around threading.Lock so temporary lock paths are GC'd."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
 _THREAD_LOCKS_GUARD = threading.Lock()
-_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS: "weakref.WeakValueDictionary[str, _WeakLock]" = weakref.WeakValueDictionary()
 
 
-def _thread_lock_for(path: Path) -> threading.Lock:
+def _thread_lock_for(path: Path) -> _WeakLock:
     key = os.path.normcase(os.path.abspath(str(path)))
     with _THREAD_LOCKS_GUARD:
-        lock = _THREAD_LOCKS.get(key)
-        if lock is None:
-            lock = _THREAD_LOCKS[key] = threading.Lock()
-        return lock
+        holder = _THREAD_LOCKS.get(key)
+        if holder is None:
+            holder = _WeakLock()
+            _THREAD_LOCKS[key] = holder
+        return holder
 
 
 def atomic_write_text(path: Path | str, text: str, encoding: str = "utf-8") -> None:
@@ -68,11 +80,13 @@ class ProcessLock:
     thread lock, waits on enter, and raises LockTimeoutError on timeout so callers never silently
     enter a critical section unlocked."""
 
-    def __init__(self, path: Path | str, *, wait_s: float = 0.0, thread_lock: threading.Lock | None = None,
+    def __init__(self, path: Path | str, *, wait_s: float = 0.0,
+                 thread_lock: threading.Lock | _WeakLock | None = None,
                  strict: bool = False):
         self.path = Path(path)
         self._wait_s = max(0.0, float(wait_s))
-        self._tlock = thread_lock
+        self._tlock_holder = thread_lock  # keeps _WeakLock alive while ProcessLock exists
+        self._tlock = thread_lock.lock if isinstance(thread_lock, _WeakLock) else thread_lock
         self._strict = strict
         self._tlock_held = False
         self._fh = None
